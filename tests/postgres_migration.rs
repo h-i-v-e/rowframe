@@ -1,0 +1,627 @@
+use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use postgres::error::SqlState;
+use postgres::{Client, NoTls};
+use schema_conform::postgres::{migrate, migrate_schema};
+use schema_conform::{
+    Dialect, Error, MigrationOptions, MigrationReport, Schema, SkippedDrop, Target,
+};
+
+const TEST_DATABASE_URL: &str = "SCHEMA_CONFORM_TEST_DATABASE_URL";
+static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TestDatabase {
+    client: Client,
+    schema: String,
+    outside: String,
+}
+
+impl TestDatabase {
+    fn connect() -> Self {
+        let url = env::var(TEST_DATABASE_URL)
+            .expect("set SCHEMA_CONFORM_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let client = Client::connect(&url, NoTls).expect("connect to the PostgreSQL test database");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let schema = format!("sc_test_{:x}_{timestamp:x}_{id:x}", std::process::id());
+        let outside = format!("{schema}_outside");
+
+        Self {
+            client,
+            schema,
+            outside,
+        }
+    }
+
+    fn run(test: impl FnOnce(&mut Client, &str, &str)) {
+        let mut database = Self::connect();
+        test(&mut database.client, &database.schema, &database.outside);
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        if let Err(error) = self.client.batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {}, {} CASCADE",
+            self.schema, self.outside
+        )) {
+            eprintln!("could not clean up PostgreSQL test schemas: {error}");
+        }
+    }
+}
+
+fn has_relation(client: &mut Client, relation: &str) -> bool {
+    client
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&relation])
+        .unwrap()
+        .get(0)
+}
+
+fn assert_database_error(error: Error, expected: &SqlState) {
+    match error {
+        Error::Database { source, .. } => assert_eq!(source.code(), Some(expected)),
+        other => panic!("expected PostgreSQL SQLSTATE {expected:?}, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn applies_and_reapplies_native_sqlite_and_mariadb_sources() {
+    TestDatabase::run(|client, prefix, _| {
+        let options = MigrationOptions::default();
+        for (suffix, dialect, identity) in [
+            (
+                "sqlite",
+                Dialect::Sqlite,
+                "INTEGER PRIMARY KEY AUTOINCREMENT",
+            ),
+            (
+                "mariadb",
+                Dialect::MariaDb,
+                "BIGINT AUTO_INCREMENT PRIMARY KEY",
+            ),
+        ] {
+            let table = format!("{prefix}_{suffix}");
+            let schema = Schema::parse(
+                &format!("CREATE TABLE {table} (id {identity}, label TEXT NOT NULL UNIQUE, day DATE DEFAULT CURRENT_DATE)"),
+                dialect,
+            )
+            .unwrap();
+            schema.validate_for(&[Target::Postgres], &options).unwrap();
+            assert!(
+                migrate_schema(client, &schema, &options)
+                    .unwrap()
+                    .applied_statements
+                    > 0
+            );
+            let row = client.query_one(
+                &format!("INSERT INTO public.{table} (label) VALUES ('new') RETURNING id, day = CURRENT_DATE"),
+                &[],
+            ).unwrap();
+            assert_eq!(row.get::<_, i64>(0), 1);
+            assert!(row.get::<_, bool>(1));
+            assert_eq!(
+                migrate_schema(client, &schema, &options).unwrap(),
+                MigrationReport::default()
+            );
+            client
+                .batch_execute(&format!("DROP TABLE public.{table}"))
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn preserves_numeric_default_scale_and_rejects_sized_casts() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.defaults (
+                amount numeric DEFAULT -2.00e-2,
+                priority smallint DEFAULT -1
+            );"
+        );
+        migrate(client, &desired, false).unwrap();
+        assert_eq!(
+            migrate(client, &desired, false).unwrap().applied_statements,
+            0
+        );
+
+        let row = client
+            .query_one(
+                &format!(
+                    "INSERT INTO {schema}.defaults DEFAULT VALUES RETURNING scale(amount), priority"
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 4);
+        assert_eq!(row.get::<_, i16>(1), -1);
+
+        let unsupported = format!(
+            "CREATE TABLE {schema}.sized (label varchar(2) DEFAULT CAST('abc' AS varchar(2)));"
+        );
+        assert!(matches!(
+            migrate(client, &unsupported, false),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(!has_relation(client, &format!("{schema}.sized")));
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn leaves_an_existing_caller_transaction_open() {
+    TestDatabase::run(|client, schema, _| {
+        let original =
+            format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.records (id integer);");
+        migrate(client, &original, false).unwrap();
+        client
+            .batch_execute(&format!(
+                "BEGIN; SET LOCAL extra_float_digits = 0; INSERT INTO {schema}.records VALUES (1);"
+            ))
+            .unwrap();
+
+        let desired = format!("CREATE TABLE {schema}.records (id integer, label text);");
+        assert!(matches!(
+            migrate(client, &desired, false),
+            Err(Error::ActiveTransaction)
+        ));
+        let digits: String = client
+            .query_one("SHOW extra_float_digits", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(digits, "0");
+        let count = |client: &mut Client| -> i64 {
+            client
+                .query_one(&format!("SELECT COUNT(*) FROM {schema}.records"), &[])
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(count(client), 1);
+        client.batch_execute("ROLLBACK").unwrap();
+        assert_eq!(count(client), 0);
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn rejects_a_table_replaced_while_waiting_to_drop_it() {
+    TestDatabase::run(|client, schema, outside| {
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; CREATE SCHEMA {outside};
+             CREATE TABLE {schema}.retired (id integer);
+             INSERT INTO {schema}.retired VALUES (1);"
+            ))
+            .unwrap();
+        let oid: u32 = client
+            .query_one(
+                "SELECT $1::text::regclass::oid",
+                &[&format!("{schema}.retired")],
+            )
+            .unwrap()
+            .get(0);
+
+        thread::scope(|scope| {
+            let mut actor = client.transaction().unwrap();
+            actor
+                .batch_execute(&format!(
+                    "LOCK TABLE {schema}.retired IN ACCESS EXCLUSIVE MODE"
+                ))
+                .unwrap();
+
+            let (send_pid, receive_pid) = std::sync::mpsc::channel();
+            let worker = scope.spawn(move || {
+                let mut database = TestDatabase::connect();
+                let worker = &mut database.client;
+                worker.batch_execute("SET lock_timeout = '10s'").unwrap();
+                let pid: i32 = worker
+                    .query_one("SELECT pg_backend_pid()", &[])
+                    .unwrap()
+                    .get(0);
+                send_pid.send(pid).unwrap();
+                migrate(worker, &format!("CREATE SCHEMA {schema};"), true)
+            });
+            let pid = receive_pid.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let waiting: bool = actor.query_one(
+                    "SELECT EXISTS(SELECT FROM pg_locks WHERE pid = $1 AND relation = $2 AND NOT granted)",
+                    &[&pid, &oid],
+                ).unwrap().get(0);
+                if waiting {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "migration never waited for the table lock"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            actor
+                .batch_execute(&format!(
+                    "ALTER TABLE {schema}.retired SET SCHEMA {outside};
+                 CREATE TABLE {schema}.retired (id integer);
+                 INSERT INTO {schema}.retired VALUES (999);"
+                ))
+                .unwrap();
+            actor.commit().unwrap();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(Error::ConcurrentSchemaChange)
+            ));
+        });
+
+        for (namespace, expected) in [(schema, 999_i32), (outside, 1)] {
+            let id: i32 = client
+                .query_one(&format!("SELECT id FROM {namespace}.retired"), &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(id, expected);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn creates_schema_with_generated_ids_constraints_and_cyclic_foreign_keys() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.department (
+                 id SERIAL PRIMARY KEY,
+                 chair_id INTEGER,
+                 code TEXT UNIQUE,
+                 CONSTRAINT department_chair_fkey
+                     FOREIGN KEY (chair_id) REFERENCES {schema}.employee (id)
+             );
+             CREATE TABLE {schema}.employee (
+                 id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                 department_id INTEGER REFERENCES {schema}.department (id),
+                 email TEXT NOT NULL,
+                 CONSTRAINT employee_email_key UNIQUE (email)
+             );
+             CREATE INDEX employee_department_idx
+                 ON {schema}.employee USING btree (department_id);"
+        );
+
+        let report = migrate(client, &desired, false).unwrap();
+        assert!(report.applied_statements > 0);
+        assert!(report.skipped_drops.is_empty());
+
+        let department_id: i32 = client
+            .query_one(
+                &format!("INSERT INTO {schema}.department (code) VALUES ('R&D') RETURNING id"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let employee_id: i32 = client
+            .query_one(
+                &format!(
+                    "INSERT INTO {schema}.employee (department_id, email)
+                     VALUES ($1, 'chair@example.com') RETURNING id"
+                ),
+                &[&department_id],
+            )
+            .unwrap()
+            .get(0);
+        let updated = client
+            .execute(
+                &format!("UPDATE {schema}.department SET chair_id = $1 WHERE id = $2"),
+                &[&employee_id, &department_id],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let bad_department = client
+            .execute(
+                &format!("INSERT INTO {schema}.department (code) VALUES ('R&D')"),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(bad_department.code(), Some(&SqlState::UNIQUE_VIOLATION));
+
+        let bad_email = client
+            .execute(
+                &format!("INSERT INTO {schema}.employee (email) VALUES ('chair@example.com')"),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(bad_email.code(), Some(&SqlState::UNIQUE_VIOLATION));
+        assert_eq!(
+            bad_email.as_db_error().unwrap().constraint(),
+            Some("employee_email_key")
+        );
+
+        let bad_chair = client
+            .execute(
+                &format!("UPDATE {schema}.department SET chair_id = -1 WHERE id = $1"),
+                &[&department_id],
+            )
+            .unwrap_err();
+        assert_eq!(bad_chair.code(), Some(&SqlState::FOREIGN_KEY_VIOLATION));
+        assert_eq!(
+            bad_chair.as_db_error().unwrap().constraint(),
+            Some("department_chair_fkey")
+        );
+
+        let bad_department_id = client
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.employee (department_id, email)
+                     VALUES (-1, 'employee@example.com')"
+                ),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(
+            bad_department_id.code(),
+            Some(&SqlState::FOREIGN_KEY_VIOLATION)
+        );
+
+        let method: String = client
+            .query_one(
+                "SELECT am.amname
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_am am ON am.oid = c.relam
+                 WHERE n.nspname = $1 AND c.relname = 'employee_department_idx'",
+                &[&schema],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(method, "btree");
+        assert_eq!(
+            migrate(client, &desired, false).unwrap(),
+            MigrationReport::default()
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn applies_additive_type_and_constraint_changes_without_losing_rows() {
+    TestDatabase::run(|client, schema, _| {
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+                 CREATE TABLE {schema}.stock (
+                     id INTEGER PRIMARY KEY,
+                     label TEXT,
+                     quantity INTEGER NOT NULL,
+                     CONSTRAINT stock_quantity_key UNIQUE (quantity)
+                 );
+                 INSERT INTO {schema}.stock VALUES (1, 'Apples', 10), (2, 'Pears', 20);"
+            ))
+            .unwrap();
+
+        let desired = format!(
+            "CREATE TABLE {schema}.stock (
+                 id INTEGER PRIMARY KEY,
+                 label TEXT NOT NULL,
+                 quantity BIGINT NOT NULL,
+                 priority INTEGER DEFAULT 7 NOT NULL,
+                 CONSTRAINT stock_label_key UNIQUE (label)
+             );"
+        );
+        let report = migrate(client, &desired, false).unwrap();
+        assert!(report.applied_statements > 0);
+        assert!(report.skipped_drops.is_empty());
+
+        let rows: Vec<(i32, String, i64, i32)> = client
+            .query(
+                &format!("SELECT id, label, quantity, priority FROM {schema}.stock ORDER BY id"),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect();
+        assert_eq!(
+            rows,
+            [(1, "Apples".into(), 10, 7), (2, "Pears".into(), 20, 7)]
+        );
+
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.stock (id, label, quantity) VALUES (3, 'Limes', 10)"
+                ),
+                &[],
+            )
+            .unwrap();
+        let duplicate_label = client
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.stock (id, label, quantity) VALUES (4, 'Apples', 30)"
+                ),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(duplicate_label.code(), Some(&SqlState::UNIQUE_VIOLATION));
+        let missing_label = client
+            .execute(
+                &format!("INSERT INTO {schema}.stock (id, quantity) VALUES (4, 30)"),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(missing_label.code(), Some(&SqlState::NOT_NULL_VIOLATION));
+        assert_eq!(
+            migrate(client, &desired, false).unwrap(),
+            MigrationReport::default()
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn reports_disabled_drops_and_restricts_enabled_drops_to_declared_scope() {
+    TestDatabase::run(|client, schema, outside| {
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+                 CREATE SCHEMA {outside};
+                 CREATE TABLE {schema}.kept (id INTEGER PRIMARY KEY, old_column TEXT);
+                 CREATE TABLE {schema}.retired (id INTEGER PRIMARY KEY);
+                 CREATE TABLE {outside}.mentioned (id INTEGER PRIMARY KEY);
+                 CREATE TABLE {outside}.unmentioned (id INTEGER PRIMARY KEY);
+                 CREATE VIEW {outside}.retired_view AS SELECT id FROM {schema}.retired;
+                 CREATE VIEW {outside}.kept_view AS SELECT old_column FROM {schema}.kept;
+                 INSERT INTO {schema}.kept VALUES (1, 'keep until allowed');
+                 INSERT INTO {outside}.unmentioned VALUES (42);"
+            ))
+            .unwrap();
+
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.kept (id INTEGER PRIMARY KEY);
+             CREATE TABLE {outside}.mentioned (id INTEGER PRIMARY KEY);"
+        );
+
+        let report = migrate(client, &desired, false).unwrap();
+        assert_eq!(report.applied_statements, 0);
+        assert_eq!(report.skipped_drops.len(), 2);
+        assert!(report.skipped_drops.contains(&SkippedDrop::Table {
+            schema: schema.into(),
+            table: "retired".into(),
+        }));
+        assert!(report.skipped_drops.contains(&SkippedDrop::Column {
+            schema: schema.into(),
+            table: "kept".into(),
+            column: "old_column".into(),
+        }));
+        let retained: String = client
+            .query_one(&format!("SELECT old_column FROM {schema}.kept"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(retained, "keep until allowed");
+
+        assert_database_error(
+            migrate(client, &desired, true).unwrap_err(),
+            &SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        );
+        assert!(has_relation(client, &format!("{schema}.retired")));
+        assert!(has_relation(client, &format!("{outside}.retired_view")));
+
+        client
+            .batch_execute(&format!("DROP VIEW {outside}.retired_view"))
+            .unwrap();
+        assert_database_error(
+            migrate(client, &desired, true).unwrap_err(),
+            &SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        );
+        assert!(has_relation(client, &format!("{schema}.retired")));
+        assert!(has_relation(client, &format!("{outside}.kept_view")));
+
+        client
+            .batch_execute(&format!("DROP VIEW {outside}.kept_view"))
+            .unwrap();
+        let report = migrate(client, &desired, true).unwrap();
+        assert!(report.applied_statements > 0);
+        assert!(report.skipped_drops.is_empty());
+        assert!(!has_relation(client, &format!("{schema}.retired")));
+        let kept = client
+            .query_one(&format!("SELECT * FROM {schema}.kept"), &[])
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.get::<_, i32>(0), 1);
+        let unmentioned: i32 = client
+            .query_one(&format!("SELECT id FROM {outside}.unmentioned"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(unmentioned, 42);
+        assert_eq!(
+            migrate(client, &desired, true).unwrap(),
+            MigrationReport::default()
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn rolls_back_all_changes_when_existing_rows_violate_new_constraint() {
+    TestDatabase::run(|client, schema, _| {
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+                 CREATE TABLE {schema}.items (
+                     id INTEGER PRIMARY KEY,
+                     code TEXT NOT NULL,
+                     old_value INTEGER,
+                     CONSTRAINT items_old_value_key UNIQUE (old_value)
+                 );
+                 INSERT INTO {schema}.items VALUES (1, 'duplicate', 10), (2, 'duplicate', 20);"
+            ))
+            .unwrap();
+
+        let desired = format!(
+            "CREATE TABLE {schema}.items (
+                 id INTEGER PRIMARY KEY,
+                 code TEXT NOT NULL,
+                 old_value INTEGER,
+                 new_value TEXT,
+                 CONSTRAINT items_code_key UNIQUE (code)
+             );"
+        );
+        assert_database_error(
+            migrate(client, &desired, false).unwrap_err(),
+            &SqlState::UNIQUE_VIOLATION,
+        );
+
+        let rows = client
+            .query(&format!("SELECT * FROM {schema}.items ORDER BY id"), &[])
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, (id, old_value)) in rows.iter().zip([(1, 10), (2, 20)]) {
+            assert_eq!(row.len(), 3);
+            assert_eq!(row.get::<_, i32>(0), id);
+            assert_eq!(row.get::<_, &str>(1), "duplicate");
+            assert_eq!(row.get::<_, i32>(2), old_value);
+        }
+        let duplicate_old_value = client
+            .execute(
+                &format!("INSERT INTO {schema}.items VALUES (3, 'different', 10)"),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(
+            duplicate_old_value.code(),
+            Some(&SqlState::UNIQUE_VIOLATION)
+        );
+        assert_eq!(
+            duplicate_old_value.as_db_error().unwrap().constraint(),
+            Some("items_old_value_key")
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn rejects_dml_before_mutating_the_database() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.items (id INTEGER PRIMARY KEY);
+             INSERT INTO {schema}.items VALUES (1);"
+        );
+        let error = migrate(client, &desired, true).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
+        let schema_exists: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)",
+                &[&schema],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!schema_exists);
+    });
+}

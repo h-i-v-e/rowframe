@@ -1,0 +1,12 @@
+[package]
+name = "schema_conform"
+version = "0.1.0"
+edition = "2024"
+description = "Declarative SQL schema migrations for PostgreSQL, SQLite, and MariaDB"
+
+[dependencies]
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+postgres = "0.19"
+rusqlite = { version = "0.32.1", features = ["bundled", "hooks"] }
+sqlparser = "0.64"
+thiserror = "2"
