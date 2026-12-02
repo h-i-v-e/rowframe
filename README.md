@@ -8,11 +8,25 @@ Apply a desired SQL schema to an existing database. Choose the target adapter an
 | SQLite | PostgreSQL, SQLite, MariaDB |
 | MariaDB | PostgreSQL, SQLite, MariaDB |
 
+### Cargo features
+
+The `postgres`, `sqlite`, and `mariadb` features are enabled by default. Turn off default features to build with only the adapters you use.
+
+```toml
+schema_conform = { path = "../schema_conform", default-features = false, features = ["sqlite"] }
+```
+
+Each database feature enables its migration adapter and driver. PostgreSQL DDL parsing is available in every build as a common schema input. Native SQLite and MariaDB input require their corresponding features. Requesting a disabled adapter through `Schema` returns `FeatureDisabled`.
+
+Enable `query-analysis` alongside `postgres` or `sqlite` to expose that dialect's query analyzer. For SQLite with analysis, set `default-features = false` and `features = ["sqlite", "query-analysis"]`.
+
 ### Reuse one schema across targets
 
 Parse a schema once with `Schema::parse`. `validate_for` checks each requested target's representation before you apply any changes. Each adapter's `migrate_schema` uses the same parsed schema and checks its live catalog, session, and existing data when applying changes.
 
 ```rust,no_run
+# #[cfg(all(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
+# {
 use rusqlite::Connection;
 use schema_conform::{
     Dialect, MigrationOptions, Schema, SqliteDateStorage, SqliteOptions,
@@ -38,6 +52,7 @@ schema.validate_for(
 )?;
 let mut db = Connection::open("app.db")?;
 sqlite::migrate_schema(&mut db, &schema, &options)?;
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -62,9 +77,43 @@ SQLite uses UTC for translated current date and time defaults. Numeric timestamp
 
 Both SQLite and MariaDB let you reject generated-only identity and nullable index ordering differences. MariaDB also lets you opt into a bounded decimal for unbounded `NUMERIC` and decline conversion of `TIMESTAMPTZ` to MariaDB `TIMESTAMP`. Type-specific choices apply to translated DDL. `allow_drops` applies to every adapter.
 
+### Infer SQL result columns
+
+Pass a parsed `Schema` and a PostgreSQL or SQLite statement to the corresponding `infer_columns` function. It returns `Vec<ResultColumn>` in projection order, including duplicate names and wildcard expansions. A direct reference inherits its column name. A computed output expression requires an explicit alias. Column alias lists on CTEs or PostgreSQL derived tables can also name projected expressions. Analysis uses the schema and the SQL text without executing the supplied statement.
+
+```rust
+# #[cfg(all(feature = "query-analysis", feature = "postgres", feature = "sqlite"))]
+# {
+use schema_conform::schema::{ColumnType, IntegerWidth};
+use schema_conform::{Dialect, Schema, SqliteOptions, postgres, sqlite};
+
+let schema = Schema::parse(
+    "CREATE TABLE account (id bigint PRIMARY KEY, email text)",
+    Dialect::Postgres,
+)?;
+let sql = "SELECT a.email AS contact, a.id FROM account AS a";
+let columns = postgres::infer_columns(&schema, sql)?;
+assert_eq!(columns[0].name, "contact");
+assert_eq!(columns[0].column_type, ColumnType::Text);
+assert_eq!(columns[1].column_type, ColumnType::Integer(IntegerWidth::Big));
+
+let sqlite_columns = sqlite::infer_columns(&schema, sql, &SqliteOptions::default())?;
+assert_eq!(sqlite_columns, columns);
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The analyzer binds names within joins, nested queries and CTEs, resolves compound query output by position, and supports `INSERT`, `UPDATE`, and `DELETE` projections with `RETURNING`. Type inference covers literals, casts, operators, conditional expressions, common window and aggregate functions, and built-in signatures. It reports unsupported SQL, unknown or ambiguous references, missing output aliases, and unresolved result types as `QueryTypeError`. Use `infer_columns_with_options` for placeholder type hints. PostgreSQL also accepts a schema search path and additional scalar function signatures.
+
+PostgreSQL built-in metadata comes from the PostgreSQL 18 bootstrap catalog. SQLite built-ins follow the bundled SQLite version. The supported subset uses schema tables, derived queries, and CTEs as `FROM` sources. Table-valued functions, mutually recursive CTEs, and expression wildcards produce unsupported-construct errors.
+
+Use the same `SqliteOptions` as the migration when analyzing a translated SQLite schema. Direct SQLite references report types from the declaration or selected storage representation. SQLite values can vary by row in ordinary tables. When an expression can return different storage classes, or its result type depends on an untyped column, `infer_columns` returns a type error. Use an explicit cast to choose a representation. [SQLite typing rules](https://www.sqlite.org/datatype3.html)
+
 ### PostgreSQL target
 
 ```rust,no_run
+# #[cfg(feature = "postgres")]
+# {
 use postgres::{Client, NoTls};
 use schema_conform::postgres::migrate;
 
@@ -77,6 +126,7 @@ let schema_sql = r#"
 "#;
 let report = migrate(&mut client, schema_sql, false)?;
 println!("Applied {} statements", report.applied_statements);
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -97,6 +147,8 @@ Migration calls on the same database serialize using a transaction-scoped adviso
 Pass `SourceDialect::Postgres` to use the same PostgreSQL schema file with SQLite. Pass `SourceDialect::Sqlite` for a native SQLite file containing ordinary `CREATE TABLE` and `CREATE [UNIQUE] INDEX` statements. Native schema expressions can use functions and collations supplied by the bundled SQLite library.
 
 ```rust,no_run
+# #[cfg(feature = "sqlite")]
+# {
 use rusqlite::Connection;
 use schema_conform::sqlite::{SourceDialect, migrate};
 
@@ -111,6 +163,7 @@ let schema_sql = r#"
 let mut connection = Connection::open("app.db")?;
 let report = migrate(&mut connection, schema_sql, SourceDialect::Postgres, false)?;
 println!("Applied {} statements", report.applied_statements);
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -134,6 +187,8 @@ SQLite rebuilds a table when needed and copies existing rows by column name. Cha
 Use MariaDB 10.11 or newer and select an existing database when opening the connection. Pass `SourceDialect::Postgres` to use the same PostgreSQL schema file or `SourceDialect::MariaDb` for native MariaDB DDL. The adapter supports ordinary InnoDB tables, common types and literal defaults, primary and unique keys, foreign keys, and column indexes.
 
 ```rust,no_run
+# #[cfg(feature = "mariadb")]
+# {
 use mysql::Conn;
 use schema_conform::mariadb::{SourceDialect, migrate};
 
@@ -148,6 +203,7 @@ let schema_sql = r#"
 let mut connection = Conn::new("mysql://app:password@localhost:3306/app")?;
 let report = migrate(&mut connection, schema_sql, SourceDialect::Postgres, false)?;
 println!("Applied {} statements", report.applied_statements);
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -165,4 +221,4 @@ Constraints and indexes belonging to declared tables are reconciled in either mo
 
 ### Tests
 
-`cargo test` runs unit tests and the in-memory SQLite integration suite. To run the PostgreSQL integration suite, point `SCHEMA_CONFORM_TEST_DATABASE_URL` at a disposable PostgreSQL 15 or newer database and run `cargo test --test postgres_migration -- --ignored`. To run the MariaDB integration suite, set `SCHEMA_CONFORM_TEST_MARIADB_URL` to a disposable MariaDB server with credentials that can create and drop test databases, then run `cargo test --test mariadb_migration -- --ignored`.
+`cargo test` runs unit tests and the in-memory SQLite integration suite. Run `cargo test --features query-analysis` to include the offline query inference suite. To run the PostgreSQL migrations and query metadata comparisons, point `SCHEMA_CONFORM_TEST_DATABASE_URL` at a disposable PostgreSQL 15 or newer database and run `cargo test --features query-analysis --test postgres_migration --test query_inference -- --ignored`. To run the MariaDB integration suite, set `SCHEMA_CONFORM_TEST_MARIADB_URL` to a disposable MariaDB server with credentials that can create and drop test databases, then run `cargo test --test mariadb_migration -- --ignored`.

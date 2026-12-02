@@ -5,6 +5,7 @@ use std::{
 
 use rusqlite::{
     Batch, Connection, ErrorCode,
+    fallible_iterator::FallibleIterator,
     hooks::{AuthAction, AuthContext, Authorization},
 };
 
@@ -17,7 +18,7 @@ enum Kind {
     Index,
 }
 
-pub(crate) fn load(scratch: &Connection, sql: &str) -> Result<(), Error> {
+pub(crate) fn load(scratch: &mut Connection, sql: &str) -> Result<(), Error> {
     if sql.contains('\0') {
         return Err(Error::InvalidSchema("SQL contains a NUL byte".into()));
     }
@@ -39,17 +40,23 @@ pub(crate) fn load(scratch: &Connection, sql: &str) -> Result<(), Error> {
         start = end + 1;
     }
 
-    scratch.authorizer(Some(|context: AuthContext<'_>| authorize(context, false)));
+    scratch
+        .authorizer(Some(|context: AuthContext<'_>| authorize(context, false)))
+        .map_err(declaration_error)?;
     let result = tables
         .into_iter()
         .chain(indexes)
         .try_for_each(|sql| execute_declaration(scratch, &sql))
         .and_then(|()| {
-            scratch.authorizer(Some(|context: AuthContext<'_>| authorize(context, true)));
+            scratch
+                .authorizer(Some(|context: AuthContext<'_>| authorize(context, true)))
+                .map_err(declaration_error)?;
             validate_defaults(scratch)
         });
-    scratch.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    result
+    let cleared = scratch
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .map_err(declaration_error);
+    result.and(cleared)
 }
 
 fn validate_defaults(scratch: &Connection) -> Result<(), Error> {

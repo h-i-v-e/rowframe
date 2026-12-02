@@ -3,8 +3,10 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
+#[cfg(feature = "postgres")]
 use crate::model::QualifiedName;
 
+#[cfg(feature = "postgres")]
 impl QualifiedName {
     pub(crate) fn quoted(&self) -> String {
         format!(
@@ -15,6 +17,7 @@ impl QualifiedName {
     }
 }
 
+#[cfg(feature = "postgres")]
 pub(super) fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
@@ -29,7 +32,7 @@ pub(super) fn valid_schema(schema: &str) -> bool {
 }
 
 // Match supported built-in types by spelling rather than carrying parser or catalog SQL into DDL.
-pub(super) fn canonical_type(sql: &str) -> Option<String> {
+pub(crate) fn canonical_type(sql: &str) -> Option<String> {
     let lower = sql.to_ascii_lowercase();
     let mut name = lower.trim();
     let is_array = name.ends_with("[]");

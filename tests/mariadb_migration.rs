@@ -1,3 +1,5 @@
+#![cfg(feature = "mariadb")]
+
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,6 +93,7 @@ fn assert_server_error(error: mysql::Error, code: u16) {
 #[ignore = "requires SCHEMA_CONFORM_TEST_MARIADB_URL"]
 fn applies_shared_sqlite_and_native_mariadb_sources_and_decimal_options() {
     TestDatabase::run(|connection, database| {
+        #[cfg(feature = "sqlite")]
         let sqlite = Schema::parse(
             "CREATE TABLE portable_item (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL UNIQUE, day DATE DEFAULT CURRENT_DATE)",
             Dialect::Sqlite,
@@ -117,6 +120,7 @@ fn applies_shared_sqlite_and_native_mariadb_sources_and_decimal_options() {
             ..MigrationOptions::default()
         };
         for (schema, table) in [
+            #[cfg(feature = "sqlite")]
             (&sqlite, "portable_item"),
             (&native, "native_item"),
             (&postgres, "prices"),
@@ -138,13 +142,16 @@ fn applies_shared_sqlite_and_native_mariadb_sources_and_decimal_options() {
                 0
             );
         }
-        connection
-            .query_drop("INSERT INTO portable_item (label) VALUES ('first')")
-            .unwrap();
-        let result: Option<(u64, bool)> = connection
-            .query_first("SELECT id, day = CURRENT_DATE FROM portable_item")
-            .unwrap();
-        assert_eq!(result, Some((1, true)));
+        #[cfg(feature = "sqlite")]
+        {
+            connection
+                .query_drop("INSERT INTO portable_item (label) VALUES ('first')")
+                .unwrap();
+            let result: Option<(u64, bool)> = connection
+                .query_first("SELECT id, day = CURRENT_DATE FROM portable_item")
+                .unwrap();
+            assert_eq!(result, Some((1, true)));
+        }
         let data_type: Option<String> = connection.query_first(
             "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'prices'",
         ).unwrap();

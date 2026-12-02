@@ -1,3 +1,5 @@
+#![cfg(feature = "postgres")]
+
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -5,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postgres::error::SqlState;
 use postgres::{Client, NoTls};
-use schema_conform::postgres::{migrate, migrate_schema};
-use schema_conform::{
-    Dialect, Error, MigrationOptions, MigrationReport, Schema, SkippedDrop, Target,
-};
+use schema_conform::postgres::migrate;
+#[cfg(any(feature = "sqlite", feature = "mariadb"))]
+use schema_conform::{Dialect, MigrationOptions, Schema, Target, postgres::migrate_schema};
+use schema_conform::{Error, MigrationReport, SkippedDrop};
 
 const TEST_DATABASE_URL: &str = "SCHEMA_CONFORM_TEST_DATABASE_URL";
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -71,16 +73,19 @@ fn assert_database_error(error: Error, expected: &SqlState) {
 }
 
 #[test]
+#[cfg(any(feature = "sqlite", feature = "mariadb"))]
 #[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
 fn applies_and_reapplies_native_sqlite_and_mariadb_sources() {
     TestDatabase::run(|client, prefix, _| {
         let options = MigrationOptions::default();
         for (suffix, dialect, identity) in [
+            #[cfg(feature = "sqlite")]
             (
                 "sqlite",
                 Dialect::Sqlite,
                 "INTEGER PRIMARY KEY AUTOINCREMENT",
             ),
+            #[cfg(feature = "mariadb")]
             (
                 "mariadb",
                 Dialect::MariaDb,

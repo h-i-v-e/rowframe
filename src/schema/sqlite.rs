@@ -24,11 +24,11 @@ use crate::{
 type ExtractedSchema = (Vec<String>, Result<Schema, Error>);
 
 pub(super) fn parse(sql: &str) -> Result<ExtractedSchema, Error> {
-    let scratch = Connection::open_in_memory().map_err(read_error)?;
+    let mut scratch = Connection::open_in_memory().map_err(read_error)?;
     scratch
         .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)
         .map_err(read_error)?;
-    native::load(&scratch, sql)?;
+    native::load(&mut scratch, sql)?;
 
     let mut statement = scratch
         .prepare(

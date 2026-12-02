@@ -10,7 +10,7 @@ pub enum IntegerWidth {
 }
 
 /// Column types understood by the shared schema model.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ColumnType {
     /// Signed fixed-width integer.
     Integer(IntegerWidth),
@@ -75,7 +75,7 @@ pub enum DefaultValue {
 }
 
 impl ColumnType {
-    pub(super) fn from_postgres(spelling: String) -> Self {
+    pub(crate) fn from_postgres(spelling: String) -> Self {
         if let Some(element) = spelling.strip_suffix("[]") {
             return Self::Array(Box::new(Self::from_postgres(element.to_owned())));
         }
@@ -102,6 +102,7 @@ impl ColumnType {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     pub(super) fn postgres_sql(&self) -> String {
         match self {
             Self::Integer(IntegerWidth::Small) => "smallint".into(),
@@ -219,6 +220,7 @@ impl DefaultValue {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     pub(super) fn postgres_sql(&self) -> String {
         match self {
             Self::Boolean(true) => "TRUE".into(),
@@ -242,6 +244,7 @@ impl DefaultValue {
     }
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
 fn with_precision(base: &str, precision: Option<impl std::fmt::Display>) -> String {
     precision.map_or_else(
         || base.to_owned(),
@@ -249,6 +252,7 @@ fn with_precision(base: &str, precision: Option<impl std::fmt::Display>) -> Stri
     )
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
 fn temporal_name(base: &str, precision: Option<u8>, with_time_zone: bool) -> String {
     let zone = if with_time_zone { "with" } else { "without" };
     format!("{} {zone} time zone", with_precision(base, precision))

@@ -3,12 +3,39 @@
 use rusqlite::{Connection, TransactionBehavior, config::DbConfig};
 
 use crate::{Dialect, Error, MigrationOptions, MigrationReport, Schema, SqliteOptions};
+#[cfg(feature = "query-analysis")]
+use crate::{QueryTypeError, QueryTypeOptions, ResultColumn, query};
 
 mod foreign_keys;
 pub(crate) mod native;
 mod reconcile;
 mod sql;
 mod storage;
+
+/// Infer a SQLite statement's result column names and types in output order.
+///
+/// For translated schemas, use the same storage choices as the migration.
+/// A computed result expression requires an alias. Expressions with varying
+/// SQLite storage classes require a cast or produce a type inference error.
+#[cfg(feature = "query-analysis")]
+pub fn infer_columns(
+    schema: &Schema,
+    sql: &str,
+    storage: &SqliteOptions,
+) -> Result<Vec<ResultColumn>, QueryTypeError> {
+    infer_columns_with_options(schema, sql, storage, &QueryTypeOptions::default())
+}
+
+/// Infer SQLite result columns with the caller's placeholder type hints.
+#[cfg(feature = "query-analysis")]
+pub fn infer_columns_with_options(
+    schema: &Schema,
+    sql: &str,
+    storage: &SqliteOptions,
+    options: &QueryTypeOptions,
+) -> Result<Vec<ResultColumn>, QueryTypeError> {
+    query::infer_sqlite(schema, sql, storage, options)
+}
 
 /// SQL dialect used by the desired schema file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +73,7 @@ pub fn migrate(
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
     migrate_prepared(connection, allow_drops, || {
-        let desired = validation_database()?;
+        let mut desired = validation_database()?;
         let managed = match source_dialect {
             SourceDialect::Postgres => {
                 let schema = crate::postgres::parser::parse(schema_sql)?;
@@ -57,7 +84,7 @@ pub fn migrate(
                 !schema.schemas.is_empty()
             }
             SourceDialect::Sqlite => {
-                native::load(&desired, schema_sql)?;
+                native::load(&mut desired, schema_sql)?;
                 false
             }
         };

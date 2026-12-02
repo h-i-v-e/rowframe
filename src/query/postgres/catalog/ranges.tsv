@@ -1,0 +1,6 @@
+daterange	date	datemultirange
+int4range	int4	int4multirange
+int8range	int8	int8multirange
+numrange	numeric	nummultirange
+tsrange	timestamp	tsmultirange
+tstzrange	timestamptz	tstzmultirange

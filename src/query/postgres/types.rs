@@ -1,0 +1,216 @@
+use sqlparser::ast::{ArrayElemTypeDef, DataType, ObjectNamePart};
+
+use crate::schema::{ColumnType, IntegerWidth};
+
+use super::catalog::{self, Coercion};
+use crate::query::{ExprType, QueryTypeError, error_unsupported, type_mismatch};
+
+pub(super) fn id(ty: &ColumnType) -> Option<&'static str> {
+    Some(match ty {
+        ColumnType::Integer(IntegerWidth::Small) => "int2",
+        ColumnType::Integer(IntegerWidth::Regular) => "int4",
+        ColumnType::Integer(IntegerWidth::Big) => "int8",
+        ColumnType::Boolean => "bool",
+        ColumnType::Real => "float4",
+        ColumnType::Double => "float8",
+        ColumnType::Decimal { .. } => "numeric",
+        ColumnType::Text => "text",
+        ColumnType::Character(_) => "bpchar",
+        ColumnType::Varchar(_) => "varchar",
+        ColumnType::Bytes => "bytea",
+        ColumnType::Date => "date",
+        ColumnType::Time { with_time_zone, .. } => {
+            if *with_time_zone {
+                "timetz"
+            } else {
+                "time"
+            }
+        }
+        ColumnType::Timestamp { with_time_zone, .. } => {
+            if *with_time_zone {
+                "timestamptz"
+            } else {
+                "timestamp"
+            }
+        }
+        ColumnType::Uuid => "uuid",
+        ColumnType::Json { binary } => {
+            if *binary {
+                "jsonb"
+            } else {
+                "json"
+            }
+        }
+        ColumnType::Array(element) => catalog::pg_type(id(element)?)?.array?,
+        ColumnType::PostgresSpecific(name) => {
+            let base = name.split_once('(').map_or(name.as_str(), |(base, _)| base);
+            match base {
+                "character" => "bpchar",
+                "\"char\"" => "char",
+                "bit varying" => "varbit",
+                _ => catalog::pg_type(base)?.name,
+            }
+        }
+    })
+}
+
+pub(super) fn expr_id(ty: &ExprType) -> Result<Option<&'static str>, QueryTypeError> {
+    match ty {
+        ExprType::Known(ty) => id(ty)
+            .map(Some)
+            .ok_or_else(|| error_unsupported(format!("PostgreSQL type {ty:?}"))),
+        ExprType::Null | ExprType::UnknownString | ExprType::Parameter(_) => Ok(None),
+        ExprType::Dynamic => Err(error_unsupported("dynamic PostgreSQL expression")),
+    }
+}
+
+pub(super) fn column(name: &str) -> Result<ColumnType, QueryTypeError> {
+    if let Some(element) = catalog::pg_type(name).and_then(|ty| ty.element)
+        && name.starts_with('_')
+    {
+        return column(element).map(|element| ColumnType::Array(Box::new(element)));
+    }
+    let spelling = match name {
+        "bpchar" => "character".to_owned(),
+        "varbit" => "bit varying".to_owned(),
+        "char" => "\"char\"".to_owned(),
+        "bit" => "bit".to_owned(),
+        _ => crate::postgres::sql::canonical_type(name).unwrap_or_else(|| name.to_owned()),
+    };
+    match catalog::pg_type(name) {
+        Some(ty) if !ty.pseudo || matches!(name, "record" | "void") => {
+            Ok(ColumnType::from_postgres(spelling))
+        }
+        _ => Err(error_unsupported(format!("PostgreSQL type {name}"))),
+    }
+}
+
+pub(super) fn data_type(data_type: &DataType) -> Result<ColumnType, QueryTypeError> {
+    match data_type {
+        DataType::Array(
+            ArrayElemTypeDef::SquareBracket(element, _) | ArrayElemTypeDef::Qualified(element, _),
+        ) => {
+            let element = self::data_type(element)?;
+            if matches!(element, ColumnType::Array(_)) {
+                return Ok(element);
+            }
+            let array = ColumnType::Array(Box::new(element));
+            if id(&array).is_some() {
+                return Ok(array);
+            }
+        }
+        DataType::Custom(name, modifiers) if modifiers.is_empty() => {
+            let parts = name.0.as_slice();
+            let unqualified = match parts {
+                [ObjectNamePart::Identifier(name)] => Some(name),
+                [
+                    ObjectNamePart::Identifier(schema),
+                    ObjectNamePart::Identifier(name),
+                ] if normalized_identifier(schema) == "pg_catalog" => Some(name),
+                _ => None,
+            };
+            if let Some(name) = unqualified {
+                let name_value = normalized_identifier(name);
+                if let Some(canonical) = catalog::pg_type(&name_value) {
+                    return column(canonical.name);
+                }
+                if name.quote_style.is_some() {
+                    return Err(error_unsupported(format!("PostgreSQL type {data_type}")));
+                }
+            } else {
+                return Err(error_unsupported(format!("PostgreSQL type {data_type}")));
+            }
+        }
+        _ => {}
+    }
+    let canonical = crate::postgres::sql::canonical_type(&data_type.to_string())
+        .ok_or_else(|| error_unsupported(format!("PostgreSQL type {data_type}")))?;
+    Ok(ColumnType::from_postgres(canonical))
+}
+
+pub(super) fn implicitly_casts(source: &str, target: &str) -> bool {
+    casts(source, target, Coercion::Implicit)
+}
+
+pub(super) fn assignment_casts(source: &str, target: &str) -> bool {
+    casts(source, target, Coercion::Assignment)
+}
+
+pub(super) fn explicitly_casts(source: &str, target: &str) -> bool {
+    casts(source, target, Coercion::Explicit)
+}
+
+fn casts(source: &str, target: &str, context: Coercion) -> bool {
+    if source == target {
+        return true;
+    }
+    if let Some((required, _)) = catalog::cast(source, target) {
+        return context >= required;
+    }
+    let (Some(source), Some(target)) = (catalog::pg_type(source), catalog::pg_type(target)) else {
+        return false;
+    };
+    if let (Some(source), Some(target)) = (source.element, target.element)
+        && casts(source, target, context)
+    {
+        return true;
+    }
+    !target.pseudo
+        && ((context >= Coercion::Assignment && target.category == b'S')
+            || (context == Coercion::Explicit && source.category == b'S'))
+}
+
+pub(super) fn binary_cast(source: &str, target: &str) -> bool {
+    source == target || catalog::cast(source, target).is_some_and(|(_, binary)| binary)
+}
+
+pub(super) fn common_id<'a>(types: &[Option<&'a str>]) -> Option<&'a str> {
+    let mut types = types.iter().flatten();
+    let Some(&first) = types.next() else {
+        return Some("text");
+    };
+    let first_type = catalog::pg_type(first)?;
+    let mut preferred = first_type.preferred;
+    let mut candidate = first;
+    for &next in types {
+        if next == candidate {
+            continue;
+        }
+        let ty = catalog::pg_type(next)?;
+        if ty.category != first_type.category {
+            return None;
+        }
+        if !preferred && implicitly_casts(candidate, next) && !implicitly_casts(next, candidate) {
+            candidate = next;
+            preferred = ty.preferred;
+        }
+    }
+    Some(candidate)
+}
+
+pub(in crate::query) fn common_type(types: &[ExprType]) -> Result<ExprType, QueryTypeError> {
+    if let Some(ExprType::Known(first)) = types.first()
+        && types
+            .iter()
+            .all(|other| matches!(other, ExprType::Known(ty) if ty == first))
+    {
+        return Ok(ExprType::Known(first.clone()));
+    }
+    let ids = types.iter().map(expr_id).collect::<Result<Vec<_>, _>>()?;
+    let candidate = common_id(&ids)
+        .filter(|candidate| {
+            ids.iter()
+                .flatten()
+                .all(|id| implicitly_casts(id, candidate))
+        })
+        .ok_or_else(|| type_mismatch(format!("no PostgreSQL common type for {types:?}")))?;
+    column(candidate).map(ExprType::Known)
+}
+
+fn normalized_identifier(name: &sqlparser::ast::Ident) -> String {
+    if name.quote_style.is_some() {
+        name.value.clone()
+    } else {
+        name.value.to_ascii_lowercase()
+    }
+}

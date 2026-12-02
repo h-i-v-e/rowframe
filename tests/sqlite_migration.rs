@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 use rusqlite::{Connection, ErrorCode};
 use schema_conform::sqlite::{SourceDialect, migrate};
 use schema_conform::{Error, MigrationReport, SkippedDrop};

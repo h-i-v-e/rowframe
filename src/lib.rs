@@ -1,14 +1,32 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "mariadb")]
 pub mod mariadb;
 mod model;
 mod options;
+#[cfg(feature = "postgres")]
 pub mod postgres;
+// Keep the shared PostgreSQL DDL parser available without the database driver.
+#[cfg(not(feature = "postgres"))]
+mod postgres;
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "sqlite")
+))]
+mod query;
 pub mod schema;
+#[cfg(feature = "sqlite")]
 pub mod sqlite;
 
 pub use options::*;
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "sqlite")
+))]
+pub use query::{
+    QueryFunctionSignature, QuerySpan, QueryTypeError, QueryTypeOptions, ResultColumn,
+};
 pub use schema::{Dialect, Schema, Target};
 
 /// The outcome of a successful migration, including any disabled drops.
@@ -42,6 +60,9 @@ pub enum Error {
     /// A definition or change is outside this adapter's supported subset.
     #[error("unsupported schema or migration: {0}")]
     Unsupported(String),
+    /// The operation requires a database adapter disabled at compile time.
+    #[error("enable the {feature} Cargo feature to use this database adapter")]
+    FeatureDisabled { feature: &'static str },
     /// A desired schema could not be represented on a requested target.
     #[error("{target} schema validation failed: {source}")]
     TargetValidation {
@@ -62,6 +83,7 @@ pub enum Error {
     #[error("PostgreSQL schema changed while acquiring migration table locks")]
     ConcurrentSchemaChange,
     /// PostgreSQL rejected an operation or the connection failed.
+    #[cfg(feature = "postgres")]
     #[error("{operation}: {}", postgres_error_message(.source))]
     Database {
         operation: String,
@@ -69,6 +91,7 @@ pub enum Error {
         source: ::postgres::Error,
     },
     /// SQLite rejected an operation or the connection failed.
+    #[cfg(feature = "sqlite")]
     #[error("{operation}: {source}")]
     SqliteDatabase {
         operation: String,
@@ -76,6 +99,7 @@ pub enum Error {
         source: rusqlite::Error,
     },
     /// MariaDB rejected an operation or the connection failed.
+    #[cfg(feature = "mariadb")]
     #[error("{operation}: {source}")]
     MariaDbDatabase {
         operation: String,
@@ -93,6 +117,7 @@ pub enum Error {
     },
 }
 
+#[cfg(feature = "postgres")]
 fn postgres_error_message(error: &::postgres::Error) -> String {
     match error.as_db_error() {
         Some(database) => format!("{} ({})", database.message(), database.code().code()),
@@ -100,6 +125,7 @@ fn postgres_error_message(error: &::postgres::Error) -> String {
     }
 }
 
+#[cfg(feature = "postgres")]
 impl From<::postgres::Error> for Error {
     fn from(source: ::postgres::Error) -> Self {
         Self::Database {

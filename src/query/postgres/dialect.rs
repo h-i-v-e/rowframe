@@ -1,0 +1,191 @@
+use std::collections::BTreeMap;
+
+use sqlparser::{
+    ast::{Expr, Ident, Statement},
+    dialect::PostgreSqlDialect,
+    parser::{Parser, ParserError},
+};
+
+use crate::{
+    QueryTypeError, QueryTypeOptions,
+    schema::{ColumnType, QualifiedName, Table},
+};
+
+use super::super::{
+    Analyzer, ExprType, Projection,
+    dialect::{BindingRules, CteRules, DmlRules, JoinKind, JoinRules, QueryDialect},
+    resolve::{Ctes, Scope},
+    type_mismatch,
+};
+
+pub(in crate::query) struct Postgres<'a>(pub &'a BTreeMap<QualifiedName, Table>);
+
+impl QueryDialect for Postgres<'_> {
+    fn parse(&self, sql: &str) -> Result<Vec<Statement>, ParserError> {
+        Parser::parse_sql(&PostgreSqlDialect {}, sql)
+    }
+
+    fn relation(
+        &self,
+        names: &[String],
+        options: &QueryTypeOptions,
+    ) -> Option<(Vec<String>, Vec<Projection>)> {
+        let lookup = |schema: &str, name: &str| {
+            self.0.get_key_value(&QualifiedName {
+                schema: schema.into(),
+                name: name.into(),
+            })
+        };
+        let (name, table) = match names {
+            [name] if options.search_path.is_empty() => lookup("public", name),
+            [name] => options
+                .search_path
+                .iter()
+                .find_map(|schema| lookup(schema, name)),
+            [schema, name] => lookup(schema, name),
+            _ => None,
+        }?;
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| Projection {
+                name: Some(column.name.clone()),
+                ty: ExprType::Known(column.data_type.clone()),
+                span: None,
+            })
+            .collect();
+        Some((vec![name.schema.clone(), name.name.clone()], columns))
+    }
+
+    fn expression(
+        &self,
+        analyzer: &Analyzer<'_, Self>,
+        expr: &Expr,
+        scope: &Scope<'_>,
+        ctes: &Ctes<'_>,
+    ) -> Result<ExprType, QueryTypeError> {
+        super::expression(analyzer, expr, scope, ctes)
+    }
+
+    fn common_type(&self, types: &[ExprType]) -> Result<ExprType, QueryTypeError> {
+        super::common_type(types)
+    }
+
+    fn check_predicate(
+        &self,
+        analyzer: &Analyzer<'_, Self>,
+        ty: &ExprType,
+    ) -> Result<(), QueryTypeError> {
+        match ty {
+            ExprType::Known(ColumnType::Boolean) | ExprType::Null | ExprType::UnknownString => {
+                Ok(())
+            }
+            ExprType::Parameter(_) => analyzer.constrain(ty, &ColumnType::Boolean),
+            _ => Err(type_mismatch(format!(
+                "expected a boolean predicate, got {ty:?}"
+            ))),
+        }
+    }
+
+    fn boolean_type(&self) -> ColumnType {
+        ColumnType::Boolean
+    }
+
+    fn identifier(&self, ident: &Ident) -> String {
+        if ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+
+    fn same_identifier(&self, left: &str, right: &str) -> bool {
+        left == right
+    }
+
+    fn output_type(&self, ty: ExprType) -> ExprType {
+        match ty {
+            ExprType::UnknownString | ExprType::Null => ExprType::Known(ColumnType::Text),
+            ty => ty,
+        }
+    }
+
+    fn value_identifier(&self, ident: &Ident) -> Option<ColumnType> {
+        (ident.quote_style.is_none()
+            && [
+                "CURRENT_ROLE",
+                "CURRENT_USER",
+                "SESSION_USER",
+                "USER",
+                "CURRENT_SCHEMA",
+                "CURRENT_CATALOG",
+            ]
+            .iter()
+            .any(|name| ident.value.eq_ignore_ascii_case(name)))
+        .then(|| ColumnType::PostgresSpecific("name".into()))
+    }
+
+    fn infers_parameters(&self) -> bool {
+        true
+    }
+
+    fn rules(&self) -> &'static BindingRules {
+        &RULES
+    }
+
+    fn using_column_type(
+        &self,
+        analyzer: &Analyzer<'_, Self>,
+        _kind: JoinKind,
+        left: &ExprType,
+        right: &ExprType,
+    ) -> Result<ExprType, QueryTypeError> {
+        analyzer.common_type(&[left.clone(), right.clone()])
+    }
+
+    fn validate_recursive_cte(
+        &self,
+        name: &Ident,
+        anchor: &[Projection],
+        columns: &[Projection],
+    ) -> Result<(), QueryTypeError> {
+        if anchor
+            .iter()
+            .map(|column| &column.ty)
+            .eq(columns.iter().map(|column| &column.ty))
+        {
+            Ok(())
+        } else {
+            Err(type_mismatch(format!(
+                "recursive common table expression {name} changes the anchor's column types"
+            )))
+        }
+    }
+}
+
+static RULES: BindingRules = BindingRules {
+    table_queries: true,
+    predicate_aliases: false,
+    distinct_on: true,
+    qualified_wildcard_depth: 2,
+    table_column_aliases: true,
+    joins: JoinRules {
+        left_to_right: false,
+        using_aliases: true,
+        lateral: true,
+        unique_using_keys: true,
+        using_keys_first: true,
+    },
+    ctes: CteRules {
+        forward_references: false,
+        exact_alias_count: false,
+        modifying_queries: true,
+    },
+    dml: DmlRules {
+        returning_unaliased_target: false,
+        conflict_prefers_target: false,
+        insert_prefix: true,
+        delete_using: true,
+        assignment_default: true,
+    },
+};

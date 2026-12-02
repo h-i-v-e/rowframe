@@ -1,0 +1,2766 @@
+RI_FKey_cascade_del		trigger		f	0		0
+RI_FKey_cascade_upd		trigger		f	0		0
+RI_FKey_check_ins		trigger		f	0		0
+RI_FKey_check_upd		trigger		f	0		0
+RI_FKey_noaction_del		trigger		f	0		0
+RI_FKey_noaction_upd		trigger		f	0		0
+RI_FKey_restrict_del		trigger		f	0		0
+RI_FKey_restrict_upd		trigger		f	0		0
+RI_FKey_setdefault_del		trigger		f	0		0
+RI_FKey_setdefault_upd		trigger		f	0		0
+RI_FKey_setnull_del		trigger		f	0		0
+RI_FKey_setnull_upd		trigger		f	0		0
+abbrev	cidr	text		f	0		0
+abbrev	inet	text		f	0		0
+abs	float4	float4		f	0		0
+abs	float8	float8		f	0		0
+abs	int2	int2		f	0		0
+abs	int4	int4		f	0		0
+abs	int8	int8		f	0		0
+abs	numeric	numeric		f	0		0
+aclcontains	_aclitem aclitem	bool		f	0		0
+acldefault	char oid	_aclitem		f	0		0
+aclexplode	_aclitem	record		f	0	acl	0
+aclinsert	_aclitem aclitem	_aclitem		f	0		0
+aclitemeq	aclitem aclitem	bool		f	0		0
+aclitemout	aclitem	cstring		f	0		0
+aclremove	_aclitem aclitem	_aclitem		f	0		0
+acos	float8	float8		f	0		0
+acosd	float8	float8		f	0		0
+acosh	float8	float8		f	0		0
+age	timestamp	interval		f	0		0
+age	timestamp timestamp	interval		f	0		0
+age	timestamptz	interval		f	0		0
+age	timestamptz timestamptz	interval		f	0		0
+age	xid	int4		f	0		0
+amvalidate	oid	bool		f	0		0
+any_out	any	cstring		f	0		0
+any_value	anyelement	anyelement		a	0		0
+any_value_transfn	anyelement anyelement	anyelement		f	0		0
+anyarray_out	anyarray	cstring		f	0		0
+anyarray_send	anyarray	bytea		f	0		0
+anycompatible_out	anycompatible	cstring		f	0		0
+anycompatiblearray_out	anycompatiblearray	cstring		f	0		0
+anycompatiblearray_send	anycompatiblearray	bytea		f	0		0
+anycompatiblemultirange_out	anycompatiblemultirange	cstring		f	0		0
+anycompatiblenonarray_out	anycompatiblenonarray	cstring		f	0		0
+anycompatiblerange_out	anycompatiblerange	cstring		f	0		0
+anyelement_out	anyelement	cstring		f	0		0
+anyenum_out	anyenum	cstring		f	0		0
+anymultirange_out	anymultirange	cstring		f	0		0
+anynonarray_out	anynonarray	cstring		f	0		0
+anyrange_out	anyrange	cstring		f	0		0
+anytextcat	anynonarray text	text		f	0		0
+area	box	float8		f	0		0
+area	circle	float8		f	0		0
+area	path	float8		f	0		0
+array_agg	anyarray	anyarray		a	0		0
+array_agg	anynonarray	anyarray		a	0		0
+array_append	anycompatiblearray anycompatible	anycompatiblearray		f	0		0
+array_cat	anycompatiblearray anycompatiblearray	anycompatiblearray		f	0		0
+array_dims	anyarray	text		f	0		0
+array_eq	anyarray anyarray	bool		f	0		0
+array_fill	anyelement _int4	anyarray		f	0		0
+array_fill	anyelement _int4 _int4	anyarray		f	0		0
+array_ge	anyarray anyarray	bool		f	0		0
+array_gt	anyarray anyarray	bool		f	0		0
+array_larger	anyarray anyarray	anyarray		f	0		0
+array_le	anyarray anyarray	bool		f	0		0
+array_length	anyarray int4	int4		f	0		0
+array_lower	anyarray int4	int4		f	0		0
+array_lt	anyarray anyarray	bool		f	0		0
+array_ndims	anyarray	int4		f	0		0
+array_ne	anyarray anyarray	bool		f	0		0
+array_out	anyarray	cstring		f	0		0
+array_position	anycompatiblearray anycompatible	int4		f	0		0
+array_position	anycompatiblearray anycompatible int4	int4		f	0		0
+array_positions	anycompatiblearray anycompatible	_int4		f	0		0
+array_prepend	anycompatible anycompatiblearray	anycompatiblearray		f	0		0
+array_remove	anycompatiblearray anycompatible	anycompatiblearray		f	0		0
+array_replace	anycompatiblearray anycompatible anycompatible	anycompatiblearray		f	0		0
+array_reverse	anyarray	anyarray		f	0		0
+array_sample	anyarray int4	anyarray		f	0		0
+array_send	anyarray	bytea		f	0		0
+array_shuffle	anyarray	anyarray		f	0		0
+array_smaller	anyarray anyarray	anyarray		f	0		0
+array_sort	anyarray	anyarray		f	0		0
+array_sort	anyarray bool	anyarray		f	0	array descending	0
+array_sort	anyarray bool bool	anyarray		f	0	array descending nulls_first	0
+array_to_json	anyarray	json		f	0		0
+array_to_json	anyarray bool	json		f	0		0
+array_to_string	anyarray text	text		f	0		0
+array_to_string	anyarray text text	text		f	0		0
+array_to_tsvector	_text	tsvector		f	0		0
+array_upper	anyarray int4	int4		f	0		0
+arraycontained	anyarray anyarray	bool		f	0		0
+arraycontains	anyarray anyarray	bool		f	0		0
+arrayoverlap	anyarray anyarray	bool		f	0		0
+ascii	text	int4		f	0		0
+asin	float8	float8		f	0		0
+asind	float8	float8		f	0		0
+asinh	float8	float8		f	0		0
+atan	float8	float8		f	0		0
+atan2	float8 float8	float8		f	0		0
+atan2d	float8 float8	float8		f	0		0
+atand	float8	float8		f	0		0
+atanh	float8	float8		f	0		0
+avg	float4	float8		a	0		0
+avg	float8	float8		a	0		0
+avg	int2	numeric		a	0		0
+avg	int4	numeric		a	0		0
+avg	int8	numeric		a	0		0
+avg	interval	interval		a	0		0
+avg	numeric	numeric		a	0		0
+binary_upgrade_add_sub_rel_state	text oid char pg_lsn	void		f	0		0
+binary_upgrade_create_empty_extension	text text bool text _oid _text _text	void		f	0		0
+binary_upgrade_logical_slot_has_caught_up	name	bool		f	0		0
+binary_upgrade_replorigin_advance	text pg_lsn	void		f	0		0
+binary_upgrade_set_missing_value	oid text text	void		f	0		0
+binary_upgrade_set_next_array_pg_type_oid	oid	void		f	0		0
+binary_upgrade_set_next_heap_pg_class_oid	oid	void		f	0		0
+binary_upgrade_set_next_heap_relfilenode	oid	void		f	0		0
+binary_upgrade_set_next_index_pg_class_oid	oid	void		f	0		0
+binary_upgrade_set_next_index_relfilenode	oid	void		f	0		0
+binary_upgrade_set_next_multirange_array_pg_type_oid	oid	void		f	0		0
+binary_upgrade_set_next_multirange_pg_type_oid	oid	void		f	0		0
+binary_upgrade_set_next_pg_authid_oid	oid	void		f	0		0
+binary_upgrade_set_next_pg_enum_oid	oid	void		f	0		0
+binary_upgrade_set_next_pg_tablespace_oid	oid	void		f	0		0
+binary_upgrade_set_next_pg_type_oid	oid	void		f	0		0
+binary_upgrade_set_next_toast_pg_class_oid	oid	void		f	0		0
+binary_upgrade_set_next_toast_relfilenode	oid	void		f	0		0
+binary_upgrade_set_record_init_privs	bool	void		f	0		0
+bit	bit int4 bool	bit		f	0		0
+bit	int4 int4	bit		f	0		0
+bit	int8 int4	bit		f	0		0
+bit_and	bit	bit		a	0		0
+bit_and	int2	int2		a	0		0
+bit_and	int4	int4		a	0		0
+bit_and	int8	int8		a	0		0
+bit_count	bit	int8		f	0		0
+bit_count	bytea	int8		f	0		0
+bit_length	bit	int4		f	0		0
+bit_length	bytea	int4		f	0		0
+bit_length	text	int4		f	0		0
+bit_or	bit	bit		a	0		0
+bit_or	int2	int2		a	0		0
+bit_or	int4	int4		a	0		0
+bit_or	int8	int8		a	0		0
+bit_out	bit	cstring		f	0		0
+bit_send	bit	bytea		f	0		0
+bit_xor	bit	bit		a	0		0
+bit_xor	int2	int2		a	0		0
+bit_xor	int4	int4		a	0		0
+bit_xor	int8	int8		a	0		0
+bitand	bit bit	bit		f	0		0
+bitcat	varbit varbit	varbit		f	0		0
+bitcmp	bit bit	int4		f	0		0
+biteq	bit bit	bool		f	0		0
+bitge	bit bit	bool		f	0		0
+bitgt	bit bit	bool		f	0		0
+bitle	bit bit	bool		f	0		0
+bitlt	bit bit	bool		f	0		0
+bitne	bit bit	bool		f	0		0
+bitnot	bit	bit		f	0		0
+bitor	bit bit	bit		f	0		0
+bitshiftleft	bit int4	bit		f	0		0
+bitshiftright	bit int4	bit		f	0		0
+bittypmodin	_cstring	int4		f	0		0
+bittypmodout	int4	cstring		f	0		0
+bitxor	bit bit	bit		f	0		0
+bool	int4	bool		f	0		0
+bool	jsonb	bool		f	0		0
+bool_and	bool	bool		a	0		0
+bool_or	bool	bool		a	0		0
+booland_statefunc	bool bool	bool		f	0		0
+booleq	bool bool	bool		f	0		0
+boolge	bool bool	bool		f	0		0
+boolgt	bool bool	bool		f	0		0
+boolle	bool bool	bool		f	0		0
+boollt	bool bool	bool		f	0		0
+boolne	bool bool	bool		f	0		0
+boolor_statefunc	bool bool	bool		f	0		0
+boolout	bool	cstring		f	0		0
+boolsend	bool	bytea		f	0		0
+bound_box	box box	box		f	0		0
+box	circle	box		f	0		0
+box	point	box		f	0		0
+box	point point	box		f	0		0
+box	polygon	box		f	0		0
+box_above	box box	bool		f	0		0
+box_above_eq	box box	bool		f	0		0
+box_add	box point	box		f	0		0
+box_below	box box	bool		f	0		0
+box_below_eq	box box	bool		f	0		0
+box_center	box	point		f	0		0
+box_contain	box box	bool		f	0		0
+box_contain_pt	box point	bool		f	0		0
+box_contained	box box	bool		f	0		0
+box_distance	box box	float8		f	0		0
+box_div	box point	box		f	0		0
+box_eq	box box	bool		f	0		0
+box_ge	box box	bool		f	0		0
+box_gt	box box	bool		f	0		0
+box_intersect	box box	box		f	0		0
+box_le	box box	bool		f	0		0
+box_left	box box	bool		f	0		0
+box_lt	box box	bool		f	0		0
+box_mul	box point	box		f	0		0
+box_out	box	cstring		f	0		0
+box_overabove	box box	bool		f	0		0
+box_overbelow	box box	bool		f	0		0
+box_overlap	box box	bool		f	0		0
+box_overleft	box box	bool		f	0		0
+box_overright	box box	bool		f	0		0
+box_right	box box	bool		f	0		0
+box_same	box box	bool		f	0		0
+box_send	box	bytea		f	0		0
+box_sub	box point	box		f	0		0
+bpchar	bpchar int4 bool	bpchar		f	0		0
+bpchar	char	bpchar		f	0		0
+bpchar	name	bpchar		f	0		0
+bpchar_larger	bpchar bpchar	bpchar		f	0		0
+bpchar_pattern_ge	bpchar bpchar	bool		f	0		0
+bpchar_pattern_gt	bpchar bpchar	bool		f	0		0
+bpchar_pattern_le	bpchar bpchar	bool		f	0		0
+bpchar_pattern_lt	bpchar bpchar	bool		f	0		0
+bpchar_smaller	bpchar bpchar	bpchar		f	0		0
+bpcharcmp	bpchar bpchar	int4		f	0		0
+bpchareq	bpchar bpchar	bool		f	0		0
+bpcharge	bpchar bpchar	bool		f	0		0
+bpchargt	bpchar bpchar	bool		f	0		0
+bpchariclike	bpchar text	bool		f	0		0
+bpcharicnlike	bpchar text	bool		f	0		0
+bpcharicregexeq	bpchar text	bool		f	0		0
+bpcharicregexne	bpchar text	bool		f	0		0
+bpcharle	bpchar bpchar	bool		f	0		0
+bpcharlike	bpchar text	bool		f	0		0
+bpcharlt	bpchar bpchar	bool		f	0		0
+bpcharne	bpchar bpchar	bool		f	0		0
+bpcharnlike	bpchar text	bool		f	0		0
+bpcharout	bpchar	cstring		f	0		0
+bpcharregexeq	bpchar text	bool		f	0		0
+bpcharregexne	bpchar text	bool		f	0		0
+bpcharsend	bpchar	bytea		f	0		0
+bpchartypmodin	_cstring	int4		f	0		0
+bpchartypmodout	int4	cstring		f	0		0
+brin_bloom_summary_out	pg_brin_bloom_summary	cstring		f	0		0
+brin_bloom_summary_send	pg_brin_bloom_summary	bytea		f	0		0
+brin_desummarize_range	regclass int8	void		f	0		0
+brin_minmax_multi_summary_out	pg_brin_minmax_multi_summary	cstring		f	0		0
+brin_minmax_multi_summary_send	pg_brin_minmax_multi_summary	bytea		f	0		0
+brin_summarize_new_values	regclass	int4		f	0		0
+brin_summarize_range	regclass int8	int4		f	0		0
+broadcast	inet	inet		f	0		0
+btarraycmp	anyarray anyarray	int4		f	0		0
+btboolcmp	bool bool	int4		f	0		0
+btbpchar_pattern_cmp	bpchar bpchar	int4		f	0		0
+btcharcmp	char char	int4		f	0		0
+btequalimage	oid	bool		f	0		0
+btfloat48cmp	float4 float8	int4		f	0		0
+btfloat4cmp	float4 float4	int4		f	0		0
+btfloat84cmp	float8 float4	int4		f	0		0
+btfloat8cmp	float8 float8	int4		f	0		0
+btint24cmp	int2 int4	int4		f	0		0
+btint28cmp	int2 int8	int4		f	0		0
+btint2cmp	int2 int2	int4		f	0		0
+btint42cmp	int4 int2	int4		f	0		0
+btint48cmp	int4 int8	int4		f	0		0
+btint4cmp	int4 int4	int4		f	0		0
+btint82cmp	int8 int2	int4		f	0		0
+btint84cmp	int8 int4	int4		f	0		0
+btint8cmp	int8 int8	int4		f	0		0
+btnamecmp	name name	int4		f	0		0
+btnametextcmp	name text	int4		f	0		0
+btoidcmp	oid oid	int4		f	0		0
+btoidvectorcmp	oidvector oidvector	int4		f	0		0
+btrecordcmp	record record	int4		f	0		0
+btrecordimagecmp	record record	int4		f	0		0
+btrim	bytea bytea	bytea		f	0		0
+btrim	text	text		f	0		0
+btrim	text text	text		f	0		0
+bttext_pattern_cmp	text text	int4		f	0		0
+bttextcmp	text text	int4		f	0		0
+bttextnamecmp	text name	int4		f	0		0
+bttidcmp	tid tid	int4		f	0		0
+btvarstrequalimage	oid	bool		f	0		0
+bytea	int2	bytea		f	0		0
+bytea	int4	bytea		f	0		0
+bytea	int8	bytea		f	0		0
+bytea_larger	bytea bytea	bytea		f	0		0
+bytea_smaller	bytea bytea	bytea		f	0		0
+byteacat	bytea bytea	bytea		f	0		0
+byteacmp	bytea bytea	int4		f	0		0
+byteaeq	bytea bytea	bool		f	0		0
+byteage	bytea bytea	bool		f	0		0
+byteagt	bytea bytea	bool		f	0		0
+byteale	bytea bytea	bool		f	0		0
+bytealike	bytea bytea	bool		f	0		0
+bytealt	bytea bytea	bool		f	0		0
+byteane	bytea bytea	bool		f	0		0
+byteanlike	bytea bytea	bool		f	0		0
+byteaout	bytea	cstring		f	0		0
+byteasend	bytea	bytea		f	0		0
+cardinality	anyarray	int4		f	0		0
+casefold	text	text		f	0		0
+cash_cmp	money money	int4		f	0		0
+cash_div_cash	money money	float8		f	0		0
+cash_div_flt4	money float4	money		f	0		0
+cash_div_flt8	money float8	money		f	0		0
+cash_div_int2	money int2	money		f	0		0
+cash_div_int4	money int4	money		f	0		0
+cash_div_int8	money int8	money		f	0		0
+cash_eq	money money	bool		f	0		0
+cash_ge	money money	bool		f	0		0
+cash_gt	money money	bool		f	0		0
+cash_le	money money	bool		f	0		0
+cash_lt	money money	bool		f	0		0
+cash_mi	money money	money		f	0		0
+cash_mul_flt4	money float4	money		f	0		0
+cash_mul_flt8	money float8	money		f	0		0
+cash_mul_int2	money int2	money		f	0		0
+cash_mul_int4	money int4	money		f	0		0
+cash_mul_int8	money int8	money		f	0		0
+cash_ne	money money	bool		f	0		0
+cash_out	money	cstring		f	0		0
+cash_pl	money money	money		f	0		0
+cash_send	money	bytea		f	0		0
+cash_words	money	text		f	0		0
+cashlarger	money money	money		f	0		0
+cashsmaller	money money	money		f	0		0
+cbrt	float8	float8		f	0		0
+ceil	float8	float8		f	0		0
+ceil	numeric	numeric		f	0		0
+ceiling	float8	float8		f	0		0
+ceiling	numeric	numeric		f	0		0
+center	box	point		f	0		0
+center	circle	point		f	0		0
+char	int4	char		f	0		0
+char	text	char		f	0		0
+char_length	bpchar	int4		f	0		0
+char_length	text	int4		f	0		0
+character_length	bpchar	int4		f	0		0
+character_length	text	int4		f	0		0
+chareq	char char	bool		f	0		0
+charge	char char	bool		f	0		0
+chargt	char char	bool		f	0		0
+charle	char char	bool		f	0		0
+charlt	char char	bool		f	0		0
+charne	char char	bool		f	0		0
+charout	char	cstring		f	0		0
+charsend	char	bytea		f	0		0
+chr	int4	text		f	0		0
+cideq	cid cid	bool		f	0		0
+cidout	cid	cstring		f	0		0
+cidr	inet	cidr		f	0		0
+cidr_out	cidr	cstring		f	0		0
+cidr_send	cidr	bytea		f	0		0
+cidsend	cid	bytea		f	0		0
+circle	box	circle		f	0		0
+circle	point float8	circle		f	0		0
+circle	polygon	circle		f	0		0
+circle_above	circle circle	bool		f	0		0
+circle_add_pt	circle point	circle		f	0		0
+circle_below	circle circle	bool		f	0		0
+circle_center	circle	point		f	0		0
+circle_contain	circle circle	bool		f	0		0
+circle_contain_pt	circle point	bool		f	0		0
+circle_contained	circle circle	bool		f	0		0
+circle_distance	circle circle	float8		f	0		0
+circle_div_pt	circle point	circle		f	0		0
+circle_eq	circle circle	bool		f	0		0
+circle_ge	circle circle	bool		f	0		0
+circle_gt	circle circle	bool		f	0		0
+circle_le	circle circle	bool		f	0		0
+circle_left	circle circle	bool		f	0		0
+circle_lt	circle circle	bool		f	0		0
+circle_mul_pt	circle point	circle		f	0		0
+circle_ne	circle circle	bool		f	0		0
+circle_out	circle	cstring		f	0		0
+circle_overabove	circle circle	bool		f	0		0
+circle_overbelow	circle circle	bool		f	0		0
+circle_overlap	circle circle	bool		f	0		0
+circle_overleft	circle circle	bool		f	0		0
+circle_overright	circle circle	bool		f	0		0
+circle_right	circle circle	bool		f	0		0
+circle_same	circle circle	bool		f	0		0
+circle_send	circle	bytea		f	0		0
+circle_sub_pt	circle point	circle		f	0		0
+clock_timestamp		timestamptz		f	0		0
+close_ls	line lseg	point		f	0		0
+close_lseg	lseg lseg	point		f	0		0
+close_pb	point box	point		f	0		0
+close_pl	point line	point		f	0		0
+close_ps	point lseg	point		f	0		0
+close_sb	lseg box	point		f	0		0
+col_description	oid int4	text		f	0		0
+concat	any	text	any	f	0		0
+concat_ws	text any	text	any	f	0		0
+convert	bytea name name	bytea		f	0		0
+convert_from	bytea name	text		f	0		0
+convert_to	text name	bytea		f	0		0
+corr	float8 float8	float8		a	0		0
+cos	float8	float8		f	0		0
+cosd	float8	float8		f	0		0
+cosh	float8	float8		f	0		0
+cot	float8	float8		f	0		0
+cotd	float8	float8		f	0		0
+count		int8		a	0		0
+count	any	int8		a	0		0
+covar_pop	float8 float8	float8		a	0		0
+covar_samp	float8 float8	float8		a	0		0
+crc32	bytea	int8		f	0		0
+crc32c	bytea	int8		f	0		0
+cume_dist		float8		w	0		0
+cume_dist	any	float8	any	h	0		1
+current_database		name		f	0		0
+current_query		text		f	0		0
+current_schema		name		f	0		0
+current_schemas	bool	_name		f	0		0
+current_setting	text	text		f	0		0
+current_setting	text bool	text		f	0		0
+current_user		name		f	0		0
+currtid2	text tid	tid		f	0		0
+currval	regclass	int8		f	0		0
+cursor_to_xml	refcursor int4 bool bool text	xml		f	0	cursor count nulls tableforest targetns	0
+cursor_to_xmlschema	refcursor bool bool text	xml		f	0	cursor nulls tableforest targetns	0
+database_to_xml	bool bool text	xml		f	0	nulls tableforest targetns	0
+database_to_xml_and_xmlschema	bool bool text	xml		f	0	nulls tableforest targetns	0
+database_to_xmlschema	bool bool text	xml		f	0	nulls tableforest targetns	0
+date	timestamp	date		f	0		0
+date	timestamptz	date		f	0		0
+date_add	timestamptz interval	timestamptz		f	0		0
+date_add	timestamptz interval text	timestamptz		f	0		0
+date_bin	interval timestamp timestamp	timestamp		f	0		0
+date_bin	interval timestamptz timestamptz	timestamptz		f	0		0
+date_cmp	date date	int4		f	0		0
+date_cmp_timestamp	date timestamp	int4		f	0		0
+date_cmp_timestamptz	date timestamptz	int4		f	0		0
+date_eq	date date	bool		f	0		0
+date_eq_timestamp	date timestamp	bool		f	0		0
+date_eq_timestamptz	date timestamptz	bool		f	0		0
+date_ge	date date	bool		f	0		0
+date_ge_timestamp	date timestamp	bool		f	0		0
+date_ge_timestamptz	date timestamptz	bool		f	0		0
+date_gt	date date	bool		f	0		0
+date_gt_timestamp	date timestamp	bool		f	0		0
+date_gt_timestamptz	date timestamptz	bool		f	0		0
+date_larger	date date	date		f	0		0
+date_le	date date	bool		f	0		0
+date_le_timestamp	date timestamp	bool		f	0		0
+date_le_timestamptz	date timestamptz	bool		f	0		0
+date_lt	date date	bool		f	0		0
+date_lt_timestamp	date timestamp	bool		f	0		0
+date_lt_timestamptz	date timestamptz	bool		f	0		0
+date_mi	date date	int4		f	0		0
+date_mi_interval	date interval	timestamp		f	0		0
+date_mii	date int4	date		f	0		0
+date_ne	date date	bool		f	0		0
+date_ne_timestamp	date timestamp	bool		f	0		0
+date_ne_timestamptz	date timestamptz	bool		f	0		0
+date_out	date	cstring		f	0		0
+date_part	text date	float8		f	0		0
+date_part	text interval	float8		f	0		0
+date_part	text time	float8		f	0		0
+date_part	text timestamp	float8		f	0		0
+date_part	text timestamptz	float8		f	0		0
+date_part	text timetz	float8		f	0		0
+date_pl_interval	date interval	timestamp		f	0		0
+date_pli	date int4	date		f	0		0
+date_send	date	bytea		f	0		0
+date_smaller	date date	date		f	0		0
+date_subtract	timestamptz interval	timestamptz		f	0		0
+date_subtract	timestamptz interval text	timestamptz		f	0		0
+date_trunc	text interval	interval		f	0		0
+date_trunc	text timestamp	timestamp		f	0		0
+date_trunc	text timestamptz	timestamptz		f	0		0
+date_trunc	text timestamptz text	timestamptz		f	0		0
+datemultirange		datemultirange		f	0		0
+datemultirange	_daterange	datemultirange	daterange	f	0		0
+datemultirange	daterange	datemultirange		f	0		0
+daterange	date date	daterange		f	0		0
+daterange	date date text	daterange		f	0		0
+daterange_canonical	daterange	daterange		f	0		0
+daterange_subdiff	date date	float8		f	0		0
+datetime_pl	date time	timestamp		f	0		0
+datetimetz_pl	date timetz	timestamptz		f	0		0
+dcbrt	float8	float8		f	0		0
+decode	text text	bytea		f	0		0
+degrees	float8	float8		f	0		0
+dense_rank		int8		w	0		0
+dense_rank	any	int8	any	h	0		1
+dexp	float8	float8		f	0		0
+diagonal	box	lseg		f	0		0
+diameter	circle	float8		f	0		0
+dist_bp	box point	float8		f	0		0
+dist_bs	box lseg	float8		f	0		0
+dist_cpoint	circle point	float8		f	0		0
+dist_cpoly	circle polygon	float8		f	0		0
+dist_lp	line point	float8		f	0		0
+dist_ls	line lseg	float8		f	0		0
+dist_pathp	path point	float8		f	0		0
+dist_pb	point box	float8		f	0		0
+dist_pc	point circle	float8		f	0		0
+dist_pl	point line	float8		f	0		0
+dist_polyc	polygon circle	float8		f	0		0
+dist_polyp	polygon point	float8		f	0		0
+dist_ppath	point path	float8		f	0		0
+dist_ppoly	point polygon	float8		f	0		0
+dist_ps	point lseg	float8		f	0		0
+dist_sb	lseg box	float8		f	0		0
+dist_sl	lseg line	float8		f	0		0
+dist_sp	lseg point	float8		f	0		0
+div	numeric numeric	numeric		f	0		0
+dlog1	float8	float8		f	0		0
+dlog10	float8	float8		f	0		0
+dpow	float8 float8	float8		f	0		0
+dround	float8	float8		f	0		0
+dsqrt	float8	float8		f	0		0
+dtrunc	float8	float8		f	0		0
+elem_contained_by_multirange	anyelement anymultirange	bool		f	0		0
+elem_contained_by_range	anyelement anyrange	bool		f	0		0
+encode	bytea text	text		f	0		0
+enum_cmp	anyenum anyenum	int4		f	0		0
+enum_eq	anyenum anyenum	bool		f	0		0
+enum_first	anyenum	anyenum		f	0		0
+enum_ge	anyenum anyenum	bool		f	0		0
+enum_gt	anyenum anyenum	bool		f	0		0
+enum_larger	anyenum anyenum	anyenum		f	0		0
+enum_last	anyenum	anyenum		f	0		0
+enum_le	anyenum anyenum	bool		f	0		0
+enum_lt	anyenum anyenum	bool		f	0		0
+enum_ne	anyenum anyenum	bool		f	0		0
+enum_out	anyenum	cstring		f	0		0
+enum_range	anyenum	anyarray		f	0		0
+enum_range	anyenum anyenum	anyarray		f	0		0
+enum_send	anyenum	bytea		f	0		0
+enum_smaller	anyenum anyenum	anyenum		f	0		0
+erf	float8	float8		f	0		0
+erfc	float8	float8		f	0		0
+event_trigger_out	event_trigger	cstring		f	0		0
+every	bool	bool		a	0		0
+exp	float8	float8		f	0		0
+exp	numeric	numeric		f	0		0
+extract	text date	numeric		f	0		0
+extract	text interval	numeric		f	0		0
+extract	text time	numeric		f	0		0
+extract	text timestamp	numeric		f	0		0
+extract	text timestamptz	numeric		f	0		0
+extract	text timetz	numeric		f	0		0
+factorial	int8	numeric		f	0		0
+family	inet	int4		f	0		0
+fdw_handler_out	fdw_handler	cstring		f	0		0
+first_value	anyelement	anyelement		w	0		0
+float4	float8	float4		f	0		0
+float4	int2	float4		f	0		0
+float4	int4	float4		f	0		0
+float4	int8	float4		f	0		0
+float4	jsonb	float4		f	0		0
+float4	numeric	float4		f	0		0
+float48div	float4 float8	float8		f	0		0
+float48eq	float4 float8	bool		f	0		0
+float48ge	float4 float8	bool		f	0		0
+float48gt	float4 float8	bool		f	0		0
+float48le	float4 float8	bool		f	0		0
+float48lt	float4 float8	bool		f	0		0
+float48mi	float4 float8	float8		f	0		0
+float48mul	float4 float8	float8		f	0		0
+float48ne	float4 float8	bool		f	0		0
+float48pl	float4 float8	float8		f	0		0
+float4_accum	_float8 float4	_float8		f	0		0
+float4abs	float4	float4		f	0		0
+float4div	float4 float4	float4		f	0		0
+float4eq	float4 float4	bool		f	0		0
+float4ge	float4 float4	bool		f	0		0
+float4gt	float4 float4	bool		f	0		0
+float4larger	float4 float4	float4		f	0		0
+float4le	float4 float4	bool		f	0		0
+float4lt	float4 float4	bool		f	0		0
+float4mi	float4 float4	float4		f	0		0
+float4mul	float4 float4	float4		f	0		0
+float4ne	float4 float4	bool		f	0		0
+float4out	float4	cstring		f	0		0
+float4pl	float4 float4	float4		f	0		0
+float4send	float4	bytea		f	0		0
+float4smaller	float4 float4	float4		f	0		0
+float4um	float4	float4		f	0		0
+float4up	float4	float4		f	0		0
+float8	float4	float8		f	0		0
+float8	int2	float8		f	0		0
+float8	int4	float8		f	0		0
+float8	int8	float8		f	0		0
+float8	jsonb	float8		f	0		0
+float8	numeric	float8		f	0		0
+float84div	float8 float4	float8		f	0		0
+float84eq	float8 float4	bool		f	0		0
+float84ge	float8 float4	bool		f	0		0
+float84gt	float8 float4	bool		f	0		0
+float84le	float8 float4	bool		f	0		0
+float84lt	float8 float4	bool		f	0		0
+float84mi	float8 float4	float8		f	0		0
+float84mul	float8 float4	float8		f	0		0
+float84ne	float8 float4	bool		f	0		0
+float84pl	float8 float4	float8		f	0		0
+float8_accum	_float8 float8	_float8		f	0		0
+float8_avg	_float8	float8		f	0		0
+float8_combine	_float8 _float8	_float8		f	0		0
+float8_corr	_float8	float8		f	0		0
+float8_covar_pop	_float8	float8		f	0		0
+float8_covar_samp	_float8	float8		f	0		0
+float8_regr_accum	_float8 float8 float8	_float8		f	0		0
+float8_regr_avgx	_float8	float8		f	0		0
+float8_regr_avgy	_float8	float8		f	0		0
+float8_regr_combine	_float8 _float8	_float8		f	0		0
+float8_regr_intercept	_float8	float8		f	0		0
+float8_regr_r2	_float8	float8		f	0		0
+float8_regr_slope	_float8	float8		f	0		0
+float8_regr_sxx	_float8	float8		f	0		0
+float8_regr_sxy	_float8	float8		f	0		0
+float8_regr_syy	_float8	float8		f	0		0
+float8_stddev_pop	_float8	float8		f	0		0
+float8_stddev_samp	_float8	float8		f	0		0
+float8_var_pop	_float8	float8		f	0		0
+float8_var_samp	_float8	float8		f	0		0
+float8abs	float8	float8		f	0		0
+float8div	float8 float8	float8		f	0		0
+float8eq	float8 float8	bool		f	0		0
+float8ge	float8 float8	bool		f	0		0
+float8gt	float8 float8	bool		f	0		0
+float8larger	float8 float8	float8		f	0		0
+float8le	float8 float8	bool		f	0		0
+float8lt	float8 float8	bool		f	0		0
+float8mi	float8 float8	float8		f	0		0
+float8mul	float8 float8	float8		f	0		0
+float8ne	float8 float8	bool		f	0		0
+float8out	float8	cstring		f	0		0
+float8pl	float8 float8	float8		f	0		0
+float8send	float8	bytea		f	0		0
+float8smaller	float8 float8	float8		f	0		0
+float8um	float8	float8		f	0		0
+float8up	float8	float8		f	0		0
+floor	float8	float8		f	0		0
+floor	numeric	numeric		f	0		0
+flt4_mul_cash	float4 money	money		f	0		0
+flt8_mul_cash	float8 money	money		f	0		0
+fmgr_c_validator	oid	void		f	0		0
+fmgr_internal_validator	oid	void		f	0		0
+fmgr_sql_validator	oid	void		f	0		0
+format	text	text		f	0		0
+format	text any	text	any	f	0		0
+format_type	oid int4	text		f	0		0
+gamma	float8	float8		f	0		0
+gcd	int4 int4	int4		f	0		0
+gcd	int8 int8	int8		f	0		0
+gcd	numeric numeric	numeric		f	0		0
+gen_random_uuid		uuid		f	0		0
+generate_series	int4 int4	int4		f	0		0
+generate_series	int4 int4 int4	int4		f	0		0
+generate_series	int8 int8	int8		f	0		0
+generate_series	int8 int8 int8	int8		f	0		0
+generate_series	numeric numeric	numeric		f	0		0
+generate_series	numeric numeric numeric	numeric		f	0		0
+generate_series	timestamp timestamp interval	timestamp		f	0		0
+generate_series	timestamptz timestamptz interval	timestamptz		f	0		0
+generate_series	timestamptz timestamptz interval text	timestamptz		f	0		0
+generate_subscripts	anyarray int4	int4		f	0		0
+generate_subscripts	anyarray int4 bool	int4		f	0		0
+get_bit	bit int4	int4		f	0		0
+get_bit	bytea int8	int4		f	0		0
+get_byte	bytea int4	int4		f	0		0
+get_current_ts_config		regconfig		f	0		0
+getdatabaseencoding		name		f	0		0
+getpgusername		name		f	0		0
+gin_clean_pending_list	regclass	int8		f	0		0
+gin_cmp_tslexeme	text text	int4		f	0		0
+gin_compare_jsonb	text text	int4		f	0		0
+gist_translate_cmptype_common	int4	int2		f	0		0
+gtsvectorout	gtsvector	cstring		f	0		0
+has_any_column_privilege	name oid text	bool		f	0		0
+has_any_column_privilege	name text text	bool		f	0		0
+has_any_column_privilege	oid oid text	bool		f	0		0
+has_any_column_privilege	oid text	bool		f	0		0
+has_any_column_privilege	oid text text	bool		f	0		0
+has_any_column_privilege	text text	bool		f	0		0
+has_column_privilege	name oid int2 text	bool		f	0		0
+has_column_privilege	name oid text text	bool		f	0		0
+has_column_privilege	name text int2 text	bool		f	0		0
+has_column_privilege	name text text text	bool		f	0		0
+has_column_privilege	oid int2 text	bool		f	0		0
+has_column_privilege	oid oid int2 text	bool		f	0		0
+has_column_privilege	oid oid text text	bool		f	0		0
+has_column_privilege	oid text int2 text	bool		f	0		0
+has_column_privilege	oid text text	bool		f	0		0
+has_column_privilege	oid text text text	bool		f	0		0
+has_column_privilege	text int2 text	bool		f	0		0
+has_column_privilege	text text text	bool		f	0		0
+has_database_privilege	name oid text	bool		f	0		0
+has_database_privilege	name text text	bool		f	0		0
+has_database_privilege	oid oid text	bool		f	0		0
+has_database_privilege	oid text	bool		f	0		0
+has_database_privilege	oid text text	bool		f	0		0
+has_database_privilege	text text	bool		f	0		0
+has_foreign_data_wrapper_privilege	name oid text	bool		f	0		0
+has_foreign_data_wrapper_privilege	name text text	bool		f	0		0
+has_foreign_data_wrapper_privilege	oid oid text	bool		f	0		0
+has_foreign_data_wrapper_privilege	oid text	bool		f	0		0
+has_foreign_data_wrapper_privilege	oid text text	bool		f	0		0
+has_foreign_data_wrapper_privilege	text text	bool		f	0		0
+has_function_privilege	name oid text	bool		f	0		0
+has_function_privilege	name text text	bool		f	0		0
+has_function_privilege	oid oid text	bool		f	0		0
+has_function_privilege	oid text	bool		f	0		0
+has_function_privilege	oid text text	bool		f	0		0
+has_function_privilege	text text	bool		f	0		0
+has_language_privilege	name oid text	bool		f	0		0
+has_language_privilege	name text text	bool		f	0		0
+has_language_privilege	oid oid text	bool		f	0		0
+has_language_privilege	oid text	bool		f	0		0
+has_language_privilege	oid text text	bool		f	0		0
+has_language_privilege	text text	bool		f	0		0
+has_largeobject_privilege	name oid text	bool		f	0		0
+has_largeobject_privilege	oid oid text	bool		f	0		0
+has_largeobject_privilege	oid text	bool		f	0		0
+has_parameter_privilege	name text text	bool		f	0		0
+has_parameter_privilege	oid text text	bool		f	0		0
+has_parameter_privilege	text text	bool		f	0		0
+has_schema_privilege	name oid text	bool		f	0		0
+has_schema_privilege	name text text	bool		f	0		0
+has_schema_privilege	oid oid text	bool		f	0		0
+has_schema_privilege	oid text	bool		f	0		0
+has_schema_privilege	oid text text	bool		f	0		0
+has_schema_privilege	text text	bool		f	0		0
+has_sequence_privilege	name oid text	bool		f	0		0
+has_sequence_privilege	name text text	bool		f	0		0
+has_sequence_privilege	oid oid text	bool		f	0		0
+has_sequence_privilege	oid text	bool		f	0		0
+has_sequence_privilege	oid text text	bool		f	0		0
+has_sequence_privilege	text text	bool		f	0		0
+has_server_privilege	name oid text	bool		f	0		0
+has_server_privilege	name text text	bool		f	0		0
+has_server_privilege	oid oid text	bool		f	0		0
+has_server_privilege	oid text	bool		f	0		0
+has_server_privilege	oid text text	bool		f	0		0
+has_server_privilege	text text	bool		f	0		0
+has_table_privilege	name oid text	bool		f	0		0
+has_table_privilege	name text text	bool		f	0		0
+has_table_privilege	oid oid text	bool		f	0		0
+has_table_privilege	oid text	bool		f	0		0
+has_table_privilege	oid text text	bool		f	0		0
+has_table_privilege	text text	bool		f	0		0
+has_tablespace_privilege	name oid text	bool		f	0		0
+has_tablespace_privilege	name text text	bool		f	0		0
+has_tablespace_privilege	oid oid text	bool		f	0		0
+has_tablespace_privilege	oid text	bool		f	0		0
+has_tablespace_privilege	oid text text	bool		f	0		0
+has_tablespace_privilege	text text	bool		f	0		0
+has_type_privilege	name oid text	bool		f	0		0
+has_type_privilege	name text text	bool		f	0		0
+has_type_privilege	oid oid text	bool		f	0		0
+has_type_privilege	oid text	bool		f	0		0
+has_type_privilege	oid text text	bool		f	0		0
+has_type_privilege	text text	bool		f	0		0
+hash_aclitem	aclitem	int4		f	0		0
+hash_aclitem_extended	aclitem int8	int8		f	0		0
+hash_array	anyarray	int4		f	0		0
+hash_array_extended	anyarray int8	int8		f	0		0
+hash_multirange	anymultirange	int4		f	0		0
+hash_multirange_extended	anymultirange int8	int8		f	0		0
+hash_numeric	numeric	int4		f	0		0
+hash_numeric_extended	numeric int8	int8		f	0		0
+hash_range	anyrange	int4		f	0		0
+hash_range_extended	anyrange int8	int8		f	0		0
+hash_record	record	int4		f	0		0
+hash_record_extended	record int8	int8		f	0		0
+hashbool	bool	int4		f	0		0
+hashboolextended	bool int8	int8		f	0		0
+hashbpchar	bpchar	int4		f	0		0
+hashbpcharextended	bpchar int8	int8		f	0		0
+hashbytea	bytea	int4		f	0		0
+hashbyteaextended	bytea int8	int8		f	0		0
+hashchar	char	int4		f	0		0
+hashcharextended	char int8	int8		f	0		0
+hashcid	cid	int4		f	0		0
+hashcidextended	cid int8	int8		f	0		0
+hashdate	date	int4		f	0		0
+hashdateextended	date int8	int8		f	0		0
+hashenum	anyenum	int4		f	0		0
+hashenumextended	anyenum int8	int8		f	0		0
+hashfloat4	float4	int4		f	0		0
+hashfloat4extended	float4 int8	int8		f	0		0
+hashfloat8	float8	int4		f	0		0
+hashfloat8extended	float8 int8	int8		f	0		0
+hashinet	inet	int4		f	0		0
+hashinetextended	inet int8	int8		f	0		0
+hashint2	int2	int4		f	0		0
+hashint2extended	int2 int8	int8		f	0		0
+hashint4	int4	int4		f	0		0
+hashint4extended	int4 int8	int8		f	0		0
+hashint8	int8	int4		f	0		0
+hashint8extended	int8 int8	int8		f	0		0
+hashmacaddr	macaddr	int4		f	0		0
+hashmacaddr8	macaddr8	int4		f	0		0
+hashmacaddr8extended	macaddr8 int8	int8		f	0		0
+hashmacaddrextended	macaddr int8	int8		f	0		0
+hashname	name	int4		f	0		0
+hashnameextended	name int8	int8		f	0		0
+hashoid	oid	int4		f	0		0
+hashoidextended	oid int8	int8		f	0		0
+hashoidvector	oidvector	int4		f	0		0
+hashoidvectorextended	oidvector int8	int8		f	0		0
+hashtext	text	int4		f	0		0
+hashtextextended	text int8	int8		f	0		0
+hashtid	tid	int4		f	0		0
+hashtidextended	tid int8	int8		f	0		0
+hashxid	xid	int4		f	0		0
+hashxid8	xid8	int4		f	0		0
+hashxid8extended	xid8 int8	int8		f	0		0
+hashxidextended	xid int8	int8		f	0		0
+height	box	float8		f	0		0
+host	inet	text		f	0		0
+hostmask	inet	inet		f	0		0
+icu_unicode_version		text		f	0		0
+in_range	date date interval bool bool	bool		f	0		0
+in_range	float4 float4 float8 bool bool	bool		f	0		0
+in_range	float8 float8 float8 bool bool	bool		f	0		0
+in_range	int2 int2 int2 bool bool	bool		f	0		0
+in_range	int2 int2 int4 bool bool	bool		f	0		0
+in_range	int2 int2 int8 bool bool	bool		f	0		0
+in_range	int4 int4 int2 bool bool	bool		f	0		0
+in_range	int4 int4 int4 bool bool	bool		f	0		0
+in_range	int4 int4 int8 bool bool	bool		f	0		0
+in_range	int8 int8 int8 bool bool	bool		f	0		0
+in_range	interval interval interval bool bool	bool		f	0		0
+in_range	numeric numeric numeric bool bool	bool		f	0		0
+in_range	time time interval bool bool	bool		f	0		0
+in_range	timestamp timestamp interval bool bool	bool		f	0		0
+in_range	timestamptz timestamptz interval bool bool	bool		f	0		0
+in_range	timetz timetz interval bool bool	bool		f	0		0
+index_am_handler_out	index_am_handler	cstring		f	0		0
+inet_client_addr		inet		f	0		0
+inet_client_port		int4		f	0		0
+inet_merge	inet inet	cidr		f	0		0
+inet_out	inet	cstring		f	0		0
+inet_same_family	inet inet	bool		f	0		0
+inet_send	inet	bytea		f	0		0
+inet_server_addr		inet		f	0		0
+inet_server_port		int4		f	0		0
+inetand	inet inet	inet		f	0		0
+inetmi	inet inet	int8		f	0		0
+inetmi_int8	inet int8	inet		f	0		0
+inetnot	inet	inet		f	0		0
+inetor	inet inet	inet		f	0		0
+inetpl	inet int8	inet		f	0		0
+initcap	text	text		f	0		0
+int2	bytea	int2		f	0		0
+int2	float4	int2		f	0		0
+int2	float8	int2		f	0		0
+int2	int4	int2		f	0		0
+int2	int8	int2		f	0		0
+int2	jsonb	int2		f	0		0
+int2	numeric	int2		f	0		0
+int24div	int2 int4	int4		f	0		0
+int24eq	int2 int4	bool		f	0		0
+int24ge	int2 int4	bool		f	0		0
+int24gt	int2 int4	bool		f	0		0
+int24le	int2 int4	bool		f	0		0
+int24lt	int2 int4	bool		f	0		0
+int24mi	int2 int4	int4		f	0		0
+int24mul	int2 int4	int4		f	0		0
+int24ne	int2 int4	bool		f	0		0
+int24pl	int2 int4	int4		f	0		0
+int28div	int2 int8	int8		f	0		0
+int28eq	int2 int8	bool		f	0		0
+int28ge	int2 int8	bool		f	0		0
+int28gt	int2 int8	bool		f	0		0
+int28le	int2 int8	bool		f	0		0
+int28lt	int2 int8	bool		f	0		0
+int28mi	int2 int8	int8		f	0		0
+int28mul	int2 int8	int8		f	0		0
+int28ne	int2 int8	bool		f	0		0
+int28pl	int2 int8	int8		f	0		0
+int2_avg_accum	_int8 int2	_int8		f	0		0
+int2_avg_accum_inv	_int8 int2	_int8		f	0		0
+int2_mul_cash	int2 money	money		f	0		0
+int2_sum	int8 int2	int8		f	0		0
+int2abs	int2	int2		f	0		0
+int2and	int2 int2	int2		f	0		0
+int2div	int2 int2	int2		f	0		0
+int2eq	int2 int2	bool		f	0		0
+int2ge	int2 int2	bool		f	0		0
+int2gt	int2 int2	bool		f	0		0
+int2int4_sum	_int8	int8		f	0		0
+int2larger	int2 int2	int2		f	0		0
+int2le	int2 int2	bool		f	0		0
+int2lt	int2 int2	bool		f	0		0
+int2mi	int2 int2	int2		f	0		0
+int2mod	int2 int2	int2		f	0		0
+int2mul	int2 int2	int2		f	0		0
+int2ne	int2 int2	bool		f	0		0
+int2not	int2	int2		f	0		0
+int2or	int2 int2	int2		f	0		0
+int2out	int2	cstring		f	0		0
+int2pl	int2 int2	int2		f	0		0
+int2send	int2	bytea		f	0		0
+int2shl	int2 int4	int2		f	0		0
+int2shr	int2 int4	int2		f	0		0
+int2smaller	int2 int2	int2		f	0		0
+int2um	int2	int2		f	0		0
+int2up	int2	int2		f	0		0
+int2vectorout	int2vector	cstring		f	0		0
+int2vectorsend	int2vector	bytea		f	0		0
+int2xor	int2 int2	int2		f	0		0
+int4	bit	int4		f	0		0
+int4	bool	int4		f	0		0
+int4	bytea	int4		f	0		0
+int4	char	int4		f	0		0
+int4	float4	int4		f	0		0
+int4	float8	int4		f	0		0
+int4	int2	int4		f	0		0
+int4	int8	int4		f	0		0
+int4	jsonb	int4		f	0		0
+int4	numeric	int4		f	0		0
+int42div	int4 int2	int4		f	0		0
+int42eq	int4 int2	bool		f	0		0
+int42ge	int4 int2	bool		f	0		0
+int42gt	int4 int2	bool		f	0		0
+int42le	int4 int2	bool		f	0		0
+int42lt	int4 int2	bool		f	0		0
+int42mi	int4 int2	int4		f	0		0
+int42mul	int4 int2	int4		f	0		0
+int42ne	int4 int2	bool		f	0		0
+int42pl	int4 int2	int4		f	0		0
+int48div	int4 int8	int8		f	0		0
+int48eq	int4 int8	bool		f	0		0
+int48ge	int4 int8	bool		f	0		0
+int48gt	int4 int8	bool		f	0		0
+int48le	int4 int8	bool		f	0		0
+int48lt	int4 int8	bool		f	0		0
+int48mi	int4 int8	int8		f	0		0
+int48mul	int4 int8	int8		f	0		0
+int48ne	int4 int8	bool		f	0		0
+int48pl	int4 int8	int8		f	0		0
+int4_avg_accum	_int8 int4	_int8		f	0		0
+int4_avg_accum_inv	_int8 int4	_int8		f	0		0
+int4_avg_combine	_int8 _int8	_int8		f	0		0
+int4_mul_cash	int4 money	money		f	0		0
+int4_sum	int8 int4	int8		f	0		0
+int4abs	int4	int4		f	0		0
+int4and	int4 int4	int4		f	0		0
+int4div	int4 int4	int4		f	0		0
+int4eq	int4 int4	bool		f	0		0
+int4ge	int4 int4	bool		f	0		0
+int4gt	int4 int4	bool		f	0		0
+int4inc	int4	int4		f	0		0
+int4larger	int4 int4	int4		f	0		0
+int4le	int4 int4	bool		f	0		0
+int4lt	int4 int4	bool		f	0		0
+int4mi	int4 int4	int4		f	0		0
+int4mod	int4 int4	int4		f	0		0
+int4mul	int4 int4	int4		f	0		0
+int4multirange		int4multirange		f	0		0
+int4multirange	_int4range	int4multirange	int4range	f	0		0
+int4multirange	int4range	int4multirange		f	0		0
+int4ne	int4 int4	bool		f	0		0
+int4not	int4	int4		f	0		0
+int4or	int4 int4	int4		f	0		0
+int4out	int4	cstring		f	0		0
+int4pl	int4 int4	int4		f	0		0
+int4range	int4 int4	int4range		f	0		0
+int4range	int4 int4 text	int4range		f	0		0
+int4range_canonical	int4range	int4range		f	0		0
+int4range_subdiff	int4 int4	float8		f	0		0
+int4send	int4	bytea		f	0		0
+int4shl	int4 int4	int4		f	0		0
+int4shr	int4 int4	int4		f	0		0
+int4smaller	int4 int4	int4		f	0		0
+int4um	int4	int4		f	0		0
+int4up	int4	int4		f	0		0
+int4xor	int4 int4	int4		f	0		0
+int8	bit	int8		f	0		0
+int8	bytea	int8		f	0		0
+int8	float4	int8		f	0		0
+int8	float8	int8		f	0		0
+int8	int2	int8		f	0		0
+int8	int4	int8		f	0		0
+int8	jsonb	int8		f	0		0
+int8	numeric	int8		f	0		0
+int8	oid	int8		f	0		0
+int82div	int8 int2	int8		f	0		0
+int82eq	int8 int2	bool		f	0		0
+int82ge	int8 int2	bool		f	0		0
+int82gt	int8 int2	bool		f	0		0
+int82le	int8 int2	bool		f	0		0
+int82lt	int8 int2	bool		f	0		0
+int82mi	int8 int2	int8		f	0		0
+int82mul	int8 int2	int8		f	0		0
+int82ne	int8 int2	bool		f	0		0
+int82pl	int8 int2	int8		f	0		0
+int84div	int8 int4	int8		f	0		0
+int84eq	int8 int4	bool		f	0		0
+int84ge	int8 int4	bool		f	0		0
+int84gt	int8 int4	bool		f	0		0
+int84le	int8 int4	bool		f	0		0
+int84lt	int8 int4	bool		f	0		0
+int84mi	int8 int4	int8		f	0		0
+int84mul	int8 int4	int8		f	0		0
+int84ne	int8 int4	bool		f	0		0
+int84pl	int8 int4	int8		f	0		0
+int8_avg	_int8	numeric		f	0		0
+int8_mul_cash	int8 money	money		f	0		0
+int8_sum	numeric int8	numeric		f	0		0
+int8abs	int8	int8		f	0		0
+int8and	int8 int8	int8		f	0		0
+int8dec	int8	int8		f	0		0
+int8dec_any	int8 any	int8		f	0		0
+int8div	int8 int8	int8		f	0		0
+int8eq	int8 int8	bool		f	0		0
+int8ge	int8 int8	bool		f	0		0
+int8gt	int8 int8	bool		f	0		0
+int8inc	int8	int8		f	0		0
+int8inc_any	int8 any	int8		f	0		0
+int8inc_float8_float8	int8 float8 float8	int8		f	0		0
+int8larger	int8 int8	int8		f	0		0
+int8le	int8 int8	bool		f	0		0
+int8lt	int8 int8	bool		f	0		0
+int8mi	int8 int8	int8		f	0		0
+int8mod	int8 int8	int8		f	0		0
+int8mul	int8 int8	int8		f	0		0
+int8multirange		int8multirange		f	0		0
+int8multirange	_int8range	int8multirange	int8range	f	0		0
+int8multirange	int8range	int8multirange		f	0		0
+int8ne	int8 int8	bool		f	0		0
+int8not	int8	int8		f	0		0
+int8or	int8 int8	int8		f	0		0
+int8out	int8	cstring		f	0		0
+int8pl	int8 int8	int8		f	0		0
+int8pl_inet	int8 inet	inet		f	0		0
+int8range	int8 int8	int8range		f	0		0
+int8range	int8 int8 text	int8range		f	0		0
+int8range_canonical	int8range	int8range		f	0		0
+int8range_subdiff	int8 int8	float8		f	0		0
+int8send	int8	bytea		f	0		0
+int8shl	int8 int4	int8		f	0		0
+int8shr	int8 int4	int8		f	0		0
+int8smaller	int8 int8	int8		f	0		0
+int8um	int8	int8		f	0		0
+int8up	int8	int8		f	0		0
+int8xor	int8 int8	int8		f	0		0
+integer_pl_date	int4 date	date		f	0		0
+inter_lb	line box	bool		f	0		0
+inter_sb	lseg box	bool		f	0		0
+inter_sl	lseg line	bool		f	0		0
+interval	interval int4	interval		f	0		0
+interval	time	interval		f	0		0
+interval_cmp	interval interval	int4		f	0		0
+interval_div	interval float8	interval		f	0		0
+interval_eq	interval interval	bool		f	0		0
+interval_ge	interval interval	bool		f	0		0
+interval_gt	interval interval	bool		f	0		0
+interval_hash	interval	int4		f	0		0
+interval_hash_extended	interval int8	int8		f	0		0
+interval_larger	interval interval	interval		f	0		0
+interval_le	interval interval	bool		f	0		0
+interval_lt	interval interval	bool		f	0		0
+interval_mi	interval interval	interval		f	0		0
+interval_mul	interval float8	interval		f	0		0
+interval_ne	interval interval	bool		f	0		0
+interval_out	interval	cstring		f	0		0
+interval_pl	interval interval	interval		f	0		0
+interval_pl_date	interval date	timestamp		f	0		0
+interval_pl_time	interval time	time		f	0		0
+interval_pl_timestamp	interval timestamp	timestamp		f	0		0
+interval_pl_timestamptz	interval timestamptz	timestamptz		f	0		0
+interval_pl_timetz	interval timetz	timetz		f	0		0
+interval_send	interval	bytea		f	0		0
+interval_smaller	interval interval	interval		f	0		0
+interval_um	interval	interval		f	0		0
+intervaltypmodin	_cstring	int4		f	0		0
+intervaltypmodout	int4	cstring		f	0		0
+is_normalized	text text	bool		f	1		0
+isclosed	path	bool		f	0		0
+isempty	anymultirange	bool		f	0		0
+isempty	anyrange	bool		f	0		0
+isfinite	date	bool		f	0		0
+isfinite	interval	bool		f	0		0
+isfinite	timestamp	bool		f	0		0
+isfinite	timestamptz	bool		f	0		0
+ishorizontal	line	bool		f	0		0
+ishorizontal	lseg	bool		f	0		0
+ishorizontal	point point	bool		f	0		0
+isopen	path	bool		f	0		0
+isparallel	line line	bool		f	0		0
+isparallel	lseg lseg	bool		f	0		0
+isperp	line line	bool		f	0		0
+isperp	lseg lseg	bool		f	0		0
+isvertical	line	bool		f	0		0
+isvertical	lseg	bool		f	0		0
+isvertical	point point	bool		f	0		0
+json_agg	anyelement	json		a	0		0
+json_agg_strict	anyelement	json		a	0		0
+json_array_element	json int4	json		f	0	from_json element_index	0
+json_array_element_text	json int4	text		f	0	from_json element_index	0
+json_array_elements	json	json		f	0	from_json	0
+json_array_elements_text	json	text		f	0	from_json	0
+json_array_length	json	int4		f	0		0
+json_build_array		json		f	0		0
+json_build_array	any	json	any	f	0		0
+json_build_object		json		f	0		0
+json_build_object	any	json	any	f	0		0
+json_each	json	record		f	0	from_json	0
+json_each_text	json	record		f	0	from_json	0
+json_extract_path	json _text	json	text	f	0	from_json path_elems	0
+json_extract_path_text	json _text	text	text	f	0	from_json path_elems	0
+json_object	_text	json		f	0		0
+json_object	_text _text	json		f	0		0
+json_object_agg	any any	json		a	0	key value	0
+json_object_agg_strict	any any	json		a	0	key value	0
+json_object_agg_unique	any any	json		a	0	key value	0
+json_object_agg_unique_strict	any any	json		a	0	key value	0
+json_object_field	json text	json		f	0	from_json field_name	0
+json_object_field_text	json text	text		f	0	from_json field_name	0
+json_object_keys	json	text		f	0		0
+json_out	json	cstring		f	0		0
+json_populate_record	anyelement json bool	anyelement		f	1	base from_json use_json_as_text	0
+json_populate_recordset	anyelement json bool	anyelement		f	1	base from_json use_json_as_text	0
+json_send	json	bytea		f	0		0
+json_strip_nulls	json bool	json		f	1	target strip_in_arrays	0
+json_to_record	json	record		f	0		0
+json_to_recordset	json	record		f	0		0
+json_to_tsvector	json jsonb	tsvector		f	0		0
+json_to_tsvector	regconfig json jsonb	tsvector		f	0		0
+json_typeof	json	text		f	0		0
+jsonb_agg	anyelement	jsonb		a	0		0
+jsonb_agg_strict	anyelement	jsonb		a	0		0
+jsonb_array_element	jsonb int4	jsonb		f	0	from_json element_index	0
+jsonb_array_element_text	jsonb int4	text		f	0	from_json element_index	0
+jsonb_array_elements	jsonb	jsonb		f	0	from_json	0
+jsonb_array_elements_text	jsonb	text		f	0	from_json	0
+jsonb_array_length	jsonb	int4		f	0		0
+jsonb_build_array		jsonb		f	0		0
+jsonb_build_array	any	jsonb	any	f	0		0
+jsonb_build_object		jsonb		f	0		0
+jsonb_build_object	any	jsonb	any	f	0		0
+jsonb_cmp	jsonb jsonb	int4		f	0		0
+jsonb_concat	jsonb jsonb	jsonb		f	0		0
+jsonb_contained	jsonb jsonb	bool		f	0		0
+jsonb_contains	jsonb jsonb	bool		f	0		0
+jsonb_delete	jsonb _text	jsonb	text	f	0	from_json path_elems	0
+jsonb_delete	jsonb int4	jsonb		f	0		0
+jsonb_delete	jsonb text	jsonb		f	0		0
+jsonb_delete_path	jsonb _text	jsonb		f	0		0
+jsonb_each	jsonb	record		f	0	from_json	0
+jsonb_each_text	jsonb	record		f	0	from_json	0
+jsonb_eq	jsonb jsonb	bool		f	0		0
+jsonb_exists	jsonb text	bool		f	0		0
+jsonb_exists_all	jsonb _text	bool		f	0		0
+jsonb_exists_any	jsonb _text	bool		f	0		0
+jsonb_extract_path	jsonb _text	jsonb	text	f	0	from_json path_elems	0
+jsonb_extract_path_text	jsonb _text	text	text	f	0	from_json path_elems	0
+jsonb_ge	jsonb jsonb	bool		f	0		0
+jsonb_gt	jsonb jsonb	bool		f	0		0
+jsonb_hash	jsonb	int4		f	0		0
+jsonb_hash_extended	jsonb int8	int8		f	0		0
+jsonb_insert	jsonb _text jsonb bool	jsonb		f	1	jsonb_in path replacement insert_after	0
+jsonb_le	jsonb jsonb	bool		f	0		0
+jsonb_lt	jsonb jsonb	bool		f	0		0
+jsonb_ne	jsonb jsonb	bool		f	0		0
+jsonb_object	_text	jsonb		f	0		0
+jsonb_object	_text _text	jsonb		f	0		0
+jsonb_object_agg	any any	jsonb		a	0	key value	0
+jsonb_object_agg_strict	any any	jsonb		a	0	key value	0
+jsonb_object_agg_unique	any any	jsonb		a	0	key value	0
+jsonb_object_agg_unique_strict	any any	jsonb		a	0	key value	0
+jsonb_object_field	jsonb text	jsonb		f	0	from_json field_name	0
+jsonb_object_field_text	jsonb text	text		f	0	from_json field_name	0
+jsonb_object_keys	jsonb	text		f	0		0
+jsonb_out	jsonb	cstring		f	0		0
+jsonb_path_exists	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
+jsonb_path_exists_opr	jsonb jsonpath	bool		f	0		0
+jsonb_path_exists_tz	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
+jsonb_path_match	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
+jsonb_path_match_opr	jsonb jsonpath	bool		f	0		0
+jsonb_path_match_tz	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
+jsonb_path_query	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query_array	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query_array_tz	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query_first	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query_first_tz	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query_tz	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_populate_record	anyelement jsonb	anyelement		f	0		0
+jsonb_populate_record_valid	anyelement jsonb	bool		f	0		0
+jsonb_populate_recordset	anyelement jsonb	anyelement		f	0		0
+jsonb_pretty	jsonb	text		f	0		0
+jsonb_send	jsonb	bytea		f	0		0
+jsonb_set	jsonb _text jsonb bool	jsonb		f	1	jsonb_in path replacement create_if_missing	0
+jsonb_set_lax	jsonb _text jsonb bool text	jsonb		f	2	jsonb_in path replacement create_if_missing null_value_treatment	0
+jsonb_strip_nulls	jsonb bool	jsonb		f	1	target strip_in_arrays	0
+jsonb_to_record	jsonb	record		f	0		0
+jsonb_to_recordset	jsonb	record		f	0		0
+jsonb_to_tsvector	jsonb jsonb	tsvector		f	0		0
+jsonb_to_tsvector	regconfig jsonb jsonb	tsvector		f	0		0
+jsonb_typeof	jsonb	text		f	0		0
+jsonpath_out	jsonpath	cstring		f	0		0
+jsonpath_send	jsonpath	bytea		f	0		0
+justify_days	interval	interval		f	0		0
+justify_hours	interval	interval		f	0		0
+justify_interval	interval	interval		f	0		0
+lag	anycompatible int4 anycompatible	anycompatible		w	0		0
+lag	anyelement	anyelement		w	0		0
+lag	anyelement int4	anyelement		w	0		0
+language_handler_out	language_handler	cstring		f	0		0
+last_value	anyelement	anyelement		w	0		0
+lastval		int8		f	0		0
+lcm	int4 int4	int4		f	0		0
+lcm	int8 int8	int8		f	0		0
+lcm	numeric numeric	numeric		f	0		0
+lead	anycompatible int4 anycompatible	anycompatible		w	0		0
+lead	anyelement	anyelement		w	0		0
+lead	anyelement int4	anyelement		w	0		0
+left	text int4	text		f	0		0
+length	bit	int4		f	0		0
+length	bpchar	int4		f	0		0
+length	bytea	int4		f	0		0
+length	bytea name	int4		f	0		0
+length	lseg	float8		f	0		0
+length	path	float8		f	0		0
+length	text	int4		f	0		0
+length	tsvector	int4		f	0		0
+lgamma	float8	float8		f	0		0
+like	bytea bytea	bool		f	0		0
+like	name text	bool		f	0		0
+like	text text	bool		f	0		0
+like_escape	bytea bytea	bytea		f	0		0
+like_escape	text text	text		f	0		0
+line	point point	line		f	0		0
+line_distance	line line	float8		f	0		0
+line_eq	line line	bool		f	0		0
+line_horizontal	line	bool		f	0		0
+line_interpt	line line	point		f	0		0
+line_intersect	line line	bool		f	0		0
+line_out	line	cstring		f	0		0
+line_parallel	line line	bool		f	0		0
+line_perp	line line	bool		f	0		0
+line_send	line	bytea		f	0		0
+line_vertical	line	bool		f	0		0
+ln	float8	float8		f	0		0
+ln	numeric	numeric		f	0		0
+lo_close	int4	int4		f	0		0
+lo_creat	int4	oid		f	0		0
+lo_create	oid	oid		f	0		0
+lo_export	oid text	int4		f	0		0
+lo_from_bytea	oid bytea	oid		f	0		0
+lo_get	oid	bytea		f	0		0
+lo_get	oid int8 int4	bytea		f	0		0
+lo_import	text	oid		f	0		0
+lo_import	text oid	oid		f	0		0
+lo_lseek	int4 int4 int4	int4		f	0		0
+lo_lseek64	int4 int8 int4	int8		f	0		0
+lo_open	oid int4	int4		f	0		0
+lo_put	oid int8 bytea	void		f	0		0
+lo_tell	int4	int4		f	0		0
+lo_tell64	int4	int8		f	0		0
+lo_truncate	int4 int4	int4		f	0		0
+lo_truncate64	int4 int8	int4		f	0		0
+lo_unlink	oid	int4		f	0		0
+log	float8	float8		f	0		0
+log	numeric	numeric		f	0		0
+log	numeric numeric	numeric		f	0		0
+log10	float8	float8		f	0		0
+log10	numeric	numeric		f	0		0
+loread	int4 int4	bytea		f	0		0
+lower	anymultirange	anyelement		f	0		0
+lower	anyrange	anyelement		f	0		0
+lower	text	text		f	0		0
+lower_inc	anymultirange	bool		f	0		0
+lower_inc	anyrange	bool		f	0		0
+lower_inf	anymultirange	bool		f	0		0
+lower_inf	anyrange	bool		f	0		0
+lowrite	int4 bytea	int4		f	0		0
+lpad	text int4	text		f	0		0
+lpad	text int4 text	text		f	0		0
+lseg	box	lseg		f	0		0
+lseg	point point	lseg		f	0		0
+lseg_center	lseg	point		f	0		0
+lseg_distance	lseg lseg	float8		f	0		0
+lseg_eq	lseg lseg	bool		f	0		0
+lseg_ge	lseg lseg	bool		f	0		0
+lseg_gt	lseg lseg	bool		f	0		0
+lseg_horizontal	lseg	bool		f	0		0
+lseg_interpt	lseg lseg	point		f	0		0
+lseg_intersect	lseg lseg	bool		f	0		0
+lseg_le	lseg lseg	bool		f	0		0
+lseg_length	lseg	float8		f	0		0
+lseg_lt	lseg lseg	bool		f	0		0
+lseg_ne	lseg lseg	bool		f	0		0
+lseg_out	lseg	cstring		f	0		0
+lseg_parallel	lseg lseg	bool		f	0		0
+lseg_perp	lseg lseg	bool		f	0		0
+lseg_send	lseg	bytea		f	0		0
+lseg_vertical	lseg	bool		f	0		0
+ltrim	bytea bytea	bytea		f	0		0
+ltrim	text	text		f	0		0
+ltrim	text text	text		f	0		0
+macaddr	macaddr8	macaddr		f	0		0
+macaddr8	macaddr	macaddr8		f	0		0
+macaddr8_and	macaddr8 macaddr8	macaddr8		f	0		0
+macaddr8_cmp	macaddr8 macaddr8	int4		f	0		0
+macaddr8_eq	macaddr8 macaddr8	bool		f	0		0
+macaddr8_ge	macaddr8 macaddr8	bool		f	0		0
+macaddr8_gt	macaddr8 macaddr8	bool		f	0		0
+macaddr8_le	macaddr8 macaddr8	bool		f	0		0
+macaddr8_lt	macaddr8 macaddr8	bool		f	0		0
+macaddr8_ne	macaddr8 macaddr8	bool		f	0		0
+macaddr8_not	macaddr8	macaddr8		f	0		0
+macaddr8_or	macaddr8 macaddr8	macaddr8		f	0		0
+macaddr8_out	macaddr8	cstring		f	0		0
+macaddr8_send	macaddr8	bytea		f	0		0
+macaddr8_set7bit	macaddr8	macaddr8		f	0		0
+macaddr_and	macaddr macaddr	macaddr		f	0		0
+macaddr_cmp	macaddr macaddr	int4		f	0		0
+macaddr_eq	macaddr macaddr	bool		f	0		0
+macaddr_ge	macaddr macaddr	bool		f	0		0
+macaddr_gt	macaddr macaddr	bool		f	0		0
+macaddr_le	macaddr macaddr	bool		f	0		0
+macaddr_lt	macaddr macaddr	bool		f	0		0
+macaddr_ne	macaddr macaddr	bool		f	0		0
+macaddr_not	macaddr	macaddr		f	0		0
+macaddr_or	macaddr macaddr	macaddr		f	0		0
+macaddr_out	macaddr	cstring		f	0		0
+macaddr_send	macaddr	bytea		f	0		0
+make_date	int4 int4 int4	date		f	0	year month day	0
+make_interval	int4 int4 int4 int4 int4 int4 float8	interval		f	7	years months weeks days hours mins secs	0
+make_time	int4 int4 float8	time		f	0	hour min sec	0
+make_timestamp	int4 int4 int4 int4 int4 float8	timestamp		f	0	year month mday hour min sec	0
+make_timestamptz	int4 int4 int4 int4 int4 float8	timestamptz		f	0	year month mday hour min sec	0
+make_timestamptz	int4 int4 int4 int4 int4 float8 text	timestamptz		f	0	year month mday hour min sec timezone	0
+makeaclitem	oid oid text bool	aclitem		f	0		0
+masklen	inet	int4		f	0		0
+max	anyarray	anyarray		a	0		0
+max	anyenum	anyenum		a	0		0
+max	bpchar	bpchar		a	0		0
+max	bytea	bytea		a	0		0
+max	date	date		a	0		0
+max	float4	float4		a	0		0
+max	float8	float8		a	0		0
+max	inet	inet		a	0		0
+max	int2	int2		a	0		0
+max	int4	int4		a	0		0
+max	int8	int8		a	0		0
+max	interval	interval		a	0		0
+max	money	money		a	0		0
+max	numeric	numeric		a	0		0
+max	oid	oid		a	0		0
+max	pg_lsn	pg_lsn		a	0		0
+max	record	record		a	0		0
+max	text	text		a	0		0
+max	tid	tid		a	0		0
+max	time	time		a	0		0
+max	timestamp	timestamp		a	0		0
+max	timestamptz	timestamptz		a	0		0
+max	timetz	timetz		a	0		0
+max	xid8	xid8		a	0		0
+md5	bytea	text		f	0		0
+md5	text	text		f	0		0
+min	anyarray	anyarray		a	0		0
+min	anyenum	anyenum		a	0		0
+min	bpchar	bpchar		a	0		0
+min	bytea	bytea		a	0		0
+min	date	date		a	0		0
+min	float4	float4		a	0		0
+min	float8	float8		a	0		0
+min	inet	inet		a	0		0
+min	int2	int2		a	0		0
+min	int4	int4		a	0		0
+min	int8	int8		a	0		0
+min	interval	interval		a	0		0
+min	money	money		a	0		0
+min	numeric	numeric		a	0		0
+min	oid	oid		a	0		0
+min	pg_lsn	pg_lsn		a	0		0
+min	record	record		a	0		0
+min	text	text		a	0		0
+min	tid	tid		a	0		0
+min	time	time		a	0		0
+min	timestamp	timestamp		a	0		0
+min	timestamptz	timestamptz		a	0		0
+min	timetz	timetz		a	0		0
+min	xid8	xid8		a	0		0
+min_scale	numeric	int4		f	0		0
+mod	int2 int2	int2		f	0		0
+mod	int4 int4	int4		f	0		0
+mod	int8 int8	int8		f	0		0
+mod	numeric numeric	numeric		f	0		0
+mode	anyelement	anyelement		o	0		0
+money	int4	money		f	0		0
+money	int8	money		f	0		0
+money	numeric	money		f	0		0
+mul_d_interval	float8 interval	interval		f	0		0
+multirange	anyrange	anymultirange		f	0		0
+multirange_adjacent_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_adjacent_range	anymultirange anyrange	bool		f	0		0
+multirange_after_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_after_range	anymultirange anyrange	bool		f	0		0
+multirange_before_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_before_range	anymultirange anyrange	bool		f	0		0
+multirange_cmp	anymultirange anymultirange	int4		f	0		0
+multirange_contained_by_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_contained_by_range	anymultirange anyrange	bool		f	0		0
+multirange_contains_elem	anymultirange anyelement	bool		f	0		0
+multirange_contains_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_contains_range	anymultirange anyrange	bool		f	0		0
+multirange_eq	anymultirange anymultirange	bool		f	0		0
+multirange_ge	anymultirange anymultirange	bool		f	0		0
+multirange_gt	anymultirange anymultirange	bool		f	0		0
+multirange_intersect	anymultirange anymultirange	anymultirange		f	0		0
+multirange_intersect_agg_transfn	anymultirange anymultirange	anymultirange		f	0		0
+multirange_le	anymultirange anymultirange	bool		f	0		0
+multirange_lt	anymultirange anymultirange	bool		f	0		0
+multirange_minus	anymultirange anymultirange	anymultirange		f	0		0
+multirange_ne	anymultirange anymultirange	bool		f	0		0
+multirange_out	anymultirange	cstring		f	0		0
+multirange_overlaps_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_overlaps_range	anymultirange anyrange	bool		f	0		0
+multirange_overleft_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_overleft_range	anymultirange anyrange	bool		f	0		0
+multirange_overright_multirange	anymultirange anymultirange	bool		f	0		0
+multirange_overright_range	anymultirange anyrange	bool		f	0		0
+multirange_send	anymultirange	bytea		f	0		0
+multirange_union	anymultirange anymultirange	anymultirange		f	0		0
+mxid_age	xid	int4		f	0		0
+name	bpchar	name		f	0		0
+name	text	name		f	0		0
+name	varchar	name		f	0		0
+nameconcatoid	name oid	name		f	0		0
+nameeq	name name	bool		f	0		0
+nameeqtext	name text	bool		f	0		0
+namege	name name	bool		f	0		0
+namegetext	name text	bool		f	0		0
+namegt	name name	bool		f	0		0
+namegttext	name text	bool		f	0		0
+nameiclike	name text	bool		f	0		0
+nameicnlike	name text	bool		f	0		0
+nameicregexeq	name text	bool		f	0		0
+nameicregexne	name text	bool		f	0		0
+namele	name name	bool		f	0		0
+nameletext	name text	bool		f	0		0
+namelike	name text	bool		f	0		0
+namelt	name name	bool		f	0		0
+namelttext	name text	bool		f	0		0
+namene	name name	bool		f	0		0
+namenetext	name text	bool		f	0		0
+namenlike	name text	bool		f	0		0
+nameout	name	cstring		f	0		0
+nameregexeq	name text	bool		f	0		0
+nameregexne	name text	bool		f	0		0
+namesend	name	bytea		f	0		0
+netmask	inet	inet		f	0		0
+network	inet	cidr		f	0		0
+network_cmp	inet inet	int4		f	0		0
+network_eq	inet inet	bool		f	0		0
+network_ge	inet inet	bool		f	0		0
+network_gt	inet inet	bool		f	0		0
+network_larger	inet inet	inet		f	0		0
+network_le	inet inet	bool		f	0		0
+network_lt	inet inet	bool		f	0		0
+network_ne	inet inet	bool		f	0		0
+network_overlap	inet inet	bool		f	0		0
+network_smaller	inet inet	inet		f	0		0
+network_sub	inet inet	bool		f	0		0
+network_subeq	inet inet	bool		f	0		0
+network_sup	inet inet	bool		f	0		0
+network_supeq	inet inet	bool		f	0		0
+nextval	regclass	int8		f	0		0
+normalize	text text	text		f	1		0
+notlike	bytea bytea	bool		f	0		0
+notlike	name text	bool		f	0		0
+notlike	text text	bool		f	0		0
+now		timestamptz		f	0		0
+npoints	path	int4		f	0		0
+npoints	polygon	int4		f	0		0
+nth_value	anyelement int4	anyelement		w	0		0
+ntile	int4	int4		w	0		0
+num_nonnulls	any	int4	any	f	0		0
+num_nulls	any	int4	any	f	0		0
+numeric	float4	numeric		f	0		0
+numeric	float8	numeric		f	0		0
+numeric	int2	numeric		f	0		0
+numeric	int4	numeric		f	0		0
+numeric	int8	numeric		f	0		0
+numeric	jsonb	numeric		f	0		0
+numeric	money	numeric		f	0		0
+numeric	numeric int4	numeric		f	0		0
+numeric_abs	numeric	numeric		f	0		0
+numeric_add	numeric numeric	numeric		f	0		0
+numeric_cmp	numeric numeric	int4		f	0		0
+numeric_div	numeric numeric	numeric		f	0		0
+numeric_div_trunc	numeric numeric	numeric		f	0		0
+numeric_eq	numeric numeric	bool		f	0		0
+numeric_exp	numeric	numeric		f	0		0
+numeric_ge	numeric numeric	bool		f	0		0
+numeric_gt	numeric numeric	bool		f	0		0
+numeric_inc	numeric	numeric		f	0		0
+numeric_larger	numeric numeric	numeric		f	0		0
+numeric_le	numeric numeric	bool		f	0		0
+numeric_ln	numeric	numeric		f	0		0
+numeric_log	numeric numeric	numeric		f	0		0
+numeric_lt	numeric numeric	bool		f	0		0
+numeric_mod	numeric numeric	numeric		f	0		0
+numeric_mul	numeric numeric	numeric		f	0		0
+numeric_ne	numeric numeric	bool		f	0		0
+numeric_out	numeric	cstring		f	0		0
+numeric_pl_pg_lsn	numeric pg_lsn	pg_lsn		f	0		0
+numeric_power	numeric numeric	numeric		f	0		0
+numeric_send	numeric	bytea		f	0		0
+numeric_smaller	numeric numeric	numeric		f	0		0
+numeric_sqrt	numeric	numeric		f	0		0
+numeric_sub	numeric numeric	numeric		f	0		0
+numeric_uminus	numeric	numeric		f	0		0
+numeric_uplus	numeric	numeric		f	0		0
+numerictypmodin	_cstring	int4		f	0		0
+numerictypmodout	int4	cstring		f	0		0
+nummultirange		nummultirange		f	0		0
+nummultirange	_numrange	nummultirange	numrange	f	0		0
+nummultirange	numrange	nummultirange		f	0		0
+numnode	tsquery	int4		f	0		0
+numrange	numeric numeric	numrange		f	0		0
+numrange	numeric numeric text	numrange		f	0		0
+numrange_subdiff	numeric numeric	float8		f	0		0
+obj_description	oid	text		f	0		0
+obj_description	oid name	text		f	0		0
+octet_length	bit	int4		f	0		0
+octet_length	bpchar	int4		f	0		0
+octet_length	bytea	int4		f	0		0
+octet_length	text	int4		f	0		0
+oid	int8	oid		f	0		0
+oideq	oid oid	bool		f	0		0
+oidge	oid oid	bool		f	0		0
+oidgt	oid oid	bool		f	0		0
+oidlarger	oid oid	oid		f	0		0
+oidle	oid oid	bool		f	0		0
+oidlt	oid oid	bool		f	0		0
+oidne	oid oid	bool		f	0		0
+oidout	oid	cstring		f	0		0
+oidsend	oid	bytea		f	0		0
+oidsmaller	oid oid	oid		f	0		0
+oidvectoreq	oidvector oidvector	bool		f	0		0
+oidvectorge	oidvector oidvector	bool		f	0		0
+oidvectorgt	oidvector oidvector	bool		f	0		0
+oidvectorle	oidvector oidvector	bool		f	0		0
+oidvectorlt	oidvector oidvector	bool		f	0		0
+oidvectorne	oidvector oidvector	bool		f	0		0
+oidvectorout	oidvector	cstring		f	0		0
+oidvectorsend	oidvector	bytea		f	0		0
+oidvectortypes	oidvector	text		f	0		0
+on_pb	point box	bool		f	0		0
+on_pl	point line	bool		f	0		0
+on_ppath	point path	bool		f	0		0
+on_ps	point lseg	bool		f	0		0
+on_sb	lseg box	bool		f	0		0
+on_sl	lseg line	bool		f	0		0
+overlaps	time interval time interval	bool		f	0		0
+overlaps	time interval time time	bool		f	0		0
+overlaps	time time time interval	bool		f	0		0
+overlaps	time time time time	bool		f	0		0
+overlaps	timestamp interval timestamp interval	bool		f	0		0
+overlaps	timestamp interval timestamp timestamp	bool		f	0		0
+overlaps	timestamp timestamp timestamp interval	bool		f	0		0
+overlaps	timestamp timestamp timestamp timestamp	bool		f	0		0
+overlaps	timestamptz interval timestamptz interval	bool		f	0		0
+overlaps	timestamptz interval timestamptz timestamptz	bool		f	0		0
+overlaps	timestamptz timestamptz timestamptz interval	bool		f	0		0
+overlaps	timestamptz timestamptz timestamptz timestamptz	bool		f	0		0
+overlaps	timetz timetz timetz timetz	bool		f	0		0
+overlay	bit bit int4	bit		f	0		0
+overlay	bit bit int4 int4	bit		f	0		0
+overlay	bytea bytea int4	bytea		f	0		0
+overlay	bytea bytea int4 int4	bytea		f	0		0
+overlay	text text int4	text		f	0		0
+overlay	text text int4 int4	text		f	0		0
+parse_ident	text bool	_text		f	1	str strict	0
+path	polygon	path		f	0		0
+path_add	path path	path		f	0		0
+path_add_pt	path point	path		f	0		0
+path_contain_pt	path point	bool		f	0		0
+path_distance	path path	float8		f	0		0
+path_div_pt	path point	path		f	0		0
+path_inter	path path	bool		f	0		0
+path_length	path	float8		f	0		0
+path_mul_pt	path point	path		f	0		0
+path_n_eq	path path	bool		f	0		0
+path_n_ge	path path	bool		f	0		0
+path_n_gt	path path	bool		f	0		0
+path_n_le	path path	bool		f	0		0
+path_n_lt	path path	bool		f	0		0
+path_npoints	path	int4		f	0		0
+path_out	path	cstring		f	0		0
+path_send	path	bytea		f	0		0
+path_sub_pt	path point	path		f	0		0
+pclose	path	path		f	0		0
+percent_rank		float8		w	0		0
+percent_rank	any	float8	any	h	0		1
+percentile_cont	_float8 float8	_float8		o	0		1
+percentile_cont	_float8 interval	_interval		o	0		1
+percentile_cont	float8 float8	float8		o	0		1
+percentile_cont	float8 interval	interval		o	0		1
+percentile_disc	_float8 anyelement	anyarray		o	0		1
+percentile_disc	float8 anyelement	anyelement		o	0		1
+pg_advisory_lock	int4 int4	void		f	0		0
+pg_advisory_lock	int8	void		f	0		0
+pg_advisory_lock_shared	int4 int4	void		f	0		0
+pg_advisory_lock_shared	int8	void		f	0		0
+pg_advisory_unlock	int4 int4	bool		f	0		0
+pg_advisory_unlock	int8	bool		f	0		0
+pg_advisory_unlock_all		void		f	0		0
+pg_advisory_unlock_shared	int4 int4	bool		f	0		0
+pg_advisory_unlock_shared	int8	bool		f	0		0
+pg_advisory_xact_lock	int4 int4	void		f	0		0
+pg_advisory_xact_lock	int8	void		f	0		0
+pg_advisory_xact_lock_shared	int4 int4	void		f	0		0
+pg_advisory_xact_lock_shared	int8	void		f	0		0
+pg_available_extension_versions		record		f	0		0
+pg_available_extensions		record		f	0		0
+pg_available_wal_summaries		record		f	0		0
+pg_backend_pid		int4		f	0		0
+pg_backup_start	text bool	pg_lsn		f	1	label fast	0
+pg_backup_stop	bool	record		f	1	wait_for_archive	0
+pg_basetype	regtype	regtype		f	0		0
+pg_blocking_pids	int4	_int4		f	0		0
+pg_cancel_backend	int4	bool		f	0		0
+pg_char_to_encoding	name	int4		f	0		0
+pg_clear_attribute_stats	text text text bool	void		f	0	schemaname relname attname inherited	0
+pg_clear_relation_stats	text text	void		f	0	schemaname relname	0
+pg_client_encoding		name		f	0		0
+pg_collation_actual_version	oid	text		f	0		0
+pg_collation_for	any	text		f	0		0
+pg_collation_is_visible	oid	bool		f	0		0
+pg_column_compression	any	text		f	0		0
+pg_column_is_updatable	regclass int2 bool	bool		f	0		0
+pg_column_size	any	int4		f	0		0
+pg_column_toast_chunk_id	any	oid		f	0		0
+pg_conf_load_time		timestamptz		f	0		0
+pg_config		record		f	0		0
+pg_control_checkpoint		record		f	0		0
+pg_control_init		record		f	0		0
+pg_control_recovery		record		f	0		0
+pg_control_system		record		f	0		0
+pg_conversion_is_visible	oid	bool		f	0		0
+pg_copy_logical_replication_slot	name name	record		f	0	src_slot_name dst_slot_name	0
+pg_copy_logical_replication_slot	name name bool	record		f	0	src_slot_name dst_slot_name temporary	0
+pg_copy_logical_replication_slot	name name bool name	record		f	0	src_slot_name dst_slot_name temporary plugin	0
+pg_copy_physical_replication_slot	name name	record		f	0	src_slot_name dst_slot_name	0
+pg_copy_physical_replication_slot	name name bool	record		f	0	src_slot_name dst_slot_name temporary	0
+pg_create_logical_replication_slot	name name bool bool bool	record		f	3	slot_name plugin temporary twophase failover	0
+pg_create_physical_replication_slot	name bool bool	record		f	2	slot_name immediately_reserve temporary	0
+pg_create_restore_point	text	pg_lsn		f	0		0
+pg_current_logfile		text		f	0		0
+pg_current_logfile	text	text		f	0		0
+pg_current_snapshot		pg_snapshot		f	0		0
+pg_current_wal_flush_lsn		pg_lsn		f	0		0
+pg_current_wal_insert_lsn		pg_lsn		f	0		0
+pg_current_wal_lsn		pg_lsn		f	0		0
+pg_current_xact_id		xid8		f	0		0
+pg_current_xact_id_if_assigned		xid8		f	0		0
+pg_cursor		record		f	0		0
+pg_database_collation_actual_version	oid	text		f	0		0
+pg_database_size	name	int8		f	0		0
+pg_database_size	oid	int8		f	0		0
+pg_ddl_command_out	pg_ddl_command	cstring		f	0		0
+pg_ddl_command_send	pg_ddl_command	bytea		f	0		0
+pg_dependencies_out	pg_dependencies	cstring		f	0		0
+pg_dependencies_send	pg_dependencies	bytea		f	0		0
+pg_describe_object	oid oid int4	text		f	0		0
+pg_drop_replication_slot	name	void		f	0		0
+pg_encoding_max_length	int4	int4		f	0		0
+pg_encoding_to_char	int4	name		f	0		0
+pg_event_trigger_ddl_commands		record		f	0		0
+pg_event_trigger_dropped_objects		record		f	0		0
+pg_event_trigger_table_rewrite_oid		oid		f	0		0
+pg_event_trigger_table_rewrite_reason		int4		f	0		0
+pg_export_snapshot		text		f	0		0
+pg_extension_config_dump	regclass text	void		f	0		0
+pg_extension_update_paths	name	record		f	0	name	0
+pg_filenode_relation	oid oid	regclass		f	0		0
+pg_function_is_visible	oid	bool		f	0		0
+pg_get_acl	oid oid int4	_aclitem		f	0	classid objid objsubid	0
+pg_get_aios		record		f	0		0
+pg_get_backend_memory_contexts		record		f	0		0
+pg_get_catalog_foreign_keys		record		f	0		0
+pg_get_constraintdef	oid	text		f	0		0
+pg_get_constraintdef	oid bool	text		f	0		0
+pg_get_expr	pg_node_tree oid	text		f	0		0
+pg_get_expr	pg_node_tree oid bool	text		f	0		0
+pg_get_function_arg_default	oid int4	text		f	0		0
+pg_get_function_arguments	oid	text		f	0		0
+pg_get_function_identity_arguments	oid	text		f	0		0
+pg_get_function_result	oid	text		f	0		0
+pg_get_function_sqlbody	oid	text		f	0		0
+pg_get_functiondef	oid	text		f	0		0
+pg_get_indexdef	oid	text		f	0		0
+pg_get_indexdef	oid int4 bool	text		f	0		0
+pg_get_keywords		record		f	0		0
+pg_get_loaded_modules		record		f	0		0
+pg_get_multixact_members	xid	record		f	0	multixid	0
+pg_get_object_address	text _text _text	record		f	0	type object_names object_args	0
+pg_get_partition_constraintdef	oid	text		f	0		0
+pg_get_partkeydef	oid	text		f	0		0
+pg_get_publication_tables	_text	record	text	f	0	pubname	0
+pg_get_replica_identity_index	regclass	regclass		f	0		0
+pg_get_replication_slots		record		f	0		0
+pg_get_ruledef	oid	text		f	0		0
+pg_get_ruledef	oid bool	text		f	0		0
+pg_get_sequence_data	regclass	record		f	0	sequence_oid	0
+pg_get_serial_sequence	text text	text		f	0		0
+pg_get_shmem_allocations		record		f	0		0
+pg_get_shmem_allocations_numa		record		f	0		0
+pg_get_statisticsobjdef	oid	text		f	0		0
+pg_get_statisticsobjdef_columns	oid	text		f	0		0
+pg_get_statisticsobjdef_expressions	oid	_text		f	0		0
+pg_get_triggerdef	oid	text		f	0		0
+pg_get_triggerdef	oid bool	text		f	0		0
+pg_get_userbyid	oid	name		f	0		0
+pg_get_viewdef	oid	text		f	0		0
+pg_get_viewdef	oid bool	text		f	0		0
+pg_get_viewdef	oid int4	text		f	0		0
+pg_get_viewdef	text	text		f	0		0
+pg_get_viewdef	text bool	text		f	0		0
+pg_get_wait_events		record		f	0		0
+pg_get_wal_replay_pause_state		text		f	0		0
+pg_get_wal_resource_managers		record		f	0		0
+pg_get_wal_summarizer_state		record		f	0		0
+pg_has_role	name name text	bool		f	0		0
+pg_has_role	name oid text	bool		f	0		0
+pg_has_role	name text	bool		f	0		0
+pg_has_role	oid name text	bool		f	0		0
+pg_has_role	oid oid text	bool		f	0		0
+pg_has_role	oid text	bool		f	0		0
+pg_hba_file_rules		record		f	0		0
+pg_ident_file_mappings		record		f	0		0
+pg_identify_object	oid oid int4	record		f	0	classid objid objsubid	0
+pg_identify_object_as_address	oid oid int4	record		f	0	classid objid objsubid	0
+pg_import_system_collations	regnamespace	int4		f	0		0
+pg_index_column_has_property	regclass int4 text	bool		f	0		0
+pg_index_has_property	regclass text	bool		f	0		0
+pg_indexam_has_property	oid text	bool		f	0		0
+pg_indexam_progress_phasename	oid int8	text		f	0		0
+pg_indexes_size	regclass	int8		f	0		0
+pg_input_error_info	text text	record		f	0	value type_name	0
+pg_input_is_valid	text text	bool		f	0		0
+pg_is_in_recovery		bool		f	0		0
+pg_is_other_temp_schema	oid	bool		f	0		0
+pg_is_wal_replay_paused		bool		f	0		0
+pg_isolation_test_session_is_blocked	int4 _int4	bool		f	0		0
+pg_jit_available		bool		f	0		0
+pg_last_committed_xact		record		f	0		0
+pg_last_wal_receive_lsn		pg_lsn		f	0		0
+pg_last_wal_replay_lsn		pg_lsn		f	0		0
+pg_last_xact_replay_timestamp		timestamptz		f	0		0
+pg_listening_channels		text		f	0		0
+pg_lock_status		record		f	0		0
+pg_log_backend_memory_contexts	int4	bool		f	0		0
+pg_log_standby_snapshot		pg_lsn		f	0		0
+pg_logical_emit_message	bool text bytea bool	pg_lsn		f	1	transactional prefix message flush	0
+pg_logical_emit_message	bool text text bool	pg_lsn		f	1	transactional prefix message flush	0
+pg_logical_slot_get_binary_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
+pg_logical_slot_get_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
+pg_logical_slot_peek_binary_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
+pg_logical_slot_peek_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
+pg_ls_archive_statusdir		record		f	0		0
+pg_ls_dir	text	text		f	0		0
+pg_ls_dir	text bool bool	text		f	0		0
+pg_ls_logdir		record		f	0		0
+pg_ls_logicalmapdir		record		f	0		0
+pg_ls_logicalsnapdir		record		f	0		0
+pg_ls_replslotdir	text	record		f	0	slot_name	0
+pg_ls_summariesdir		record		f	0		0
+pg_ls_tmpdir		record		f	0		0
+pg_ls_tmpdir	oid	record		f	0	tablespace	0
+pg_ls_waldir		record		f	0		0
+pg_lsn	numeric	pg_lsn		f	0		0
+pg_lsn_cmp	pg_lsn pg_lsn	int4		f	0		0
+pg_lsn_eq	pg_lsn pg_lsn	bool		f	0		0
+pg_lsn_ge	pg_lsn pg_lsn	bool		f	0		0
+pg_lsn_gt	pg_lsn pg_lsn	bool		f	0		0
+pg_lsn_hash	pg_lsn	int4		f	0		0
+pg_lsn_hash_extended	pg_lsn int8	int8		f	0		0
+pg_lsn_larger	pg_lsn pg_lsn	pg_lsn		f	0		0
+pg_lsn_le	pg_lsn pg_lsn	bool		f	0		0
+pg_lsn_lt	pg_lsn pg_lsn	bool		f	0		0
+pg_lsn_mi	pg_lsn pg_lsn	numeric		f	0		0
+pg_lsn_mii	pg_lsn numeric	pg_lsn		f	0		0
+pg_lsn_ne	pg_lsn pg_lsn	bool		f	0		0
+pg_lsn_out	pg_lsn	cstring		f	0		0
+pg_lsn_pli	pg_lsn numeric	pg_lsn		f	0		0
+pg_lsn_send	pg_lsn	bytea		f	0		0
+pg_lsn_smaller	pg_lsn pg_lsn	pg_lsn		f	0		0
+pg_mcv_list_items	pg_mcv_list	record		f	0	mcv_list	0
+pg_mcv_list_out	pg_mcv_list	cstring		f	0		0
+pg_mcv_list_send	pg_mcv_list	bytea		f	0		0
+pg_my_temp_schema		oid		f	0		0
+pg_ndistinct_out	pg_ndistinct	cstring		f	0		0
+pg_ndistinct_send	pg_ndistinct	bytea		f	0		0
+pg_nextoid	regclass name regclass	oid		f	0		0
+pg_node_tree_out	pg_node_tree	cstring		f	0		0
+pg_node_tree_send	pg_node_tree	bytea		f	0		0
+pg_notification_queue_usage		float8		f	0		0
+pg_notify	text text	void		f	0		0
+pg_numa_available		bool		f	0		0
+pg_opclass_is_visible	oid	bool		f	0		0
+pg_operator_is_visible	oid	bool		f	0		0
+pg_opfamily_is_visible	oid	bool		f	0		0
+pg_options_to_table	_text	record		f	0	options_array	0
+pg_partition_ancestors	regclass	regclass		f	0	partitionid	0
+pg_partition_root	regclass	regclass		f	0		0
+pg_partition_tree	regclass	record		f	0	rootrelid	0
+pg_postmaster_start_time		timestamptz		f	0		0
+pg_prepared_statement		record		f	0		0
+pg_prepared_xact		record		f	0		0
+pg_promote	bool int4	bool		f	2	wait wait_seconds	0
+pg_read_binary_file	text	bytea		f	0		0
+pg_read_binary_file	text bool	bytea		f	0		0
+pg_read_binary_file	text int8 int8	bytea		f	0		0
+pg_read_binary_file	text int8 int8 bool	bytea		f	0		0
+pg_read_file	text	text		f	0		0
+pg_read_file	text bool	text		f	0		0
+pg_read_file	text int8 int8	text		f	0		0
+pg_read_file	text int8 int8 bool	text		f	0		0
+pg_relation_filenode	regclass	oid		f	0		0
+pg_relation_filepath	regclass	text		f	0		0
+pg_relation_is_publishable	regclass	bool		f	0		0
+pg_relation_is_updatable	regclass bool	int4		f	0		0
+pg_relation_size	regclass	int8		f	0		0
+pg_relation_size	regclass text	int8		f	0		0
+pg_reload_conf		bool		f	0		0
+pg_replication_origin_advance	text pg_lsn	void		f	0		0
+pg_replication_origin_create	text	oid		f	0		0
+pg_replication_origin_drop	text	void		f	0		0
+pg_replication_origin_oid	text	oid		f	0		0
+pg_replication_origin_progress	text bool	pg_lsn		f	0		0
+pg_replication_origin_session_is_setup		bool		f	0		0
+pg_replication_origin_session_progress	bool	pg_lsn		f	0		0
+pg_replication_origin_session_reset		void		f	0		0
+pg_replication_origin_session_setup	text	void		f	0		0
+pg_replication_origin_xact_reset		void		f	0		0
+pg_replication_origin_xact_setup	pg_lsn timestamptz	void		f	0		0
+pg_replication_slot_advance	name pg_lsn	record		f	0	slot_name upto_lsn	0
+pg_restore_attribute_stats	any	bool	any	f	0	kwargs	0
+pg_restore_relation_stats	any	bool	any	f	0	kwargs	0
+pg_rotate_logfile		bool		f	0		0
+pg_safe_snapshot_blocking_pids	int4	_int4		f	0		0
+pg_sequence_last_value	regclass	int8		f	0		0
+pg_sequence_parameters	oid	record		f	0	sequence_oid	0
+pg_settings_get_flags	text	_text		f	0		0
+pg_show_all_file_settings		record		f	0		0
+pg_show_all_settings		record		f	0		0
+pg_show_replication_origin_status		record		f	0		0
+pg_size_bytes	text	int8		f	0		0
+pg_size_pretty	int8	text		f	0		0
+pg_size_pretty	numeric	text		f	0		0
+pg_sleep	float8	void		f	0		0
+pg_sleep_for	interval	void		f	0		0
+pg_sleep_until	timestamptz	void		f	0		0
+pg_snapshot_out	pg_snapshot	cstring		f	0		0
+pg_snapshot_send	pg_snapshot	bytea		f	0		0
+pg_snapshot_xip	pg_snapshot	xid8		f	0		0
+pg_snapshot_xmax	pg_snapshot	xid8		f	0		0
+pg_snapshot_xmin	pg_snapshot	xid8		f	0		0
+pg_split_walfile_name	text	record		f	0	file_name	0
+pg_stat_clear_snapshot		void		f	0		0
+pg_stat_file	text	record		f	0	filename	0
+pg_stat_file	text bool	record		f	0	filename missing_ok	0
+pg_stat_force_next_flush		void		f	0		0
+pg_stat_get_activity	int4	record		f	0	pid	0
+pg_stat_get_analyze_count	oid	int8		f	0		0
+pg_stat_get_archiver		record		f	0		0
+pg_stat_get_autoanalyze_count	oid	int8		f	0		0
+pg_stat_get_autovacuum_count	oid	int8		f	0		0
+pg_stat_get_backend_activity	int4	text		f	0		0
+pg_stat_get_backend_activity_start	int4	timestamptz		f	0		0
+pg_stat_get_backend_client_addr	int4	inet		f	0		0
+pg_stat_get_backend_client_port	int4	int4		f	0		0
+pg_stat_get_backend_dbid	int4	oid		f	0		0
+pg_stat_get_backend_idset		int4		f	0		0
+pg_stat_get_backend_io	int4	record		f	0	backend_pid	0
+pg_stat_get_backend_pid	int4	int4		f	0		0
+pg_stat_get_backend_start	int4	timestamptz		f	0		0
+pg_stat_get_backend_subxact	int4	record		f	0	bid	0
+pg_stat_get_backend_userid	int4	oid		f	0		0
+pg_stat_get_backend_wait_event	int4	text		f	0		0
+pg_stat_get_backend_wait_event_type	int4	text		f	0		0
+pg_stat_get_backend_wal	int4	record		f	0	backend_pid	0
+pg_stat_get_backend_xact_start	int4	timestamptz		f	0		0
+pg_stat_get_bgwriter_buf_written_clean		int8		f	0		0
+pg_stat_get_bgwriter_maxwritten_clean		int8		f	0		0
+pg_stat_get_bgwriter_stat_reset_time		timestamptz		f	0		0
+pg_stat_get_blocks_fetched	oid	int8		f	0		0
+pg_stat_get_blocks_hit	oid	int8		f	0		0
+pg_stat_get_buf_alloc		int8		f	0		0
+pg_stat_get_checkpointer_buffers_written		int8		f	0		0
+pg_stat_get_checkpointer_num_performed		int8		f	0		0
+pg_stat_get_checkpointer_num_requested		int8		f	0		0
+pg_stat_get_checkpointer_num_timed		int8		f	0		0
+pg_stat_get_checkpointer_restartpoints_performed		int8		f	0		0
+pg_stat_get_checkpointer_restartpoints_requested		int8		f	0		0
+pg_stat_get_checkpointer_restartpoints_timed		int8		f	0		0
+pg_stat_get_checkpointer_slru_written		int8		f	0		0
+pg_stat_get_checkpointer_stat_reset_time		timestamptz		f	0		0
+pg_stat_get_checkpointer_sync_time		float8		f	0		0
+pg_stat_get_checkpointer_write_time		float8		f	0		0
+pg_stat_get_db_active_time	oid	float8		f	0		0
+pg_stat_get_db_blk_read_time	oid	float8		f	0		0
+pg_stat_get_db_blk_write_time	oid	float8		f	0		0
+pg_stat_get_db_blocks_fetched	oid	int8		f	0		0
+pg_stat_get_db_blocks_hit	oid	int8		f	0		0
+pg_stat_get_db_checksum_failures	oid	int8		f	0		0
+pg_stat_get_db_checksum_last_failure	oid	timestamptz		f	0		0
+pg_stat_get_db_conflict_all	oid	int8		f	0		0
+pg_stat_get_db_conflict_bufferpin	oid	int8		f	0		0
+pg_stat_get_db_conflict_lock	oid	int8		f	0		0
+pg_stat_get_db_conflict_logicalslot	oid	int8		f	0		0
+pg_stat_get_db_conflict_snapshot	oid	int8		f	0		0
+pg_stat_get_db_conflict_startup_deadlock	oid	int8		f	0		0
+pg_stat_get_db_conflict_tablespace	oid	int8		f	0		0
+pg_stat_get_db_deadlocks	oid	int8		f	0		0
+pg_stat_get_db_idle_in_transaction_time	oid	float8		f	0		0
+pg_stat_get_db_numbackends	oid	int4		f	0		0
+pg_stat_get_db_parallel_workers_launched	oid	int8		f	0		0
+pg_stat_get_db_parallel_workers_to_launch	oid	int8		f	0		0
+pg_stat_get_db_session_time	oid	float8		f	0		0
+pg_stat_get_db_sessions	oid	int8		f	0		0
+pg_stat_get_db_sessions_abandoned	oid	int8		f	0		0
+pg_stat_get_db_sessions_fatal	oid	int8		f	0		0
+pg_stat_get_db_sessions_killed	oid	int8		f	0		0
+pg_stat_get_db_stat_reset_time	oid	timestamptz		f	0		0
+pg_stat_get_db_temp_bytes	oid	int8		f	0		0
+pg_stat_get_db_temp_files	oid	int8		f	0		0
+pg_stat_get_db_tuples_deleted	oid	int8		f	0		0
+pg_stat_get_db_tuples_fetched	oid	int8		f	0		0
+pg_stat_get_db_tuples_inserted	oid	int8		f	0		0
+pg_stat_get_db_tuples_returned	oid	int8		f	0		0
+pg_stat_get_db_tuples_updated	oid	int8		f	0		0
+pg_stat_get_db_xact_commit	oid	int8		f	0		0
+pg_stat_get_db_xact_rollback	oid	int8		f	0		0
+pg_stat_get_dead_tuples	oid	int8		f	0		0
+pg_stat_get_function_calls	oid	int8		f	0		0
+pg_stat_get_function_self_time	oid	float8		f	0		0
+pg_stat_get_function_total_time	oid	float8		f	0		0
+pg_stat_get_ins_since_vacuum	oid	int8		f	0		0
+pg_stat_get_io		record		f	0		0
+pg_stat_get_last_analyze_time	oid	timestamptz		f	0		0
+pg_stat_get_last_autoanalyze_time	oid	timestamptz		f	0		0
+pg_stat_get_last_autovacuum_time	oid	timestamptz		f	0		0
+pg_stat_get_last_vacuum_time	oid	timestamptz		f	0		0
+pg_stat_get_lastscan	oid	timestamptz		f	0		0
+pg_stat_get_live_tuples	oid	int8		f	0		0
+pg_stat_get_mod_since_analyze	oid	int8		f	0		0
+pg_stat_get_numscans	oid	int8		f	0		0
+pg_stat_get_progress_info	text	record		f	0	cmdtype	0
+pg_stat_get_recovery_prefetch		record		f	0		0
+pg_stat_get_replication_slot	text	record		f	0	slot_name	0
+pg_stat_get_slru		record		f	0		0
+pg_stat_get_snapshot_timestamp		timestamptz		f	0		0
+pg_stat_get_subscription	oid	record		f	0	subid	0
+pg_stat_get_subscription_stats	oid	record		f	0	subid	0
+pg_stat_get_total_analyze_time	oid	float8		f	0		0
+pg_stat_get_total_autoanalyze_time	oid	float8		f	0		0
+pg_stat_get_total_autovacuum_time	oid	float8		f	0		0
+pg_stat_get_total_vacuum_time	oid	float8		f	0		0
+pg_stat_get_tuples_deleted	oid	int8		f	0		0
+pg_stat_get_tuples_fetched	oid	int8		f	0		0
+pg_stat_get_tuples_hot_updated	oid	int8		f	0		0
+pg_stat_get_tuples_inserted	oid	int8		f	0		0
+pg_stat_get_tuples_newpage_updated	oid	int8		f	0		0
+pg_stat_get_tuples_returned	oid	int8		f	0		0
+pg_stat_get_tuples_updated	oid	int8		f	0		0
+pg_stat_get_vacuum_count	oid	int8		f	0		0
+pg_stat_get_wal		record		f	0		0
+pg_stat_get_wal_receiver		record		f	0		0
+pg_stat_get_wal_senders		record		f	0		0
+pg_stat_get_xact_blocks_fetched	oid	int8		f	0		0
+pg_stat_get_xact_blocks_hit	oid	int8		f	0		0
+pg_stat_get_xact_function_calls	oid	int8		f	0		0
+pg_stat_get_xact_function_self_time	oid	float8		f	0		0
+pg_stat_get_xact_function_total_time	oid	float8		f	0		0
+pg_stat_get_xact_numscans	oid	int8		f	0		0
+pg_stat_get_xact_tuples_deleted	oid	int8		f	0		0
+pg_stat_get_xact_tuples_fetched	oid	int8		f	0		0
+pg_stat_get_xact_tuples_hot_updated	oid	int8		f	0		0
+pg_stat_get_xact_tuples_inserted	oid	int8		f	0		0
+pg_stat_get_xact_tuples_newpage_updated	oid	int8		f	0		0
+pg_stat_get_xact_tuples_returned	oid	int8		f	0		0
+pg_stat_get_xact_tuples_updated	oid	int8		f	0		0
+pg_stat_have_stats	text oid int8	bool		f	0		0
+pg_stat_reset		void		f	0		0
+pg_stat_reset_backend_stats	int4	void		f	0		0
+pg_stat_reset_replication_slot	text	void		f	0		0
+pg_stat_reset_shared	text	void		f	1	target	0
+pg_stat_reset_single_function_counters	oid	void		f	0		0
+pg_stat_reset_single_table_counters	oid	void		f	0		0
+pg_stat_reset_slru	text	void		f	1	target	0
+pg_stat_reset_subscription_stats	oid	void		f	0		0
+pg_statistics_obj_is_visible	oid	bool		f	0		0
+pg_stop_making_pinned_objects		void		f	0		0
+pg_switch_wal		pg_lsn		f	0		0
+pg_sync_replication_slots		void		f	0		0
+pg_table_is_visible	oid	bool		f	0		0
+pg_table_size	regclass	int8		f	0		0
+pg_tablespace_databases	oid	oid		f	0		0
+pg_tablespace_location	oid	text		f	0		0
+pg_tablespace_size	name	int8		f	0		0
+pg_tablespace_size	oid	int8		f	0		0
+pg_terminate_backend	int4 int8	bool		f	1	pid timeout	0
+pg_timezone_abbrevs_abbrevs		record		f	0		0
+pg_timezone_abbrevs_zone		record		f	0		0
+pg_timezone_names		record		f	0		0
+pg_total_relation_size	regclass	int8		f	0		0
+pg_trigger_depth		int4		f	0		0
+pg_try_advisory_lock	int4 int4	bool		f	0		0
+pg_try_advisory_lock	int8	bool		f	0		0
+pg_try_advisory_lock_shared	int4 int4	bool		f	0		0
+pg_try_advisory_lock_shared	int8	bool		f	0		0
+pg_try_advisory_xact_lock	int4 int4	bool		f	0		0
+pg_try_advisory_xact_lock	int8	bool		f	0		0
+pg_try_advisory_xact_lock_shared	int4 int4	bool		f	0		0
+pg_try_advisory_xact_lock_shared	int8	bool		f	0		0
+pg_ts_config_is_visible	oid	bool		f	0		0
+pg_ts_dict_is_visible	oid	bool		f	0		0
+pg_ts_parser_is_visible	oid	bool		f	0		0
+pg_ts_template_is_visible	oid	bool		f	0		0
+pg_type_is_visible	oid	bool		f	0		0
+pg_typeof	any	regtype		f	0		0
+pg_visible_in_snapshot	xid8 pg_snapshot	bool		f	0		0
+pg_wal_lsn_diff	pg_lsn pg_lsn	numeric		f	0		0
+pg_wal_replay_pause		void		f	0		0
+pg_wal_replay_resume		void		f	0		0
+pg_wal_summary_contents	int8 pg_lsn pg_lsn	record		f	0	tli start_lsn end_lsn	0
+pg_walfile_name	pg_lsn	text		f	0		0
+pg_walfile_name_offset	pg_lsn	record		f	0	lsn	0
+pg_xact_commit_timestamp	xid	timestamptz		f	0		0
+pg_xact_commit_timestamp_origin	xid	record		f	0	xid	0
+pg_xact_status	xid8	text		f	0		0
+phraseto_tsquery	regconfig text	tsquery		f	0		0
+phraseto_tsquery	text	tsquery		f	0		0
+pi		float8		f	0		0
+plainto_tsquery	regconfig text	tsquery		f	0		0
+plainto_tsquery	text	tsquery		f	0		0
+point	box	point		f	0		0
+point	circle	point		f	0		0
+point	float8 float8	point		f	0		0
+point	lseg	point		f	0		0
+point	polygon	point		f	0		0
+point_above	point point	bool		f	0		0
+point_add	point point	point		f	0		0
+point_below	point point	bool		f	0		0
+point_distance	point point	float8		f	0		0
+point_div	point point	point		f	0		0
+point_eq	point point	bool		f	0		0
+point_horiz	point point	bool		f	0		0
+point_left	point point	bool		f	0		0
+point_mul	point point	point		f	0		0
+point_ne	point point	bool		f	0		0
+point_out	point	cstring		f	0		0
+point_right	point point	bool		f	0		0
+point_send	point	bytea		f	0		0
+point_sub	point point	point		f	0		0
+point_vert	point point	bool		f	0		0
+poly_above	polygon polygon	bool		f	0		0
+poly_below	polygon polygon	bool		f	0		0
+poly_center	polygon	point		f	0		0
+poly_contain	polygon polygon	bool		f	0		0
+poly_contain_pt	polygon point	bool		f	0		0
+poly_contained	polygon polygon	bool		f	0		0
+poly_distance	polygon polygon	float8		f	0		0
+poly_left	polygon polygon	bool		f	0		0
+poly_npoints	polygon	int4		f	0		0
+poly_out	polygon	cstring		f	0		0
+poly_overabove	polygon polygon	bool		f	0		0
+poly_overbelow	polygon polygon	bool		f	0		0
+poly_overlap	polygon polygon	bool		f	0		0
+poly_overleft	polygon polygon	bool		f	0		0
+poly_overright	polygon polygon	bool		f	0		0
+poly_right	polygon polygon	bool		f	0		0
+poly_same	polygon polygon	bool		f	0		0
+poly_send	polygon	bytea		f	0		0
+polygon	box	polygon		f	0		0
+polygon	circle	polygon		f	0		0
+polygon	int4 circle	polygon		f	0		0
+polygon	path	polygon		f	0		0
+popen	path	path		f	0		0
+position	bit bit	int4		f	0		0
+position	bytea bytea	int4		f	0		0
+position	text text	int4		f	0		0
+postgresql_fdw_validator	_text oid	bool		f	0		0
+pow	float8 float8	float8		f	0		0
+pow	numeric numeric	numeric		f	0		0
+power	float8 float8	float8		f	0		0
+power	numeric numeric	numeric		f	0		0
+pt_contained_circle	point circle	bool		f	0		0
+pt_contained_poly	point polygon	bool		f	0		0
+query_to_xml	text bool bool text	xml		f	0	query nulls tableforest targetns	0
+query_to_xml_and_xmlschema	text bool bool text	xml		f	0	query nulls tableforest targetns	0
+query_to_xmlschema	text bool bool text	xml		f	0	query nulls tableforest targetns	0
+querytree	tsquery	text		f	0		0
+quote_ident	text	text		f	0		0
+quote_literal	anyelement	text		f	0		0
+quote_literal	text	text		f	0		0
+quote_nullable	anyelement	text		f	0		0
+quote_nullable	text	text		f	0		0
+radians	float8	float8		f	0		0
+radius	circle	float8		f	0		0
+random		float8		f	0		0
+random	int4 int4	int4		f	0	min max	0
+random	int8 int8	int8		f	0	min max	0
+random	numeric numeric	numeric		f	0	min max	0
+random_normal	float8 float8	float8		f	2	mean stddev	0
+range_adjacent	anyrange anyrange	bool		f	0		0
+range_adjacent_multirange	anyrange anymultirange	bool		f	0		0
+range_after	anyrange anyrange	bool		f	0		0
+range_after_multirange	anyrange anymultirange	bool		f	0		0
+range_agg	anymultirange	anymultirange		a	0		0
+range_agg	anyrange	anymultirange		a	0		0
+range_before	anyrange anyrange	bool		f	0		0
+range_before_multirange	anyrange anymultirange	bool		f	0		0
+range_cmp	anyrange anyrange	int4		f	0		0
+range_contained_by	anyrange anyrange	bool		f	0		0
+range_contained_by_multirange	anyrange anymultirange	bool		f	0		0
+range_contains	anyrange anyrange	bool		f	0		0
+range_contains_elem	anyrange anyelement	bool		f	0		0
+range_contains_multirange	anyrange anymultirange	bool		f	0		0
+range_eq	anyrange anyrange	bool		f	0		0
+range_ge	anyrange anyrange	bool		f	0		0
+range_gt	anyrange anyrange	bool		f	0		0
+range_intersect	anyrange anyrange	anyrange		f	0		0
+range_intersect_agg	anymultirange	anymultirange		a	0		0
+range_intersect_agg	anyrange	anyrange		a	0		0
+range_intersect_agg_transfn	anyrange anyrange	anyrange		f	0		0
+range_le	anyrange anyrange	bool		f	0		0
+range_lt	anyrange anyrange	bool		f	0		0
+range_merge	anymultirange	anyrange		f	0		0
+range_merge	anyrange anyrange	anyrange		f	0		0
+range_minus	anyrange anyrange	anyrange		f	0		0
+range_ne	anyrange anyrange	bool		f	0		0
+range_out	anyrange	cstring		f	0		0
+range_overlaps	anyrange anyrange	bool		f	0		0
+range_overlaps_multirange	anyrange anymultirange	bool		f	0		0
+range_overleft	anyrange anyrange	bool		f	0		0
+range_overleft_multirange	anyrange anymultirange	bool		f	0		0
+range_overright	anyrange anyrange	bool		f	0		0
+range_overright_multirange	anyrange anymultirange	bool		f	0		0
+range_send	anyrange	bytea		f	0		0
+range_union	anyrange anyrange	anyrange		f	0		0
+rank		int8		w	0		0
+rank	any	int8	any	h	0		1
+record_eq	record record	bool		f	0		0
+record_ge	record record	bool		f	0		0
+record_gt	record record	bool		f	0		0
+record_image_eq	record record	bool		f	0		0
+record_image_ge	record record	bool		f	0		0
+record_image_gt	record record	bool		f	0		0
+record_image_le	record record	bool		f	0		0
+record_image_lt	record record	bool		f	0		0
+record_image_ne	record record	bool		f	0		0
+record_larger	record record	record		f	0		0
+record_le	record record	bool		f	0		0
+record_lt	record record	bool		f	0		0
+record_ne	record record	bool		f	0		0
+record_out	record	cstring		f	0		0
+record_send	record	bytea		f	0		0
+record_smaller	record record	record		f	0		0
+regclass	text	regclass		f	0		0
+regclassout	regclass	cstring		f	0		0
+regclasssend	regclass	bytea		f	0		0
+regcollationout	regcollation	cstring		f	0		0
+regcollationsend	regcollation	bytea		f	0		0
+regconfigout	regconfig	cstring		f	0		0
+regconfigsend	regconfig	bytea		f	0		0
+regdictionaryout	regdictionary	cstring		f	0		0
+regdictionarysend	regdictionary	bytea		f	0		0
+regexp_count	text text	int4		f	0	string pattern	0
+regexp_count	text text int4	int4		f	0	string pattern start	0
+regexp_count	text text int4 text	int4		f	0	string pattern start flags	0
+regexp_instr	text text	int4		f	0	string pattern	0
+regexp_instr	text text int4	int4		f	0	string pattern start	0
+regexp_instr	text text int4 int4	int4		f	0	string pattern start N	0
+regexp_instr	text text int4 int4 int4	int4		f	0	string pattern start N endoption	0
+regexp_instr	text text int4 int4 int4 text	int4		f	0	string pattern start N endoption flags	0
+regexp_instr	text text int4 int4 int4 text int4	int4		f	0	string pattern start N endoption flags subexpr	0
+regexp_like	text text	bool		f	0	string pattern	0
+regexp_like	text text text	bool		f	0	string pattern flags	0
+regexp_match	text text	_text		f	0	string pattern	0
+regexp_match	text text text	_text		f	0	string pattern flags	0
+regexp_matches	text text	_text		f	0	string pattern	0
+regexp_matches	text text text	_text		f	0	string pattern flags	0
+regexp_replace	text text text	text		f	0	string pattern replacement	0
+regexp_replace	text text text int4	text		f	0	string pattern replacement start	0
+regexp_replace	text text text int4 int4	text		f	0	string pattern replacement start N	0
+regexp_replace	text text text int4 int4 text	text		f	0	string pattern replacement start N flags	0
+regexp_replace	text text text text	text		f	0	string pattern replacement flags	0
+regexp_split_to_array	text text	_text		f	0	string pattern	0
+regexp_split_to_array	text text text	_text		f	0	string pattern flags	0
+regexp_split_to_table	text text	text		f	0	string pattern	0
+regexp_split_to_table	text text text	text		f	0	string pattern flags	0
+regexp_substr	text text	text		f	0	string pattern	0
+regexp_substr	text text int4	text		f	0	string pattern start	0
+regexp_substr	text text int4 int4	text		f	0	string pattern start N	0
+regexp_substr	text text int4 int4 text	text		f	0	string pattern start N flags	0
+regexp_substr	text text int4 int4 text int4	text		f	0	string pattern start N flags subexpr	0
+regnamespaceout	regnamespace	cstring		f	0		0
+regnamespacesend	regnamespace	bytea		f	0		0
+regoperatorout	regoperator	cstring		f	0		0
+regoperatorsend	regoperator	bytea		f	0		0
+regoperout	regoper	cstring		f	0		0
+regopersend	regoper	bytea		f	0		0
+regprocedureout	regprocedure	cstring		f	0		0
+regproceduresend	regprocedure	bytea		f	0		0
+regprocout	regproc	cstring		f	0		0
+regprocsend	regproc	bytea		f	0		0
+regr_avgx	float8 float8	float8		a	0		0
+regr_avgy	float8 float8	float8		a	0		0
+regr_count	float8 float8	int8		a	0		0
+regr_intercept	float8 float8	float8		a	0		0
+regr_r2	float8 float8	float8		a	0		0
+regr_slope	float8 float8	float8		a	0		0
+regr_sxx	float8 float8	float8		a	0		0
+regr_sxy	float8 float8	float8		a	0		0
+regr_syy	float8 float8	float8		a	0		0
+regroleout	regrole	cstring		f	0		0
+regrolesend	regrole	bytea		f	0		0
+regtypeout	regtype	cstring		f	0		0
+regtypesend	regtype	bytea		f	0		0
+repeat	text int4	text		f	0		0
+replace	text text text	text		f	0		0
+reverse	bytea	bytea		f	0		0
+reverse	text	text		f	0		0
+right	text int4	text		f	0		0
+round	float8	float8		f	0		0
+round	numeric	numeric		f	0		0
+round	numeric int4	numeric		f	0		0
+row_number		int8		w	0		0
+row_security_active	oid	bool		f	0		0
+row_security_active	text	bool		f	0		0
+row_to_json	record	json		f	0		0
+row_to_json	record bool	json		f	0		0
+rpad	text int4	text		f	0		0
+rpad	text int4 text	text		f	0		0
+rtrim	bytea bytea	bytea		f	0		0
+rtrim	text	text		f	0		0
+rtrim	text text	text		f	0		0
+satisfies_hash_partition	oid int4 int4 any	bool	any	f	0		0
+scale	numeric	int4		f	0		0
+schema_to_xml	name bool bool text	xml		f	0	schema nulls tableforest targetns	0
+schema_to_xml_and_xmlschema	name bool bool text	xml		f	0	schema nulls tableforest targetns	0
+schema_to_xmlschema	name bool bool text	xml		f	0	schema nulls tableforest targetns	0
+session_user		name		f	0		0
+set_bit	bit int4 int4	bit		f	0		0
+set_bit	bytea int8 int4	bytea		f	0		0
+set_byte	bytea int4 int4	bytea		f	0		0
+set_config	text text bool	text		f	0		0
+set_masklen	cidr int4	cidr		f	0		0
+set_masklen	inet int4	inet		f	0		0
+setseed	float8	void		f	0		0
+setval	regclass int8	int8		f	0		0
+setval	regclass int8 bool	int8		f	0		0
+setweight	tsvector char	tsvector		f	0		0
+setweight	tsvector char _text	tsvector		f	0		0
+sha224	bytea	bytea		f	0		0
+sha256	bytea	bytea		f	0		0
+sha384	bytea	bytea		f	0		0
+sha512	bytea	bytea		f	0		0
+shell_out	void	cstring		f	0		0
+shobj_description	oid name	text		f	0		0
+sign	float8	float8		f	0		0
+sign	numeric	numeric		f	0		0
+similar_escape	text text	text		f	0		0
+similar_to_escape	text	text		f	0		0
+similar_to_escape	text text	text		f	0		0
+sin	float8	float8		f	0		0
+sind	float8	float8		f	0		0
+sinh	float8	float8		f	0		0
+slope	point point	float8		f	0		0
+spg_poly_quad_compress	polygon	box		f	0		0
+split_part	text text int4	text		f	0		0
+sqrt	float8	float8		f	0		0
+sqrt	numeric	numeric		f	0		0
+starts_with	text text	bool		f	0		0
+statement_timestamp		timestamptz		f	0		0
+stddev	float4	float8		a	0		0
+stddev	float8	float8		a	0		0
+stddev	int2	numeric		a	0		0
+stddev	int4	numeric		a	0		0
+stddev	int8	numeric		a	0		0
+stddev	numeric	numeric		a	0		0
+stddev_pop	float4	float8		a	0		0
+stddev_pop	float8	float8		a	0		0
+stddev_pop	int2	numeric		a	0		0
+stddev_pop	int4	numeric		a	0		0
+stddev_pop	int8	numeric		a	0		0
+stddev_pop	numeric	numeric		a	0		0
+stddev_samp	float4	float8		a	0		0
+stddev_samp	float8	float8		a	0		0
+stddev_samp	int2	numeric		a	0		0
+stddev_samp	int4	numeric		a	0		0
+stddev_samp	int8	numeric		a	0		0
+stddev_samp	numeric	numeric		a	0		0
+string_agg	bytea bytea	bytea		a	0	value delimiter	0
+string_agg	text text	text		a	0	value delimiter	0
+string_to_array	text text	_text		f	0		0
+string_to_array	text text text	_text		f	0		0
+string_to_table	text text	text		f	0		0
+string_to_table	text text text	text		f	0		0
+strip	tsvector	tsvector		f	0		0
+strpos	text text	int4		f	0		0
+substr	bytea int4	bytea		f	0		0
+substr	bytea int4 int4	bytea		f	0		0
+substr	text int4	text		f	0		0
+substr	text int4 int4	text		f	0		0
+substring	bit int4	bit		f	0		0
+substring	bit int4 int4	bit		f	0		0
+substring	bytea int4	bytea		f	0		0
+substring	bytea int4 int4	bytea		f	0		0
+substring	text int4	text		f	0		0
+substring	text int4 int4	text		f	0		0
+substring	text text	text		f	0		0
+substring	text text text	text		f	0		0
+sum	float4	float4		a	0		0
+sum	float8	float8		a	0		0
+sum	int2	int8		a	0		0
+sum	int4	int8		a	0		0
+sum	int8	numeric		a	0		0
+sum	interval	interval		a	0		0
+sum	money	money		a	0		0
+sum	numeric	numeric		a	0		0
+suppress_redundant_updates_trigger		trigger		f	0		0
+system_user		text		f	0		0
+table_am_handler_out	table_am_handler	cstring		f	0		0
+table_to_xml	regclass bool bool text	xml		f	0	tbl nulls tableforest targetns	0
+table_to_xml_and_xmlschema	regclass bool bool text	xml		f	0	tbl nulls tableforest targetns	0
+table_to_xmlschema	regclass bool bool text	xml		f	0	tbl nulls tableforest targetns	0
+tan	float8	float8		f	0		0
+tand	float8	float8		f	0		0
+tanh	float8	float8		f	0		0
+text	bool	text		f	0		0
+text	bpchar	text		f	0		0
+text	char	text		f	0		0
+text	inet	text		f	0		0
+text	name	text		f	0		0
+text	xml	text		f	0		0
+text_ge	text text	bool		f	0		0
+text_gt	text text	bool		f	0		0
+text_larger	text text	text		f	0		0
+text_le	text text	bool		f	0		0
+text_lt	text text	bool		f	0		0
+text_pattern_ge	text text	bool		f	0		0
+text_pattern_gt	text text	bool		f	0		0
+text_pattern_le	text text	bool		f	0		0
+text_pattern_lt	text text	bool		f	0		0
+text_smaller	text text	text		f	0		0
+textanycat	text anynonarray	text		f	0		0
+textcat	text text	text		f	0		0
+texteq	text text	bool		f	0		0
+texteqname	text name	bool		f	0		0
+textgename	text name	bool		f	0		0
+textgtname	text name	bool		f	0		0
+texticlike	text text	bool		f	0		0
+texticnlike	text text	bool		f	0		0
+texticregexeq	text text	bool		f	0		0
+texticregexne	text text	bool		f	0		0
+textlen	text	int4		f	0		0
+textlename	text name	bool		f	0		0
+textlike	text text	bool		f	0		0
+textltname	text name	bool		f	0		0
+textne	text text	bool		f	0		0
+textnename	text name	bool		f	0		0
+textnlike	text text	bool		f	0		0
+textout	text	cstring		f	0		0
+textregexeq	text text	bool		f	0		0
+textregexne	text text	bool		f	0		0
+textsend	text	bytea		f	0		0
+tideq	tid tid	bool		f	0		0
+tidge	tid tid	bool		f	0		0
+tidgt	tid tid	bool		f	0		0
+tidlarger	tid tid	tid		f	0		0
+tidle	tid tid	bool		f	0		0
+tidlt	tid tid	bool		f	0		0
+tidne	tid tid	bool		f	0		0
+tidout	tid	cstring		f	0		0
+tidsend	tid	bytea		f	0		0
+tidsmaller	tid tid	tid		f	0		0
+time	interval	time		f	0		0
+time	time int4	time		f	0		0
+time	timestamp	time		f	0		0
+time	timestamptz	time		f	0		0
+time	timetz	time		f	0		0
+time_cmp	time time	int4		f	0		0
+time_eq	time time	bool		f	0		0
+time_ge	time time	bool		f	0		0
+time_gt	time time	bool		f	0		0
+time_hash	time	int4		f	0		0
+time_hash_extended	time int8	int8		f	0		0
+time_larger	time time	time		f	0		0
+time_le	time time	bool		f	0		0
+time_lt	time time	bool		f	0		0
+time_mi_interval	time interval	time		f	0		0
+time_mi_time	time time	interval		f	0		0
+time_ne	time time	bool		f	0		0
+time_out	time	cstring		f	0		0
+time_pl_interval	time interval	time		f	0		0
+time_send	time	bytea		f	0		0
+time_smaller	time time	time		f	0		0
+timedate_pl	time date	timestamp		f	0		0
+timeofday		text		f	0		0
+timestamp	date	timestamp		f	0		0
+timestamp	date time	timestamp		f	0		0
+timestamp	timestamp int4	timestamp		f	0		0
+timestamp	timestamptz	timestamp		f	0		0
+timestamp_cmp	timestamp timestamp	int4		f	0		0
+timestamp_cmp_date	timestamp date	int4		f	0		0
+timestamp_cmp_timestamptz	timestamp timestamptz	int4		f	0		0
+timestamp_eq	timestamp timestamp	bool		f	0		0
+timestamp_eq_date	timestamp date	bool		f	0		0
+timestamp_eq_timestamptz	timestamp timestamptz	bool		f	0		0
+timestamp_ge	timestamp timestamp	bool		f	0		0
+timestamp_ge_date	timestamp date	bool		f	0		0
+timestamp_ge_timestamptz	timestamp timestamptz	bool		f	0		0
+timestamp_gt	timestamp timestamp	bool		f	0		0
+timestamp_gt_date	timestamp date	bool		f	0		0
+timestamp_gt_timestamptz	timestamp timestamptz	bool		f	0		0
+timestamp_hash	timestamp	int4		f	0		0
+timestamp_hash_extended	timestamp int8	int8		f	0		0
+timestamp_larger	timestamp timestamp	timestamp		f	0		0
+timestamp_le	timestamp timestamp	bool		f	0		0
+timestamp_le_date	timestamp date	bool		f	0		0
+timestamp_le_timestamptz	timestamp timestamptz	bool		f	0		0
+timestamp_lt	timestamp timestamp	bool		f	0		0
+timestamp_lt_date	timestamp date	bool		f	0		0
+timestamp_lt_timestamptz	timestamp timestamptz	bool		f	0		0
+timestamp_mi	timestamp timestamp	interval		f	0		0
+timestamp_mi_interval	timestamp interval	timestamp		f	0		0
+timestamp_ne	timestamp timestamp	bool		f	0		0
+timestamp_ne_date	timestamp date	bool		f	0		0
+timestamp_ne_timestamptz	timestamp timestamptz	bool		f	0		0
+timestamp_out	timestamp	cstring		f	0		0
+timestamp_pl_interval	timestamp interval	timestamp		f	0		0
+timestamp_send	timestamp	bytea		f	0		0
+timestamp_smaller	timestamp timestamp	timestamp		f	0		0
+timestamptypmodin	_cstring	int4		f	0		0
+timestamptypmodout	int4	cstring		f	0		0
+timestamptz	date	timestamptz		f	0		0
+timestamptz	date time	timestamptz		f	0		0
+timestamptz	date timetz	timestamptz		f	0		0
+timestamptz	timestamp	timestamptz		f	0		0
+timestamptz	timestamptz int4	timestamptz		f	0		0
+timestamptz_cmp	timestamptz timestamptz	int4		f	0		0
+timestamptz_cmp_date	timestamptz date	int4		f	0		0
+timestamptz_cmp_timestamp	timestamptz timestamp	int4		f	0		0
+timestamptz_eq	timestamptz timestamptz	bool		f	0		0
+timestamptz_eq_date	timestamptz date	bool		f	0		0
+timestamptz_eq_timestamp	timestamptz timestamp	bool		f	0		0
+timestamptz_ge	timestamptz timestamptz	bool		f	0		0
+timestamptz_ge_date	timestamptz date	bool		f	0		0
+timestamptz_ge_timestamp	timestamptz timestamp	bool		f	0		0
+timestamptz_gt	timestamptz timestamptz	bool		f	0		0
+timestamptz_gt_date	timestamptz date	bool		f	0		0
+timestamptz_gt_timestamp	timestamptz timestamp	bool		f	0		0
+timestamptz_hash	timestamptz	int4		f	0		0
+timestamptz_hash_extended	timestamptz int8	int8		f	0		0
+timestamptz_larger	timestamptz timestamptz	timestamptz		f	0		0
+timestamptz_le	timestamptz timestamptz	bool		f	0		0
+timestamptz_le_date	timestamptz date	bool		f	0		0
+timestamptz_le_timestamp	timestamptz timestamp	bool		f	0		0
+timestamptz_lt	timestamptz timestamptz	bool		f	0		0
+timestamptz_lt_date	timestamptz date	bool		f	0		0
+timestamptz_lt_timestamp	timestamptz timestamp	bool		f	0		0
+timestamptz_mi	timestamptz timestamptz	interval		f	0		0
+timestamptz_mi_interval	timestamptz interval	timestamptz		f	0		0
+timestamptz_ne	timestamptz timestamptz	bool		f	0		0
+timestamptz_ne_date	timestamptz date	bool		f	0		0
+timestamptz_ne_timestamp	timestamptz timestamp	bool		f	0		0
+timestamptz_out	timestamptz	cstring		f	0		0
+timestamptz_pl_interval	timestamptz interval	timestamptz		f	0		0
+timestamptz_send	timestamptz	bytea		f	0		0
+timestamptz_smaller	timestamptz timestamptz	timestamptz		f	0		0
+timestamptztypmodin	_cstring	int4		f	0		0
+timestamptztypmodout	int4	cstring		f	0		0
+timetypmodin	_cstring	int4		f	0		0
+timetypmodout	int4	cstring		f	0		0
+timetz	time	timetz		f	0		0
+timetz	timestamptz	timetz		f	0		0
+timetz	timetz int4	timetz		f	0		0
+timetz_cmp	timetz timetz	int4		f	0		0
+timetz_eq	timetz timetz	bool		f	0		0
+timetz_ge	timetz timetz	bool		f	0		0
+timetz_gt	timetz timetz	bool		f	0		0
+timetz_hash	timetz	int4		f	0		0
+timetz_hash_extended	timetz int8	int8		f	0		0
+timetz_larger	timetz timetz	timetz		f	0		0
+timetz_le	timetz timetz	bool		f	0		0
+timetz_lt	timetz timetz	bool		f	0		0
+timetz_mi_interval	timetz interval	timetz		f	0		0
+timetz_ne	timetz timetz	bool		f	0		0
+timetz_out	timetz	cstring		f	0		0
+timetz_pl_interval	timetz interval	timetz		f	0		0
+timetz_send	timetz	bytea		f	0		0
+timetz_smaller	timetz timetz	timetz		f	0		0
+timetzdate_pl	timetz date	timestamptz		f	0		0
+timetztypmodin	_cstring	int4		f	0		0
+timetztypmodout	int4	cstring		f	0		0
+timezone	interval timestamp	timestamptz		f	0		0
+timezone	interval timestamptz	timestamp		f	0		0
+timezone	interval timetz	timetz		f	0		0
+timezone	text timestamp	timestamptz		f	0		0
+timezone	text timestamptz	timestamp		f	0		0
+timezone	text timetz	timetz		f	0		0
+timezone	timestamp	timestamptz		f	0		0
+timezone	timestamptz	timestamp		f	0		0
+timezone	timetz	timetz		f	0		0
+to_ascii	text	text		f	0		0
+to_ascii	text int4	text		f	0		0
+to_ascii	text name	text		f	0		0
+to_bin	int4	text		f	0		0
+to_bin	int8	text		f	0		0
+to_char	float4 text	text		f	0		0
+to_char	float8 text	text		f	0		0
+to_char	int4 text	text		f	0		0
+to_char	int8 text	text		f	0		0
+to_char	interval text	text		f	0		0
+to_char	numeric text	text		f	0		0
+to_char	timestamp text	text		f	0		0
+to_char	timestamptz text	text		f	0		0
+to_date	text text	date		f	0		0
+to_hex	int4	text		f	0		0
+to_hex	int8	text		f	0		0
+to_json	anyelement	json		f	0		0
+to_jsonb	anyelement	jsonb		f	0		0
+to_number	text text	numeric		f	0		0
+to_oct	int4	text		f	0		0
+to_oct	int8	text		f	0		0
+to_regclass	text	regclass		f	0		0
+to_regcollation	text	regcollation		f	0		0
+to_regnamespace	text	regnamespace		f	0		0
+to_regoper	text	regoper		f	0		0
+to_regoperator	text	regoperator		f	0		0
+to_regproc	text	regproc		f	0		0
+to_regprocedure	text	regprocedure		f	0		0
+to_regrole	text	regrole		f	0		0
+to_regtype	text	regtype		f	0		0
+to_regtypemod	text	int4		f	0		0
+to_timestamp	float8	timestamptz		f	0		0
+to_timestamp	text text	timestamptz		f	0		0
+to_tsquery	regconfig text	tsquery		f	0		0
+to_tsquery	text	tsquery		f	0		0
+to_tsvector	json	tsvector		f	0		0
+to_tsvector	jsonb	tsvector		f	0		0
+to_tsvector	regconfig json	tsvector		f	0		0
+to_tsvector	regconfig jsonb	tsvector		f	0		0
+to_tsvector	regconfig text	tsvector		f	0		0
+to_tsvector	text	tsvector		f	0		0
+transaction_timestamp		timestamptz		f	0		0
+translate	text text text	text		f	0		0
+trigger_out	trigger	cstring		f	0		0
+trim_array	anyarray int4	anyarray		f	0		0
+trim_scale	numeric	numeric		f	0		0
+trunc	float8	float8		f	0		0
+trunc	macaddr	macaddr		f	0		0
+trunc	macaddr8	macaddr8		f	0		0
+trunc	numeric	numeric		f	0		0
+trunc	numeric int4	numeric		f	0		0
+ts_debug	regconfig text	record		f	0	config document	0
+ts_debug	text	record		f	0	document	0
+ts_delete	tsvector _text	tsvector		f	0		0
+ts_delete	tsvector text	tsvector		f	0		0
+ts_filter	tsvector _char	tsvector		f	0		0
+ts_headline	json tsquery	json		f	0		0
+ts_headline	json tsquery text	json		f	0		0
+ts_headline	jsonb tsquery	jsonb		f	0		0
+ts_headline	jsonb tsquery text	jsonb		f	0		0
+ts_headline	regconfig json tsquery	json		f	0		0
+ts_headline	regconfig json tsquery text	json		f	0		0
+ts_headline	regconfig jsonb tsquery	jsonb		f	0		0
+ts_headline	regconfig jsonb tsquery text	jsonb		f	0		0
+ts_headline	regconfig text tsquery	text		f	0		0
+ts_headline	regconfig text tsquery text	text		f	0		0
+ts_headline	text tsquery	text		f	0		0
+ts_headline	text tsquery text	text		f	0		0
+ts_lexize	regdictionary text	_text		f	0		0
+ts_match_qv	tsquery tsvector	bool		f	0		0
+ts_match_tq	text tsquery	bool		f	0		0
+ts_match_tt	text text	bool		f	0		0
+ts_match_vq	tsvector tsquery	bool		f	0		0
+ts_parse	oid text	record		f	0	parser_oid txt	0
+ts_parse	text text	record		f	0	parser_name txt	0
+ts_rank	_float4 tsvector tsquery	float4		f	0		0
+ts_rank	_float4 tsvector tsquery int4	float4		f	0		0
+ts_rank	tsvector tsquery	float4		f	0		0
+ts_rank	tsvector tsquery int4	float4		f	0		0
+ts_rank_cd	_float4 tsvector tsquery	float4		f	0		0
+ts_rank_cd	_float4 tsvector tsquery int4	float4		f	0		0
+ts_rank_cd	tsvector tsquery	float4		f	0		0
+ts_rank_cd	tsvector tsquery int4	float4		f	0		0
+ts_rewrite	tsquery text	tsquery		f	0		0
+ts_rewrite	tsquery tsquery tsquery	tsquery		f	0		0
+ts_stat	text	record		f	0	query	0
+ts_stat	text text	record		f	0	query weights	0
+ts_token_type	oid	record		f	0	parser_oid	0
+ts_token_type	text	record		f	0	parser_name	0
+tsm_handler_out	tsm_handler	cstring		f	0		0
+tsmultirange		tsmultirange		f	0		0
+tsmultirange	_tsrange	tsmultirange	tsrange	f	0		0
+tsmultirange	tsrange	tsmultirange		f	0		0
+tsq_mcontained	tsquery tsquery	bool		f	0		0
+tsq_mcontains	tsquery tsquery	bool		f	0		0
+tsquery_and	tsquery tsquery	tsquery		f	0		0
+tsquery_cmp	tsquery tsquery	int4		f	0		0
+tsquery_eq	tsquery tsquery	bool		f	0		0
+tsquery_ge	tsquery tsquery	bool		f	0		0
+tsquery_gt	tsquery tsquery	bool		f	0		0
+tsquery_le	tsquery tsquery	bool		f	0		0
+tsquery_lt	tsquery tsquery	bool		f	0		0
+tsquery_ne	tsquery tsquery	bool		f	0		0
+tsquery_not	tsquery	tsquery		f	0		0
+tsquery_or	tsquery tsquery	tsquery		f	0		0
+tsquery_phrase	tsquery tsquery	tsquery		f	0		0
+tsquery_phrase	tsquery tsquery int4	tsquery		f	0		0
+tsqueryout	tsquery	cstring		f	0		0
+tsquerysend	tsquery	bytea		f	0		0
+tsrange	timestamp timestamp	tsrange		f	0		0
+tsrange	timestamp timestamp text	tsrange		f	0		0
+tsrange_subdiff	timestamp timestamp	float8		f	0		0
+tstzmultirange		tstzmultirange		f	0		0
+tstzmultirange	_tstzrange	tstzmultirange	tstzrange	f	0		0
+tstzmultirange	tstzrange	tstzmultirange		f	0		0
+tstzrange	timestamptz timestamptz	tstzrange		f	0		0
+tstzrange	timestamptz timestamptz text	tstzrange		f	0		0
+tstzrange_subdiff	timestamptz timestamptz	float8		f	0		0
+tsvector_cmp	tsvector tsvector	int4		f	0		0
+tsvector_concat	tsvector tsvector	tsvector		f	0		0
+tsvector_eq	tsvector tsvector	bool		f	0		0
+tsvector_ge	tsvector tsvector	bool		f	0		0
+tsvector_gt	tsvector tsvector	bool		f	0		0
+tsvector_le	tsvector tsvector	bool		f	0		0
+tsvector_lt	tsvector tsvector	bool		f	0		0
+tsvector_ne	tsvector tsvector	bool		f	0		0
+tsvector_to_array	tsvector	_text		f	0		0
+tsvector_update_trigger		trigger		f	0		0
+tsvector_update_trigger_column		trigger		f	0		0
+tsvectorout	tsvector	cstring		f	0		0
+tsvectorsend	tsvector	bytea		f	0		0
+txid_current		int8		f	0		0
+txid_current_if_assigned		int8		f	0		0
+txid_current_snapshot		txid_snapshot		f	0		0
+txid_snapshot_out	txid_snapshot	cstring		f	0		0
+txid_snapshot_send	txid_snapshot	bytea		f	0		0
+txid_snapshot_xip	txid_snapshot	int8		f	0		0
+txid_snapshot_xmax	txid_snapshot	int8		f	0		0
+txid_snapshot_xmin	txid_snapshot	int8		f	0		0
+txid_status	int8	text		f	0		0
+txid_visible_in_snapshot	int8 txid_snapshot	bool		f	0		0
+unicode_assigned	text	bool		f	0		0
+unicode_version		text		f	0		0
+unique_key_recheck		trigger		f	0		0
+unistr	text	text		f	0		0
+unknownout	unknown	cstring		f	0		0
+unknownsend	unknown	bytea		f	0		0
+unnest	anyarray	anyelement		f	0		0
+unnest	anymultirange	anyrange		f	0		0
+unnest	tsvector	record		f	0	tsvector	0
+upper	anymultirange	anyelement		f	0		0
+upper	anyrange	anyelement		f	0		0
+upper	text	text		f	0		0
+upper_inc	anymultirange	bool		f	0		0
+upper_inc	anyrange	bool		f	0		0
+upper_inf	anymultirange	bool		f	0		0
+upper_inf	anyrange	bool		f	0		0
+uuid_cmp	uuid uuid	int4		f	0		0
+uuid_eq	uuid uuid	bool		f	0		0
+uuid_extract_timestamp	uuid	timestamptz		f	0		0
+uuid_extract_version	uuid	int2		f	0		0
+uuid_ge	uuid uuid	bool		f	0		0
+uuid_gt	uuid uuid	bool		f	0		0
+uuid_hash	uuid	int4		f	0		0
+uuid_hash_extended	uuid int8	int8		f	0		0
+uuid_le	uuid uuid	bool		f	0		0
+uuid_lt	uuid uuid	bool		f	0		0
+uuid_ne	uuid uuid	bool		f	0		0
+uuid_out	uuid	cstring		f	0		0
+uuid_send	uuid	bytea		f	0		0
+uuidv4		uuid		f	0		0
+uuidv7		uuid		f	0		0
+uuidv7	interval	uuid		f	0	shift	0
+var_pop	float4	float8		a	0		0
+var_pop	float8	float8		a	0		0
+var_pop	int2	numeric		a	0		0
+var_pop	int4	numeric		a	0		0
+var_pop	int8	numeric		a	0		0
+var_pop	numeric	numeric		a	0		0
+var_samp	float4	float8		a	0		0
+var_samp	float8	float8		a	0		0
+var_samp	int2	numeric		a	0		0
+var_samp	int4	numeric		a	0		0
+var_samp	int8	numeric		a	0		0
+var_samp	numeric	numeric		a	0		0
+varbit	varbit int4 bool	varbit		f	0		0
+varbit_out	varbit	cstring		f	0		0
+varbit_send	varbit	bytea		f	0		0
+varbitcmp	varbit varbit	int4		f	0		0
+varbiteq	varbit varbit	bool		f	0		0
+varbitge	varbit varbit	bool		f	0		0
+varbitgt	varbit varbit	bool		f	0		0
+varbitle	varbit varbit	bool		f	0		0
+varbitlt	varbit varbit	bool		f	0		0
+varbitne	varbit varbit	bool		f	0		0
+varbittypmodin	_cstring	int4		f	0		0
+varbittypmodout	int4	cstring		f	0		0
+varchar	name	varchar		f	0		0
+varchar	varchar int4 bool	varchar		f	0		0
+varcharout	varchar	cstring		f	0		0
+varcharsend	varchar	bytea		f	0		0
+varchartypmodin	_cstring	int4		f	0		0
+varchartypmodout	int4	cstring		f	0		0
+variance	float4	float8		a	0		0
+variance	float8	float8		a	0		0
+variance	int2	numeric		a	0		0
+variance	int4	numeric		a	0		0
+variance	int8	numeric		a	0		0
+variance	numeric	numeric		a	0		0
+version		text		f	0		0
+void_out	void	cstring		f	0		0
+void_send	void	bytea		f	0		0
+websearch_to_tsquery	regconfig text	tsquery		f	0		0
+websearch_to_tsquery	text	tsquery		f	0		0
+width	box	float8		f	0		0
+width_bucket	anycompatible anycompatiblearray	int4		f	0		0
+width_bucket	float8 float8 float8 int4	int4		f	0		0
+width_bucket	numeric numeric numeric int4	int4		f	0		0
+xid	xid8	xid		f	0		0
+xid8_larger	xid8 xid8	xid8		f	0		0
+xid8_smaller	xid8 xid8	xid8		f	0		0
+xid8cmp	xid8 xid8	int4		f	0		0
+xid8eq	xid8 xid8	bool		f	0		0
+xid8ge	xid8 xid8	bool		f	0		0
+xid8gt	xid8 xid8	bool		f	0		0
+xid8le	xid8 xid8	bool		f	0		0
+xid8lt	xid8 xid8	bool		f	0		0
+xid8ne	xid8 xid8	bool		f	0		0
+xid8out	xid8	cstring		f	0		0
+xid8send	xid8	bytea		f	0		0
+xideq	xid xid	bool		f	0		0
+xideqint4	xid int4	bool		f	0		0
+xidneq	xid xid	bool		f	0		0
+xidneqint4	xid int4	bool		f	0		0
+xidout	xid	cstring		f	0		0
+xidsend	xid	bytea		f	0		0
+xml	text	xml		f	0		0
+xml_is_well_formed	text	bool		f	0		0
+xml_is_well_formed_content	text	bool		f	0		0
+xml_is_well_formed_document	text	bool		f	0		0
+xml_out	xml	cstring		f	0		0
+xml_send	xml	bytea		f	0		0
+xmlagg	xml	xml		a	0		0
+xmlcomment	text	xml		f	0		0
+xmlconcat2	xml xml	xml		f	0		0
+xmlexists	text xml	bool		f	0		0
+xmltext	text	xml		f	0		0
+xmlvalidate	xml text	bool		f	0		0
+xpath	text xml	_xml		f	0		0
+xpath	text xml _text	_xml		f	0		0
+xpath_exists	text xml	bool		f	0		0
+xpath_exists	text xml _text	bool		f	0		0

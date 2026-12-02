@@ -9,7 +9,9 @@ pub use crate::model::{
 };
 pub use types::{ColumnType, DefaultValue, IntegerWidth};
 
+#[cfg(feature = "mariadb")]
 mod mariadb;
+#[cfg(feature = "sqlite")]
 mod sqlite;
 mod types;
 
@@ -40,6 +42,7 @@ pub enum Target<'a> {
 pub struct Schema {
     dialect: Dialect,
     logical: Result<LogicalSchema, Error>,
+    #[cfg(any(feature = "sqlite", feature = "mariadb"))]
     native: NativeSchema,
 }
 
@@ -52,7 +55,9 @@ struct LogicalSchema {
 #[derive(Debug)]
 enum NativeSchema {
     Postgres,
+    #[cfg(feature = "sqlite")]
     Sqlite(Vec<String>),
+    #[cfg(feature = "mariadb")]
     MariaDb(model::Schema),
 }
 
@@ -90,23 +95,33 @@ impl Schema {
     pub fn parse(sql: &str, dialect: Dialect) -> Result<Self, Error> {
         let (native, logical) = match dialect {
             Dialect::Postgres => (NativeSchema::Postgres, crate::postgres::parser::parse(sql)),
+            #[cfg(feature = "sqlite")]
             Dialect::Sqlite => {
                 let (definitions, logical) = sqlite::parse(sql)?;
                 (NativeSchema::Sqlite(definitions), logical)
             }
+            #[cfg(not(feature = "sqlite"))]
+            Dialect::Sqlite => return Err(Error::FeatureDisabled { feature: "sqlite" }),
+            #[cfg(feature = "mariadb")]
             Dialect::MariaDb => {
                 let (physical, logical) = mariadb::parse(sql)?;
                 (NativeSchema::MariaDb(physical), logical)
             }
+            #[cfg(not(feature = "mariadb"))]
+            Dialect::MariaDb => return Err(Error::FeatureDisabled { feature: "mariadb" }),
         };
         let logical = match logical {
             Ok(logical) => Ok(LogicalSchema::from_model(logical)),
             Err(error @ Error::Unsupported(_)) if dialect != Dialect::Postgres => Err(error),
             Err(error) => return Err(error),
         };
+        #[cfg(not(any(feature = "sqlite", feature = "mariadb")))]
+        let _ = native;
+
         Ok(Self {
             dialect,
             logical,
+            #[cfg(any(feature = "sqlite", feature = "mariadb"))]
             native,
         })
     }
@@ -135,14 +150,27 @@ impl Schema {
         targets: &[Target<'_>],
         options: &MigrationOptions,
     ) -> Result<(), Error> {
+        #[cfg(not(any(feature = "sqlite", feature = "mariadb")))]
+        let _ = options;
         for &target in targets {
-            let result = match target {
+            let result: Result<(), Error> = match target {
+                #[cfg(feature = "postgres")]
                 Target::Postgres => crate::postgres::validate_schema(self),
+                #[cfg(not(feature = "postgres"))]
+                Target::Postgres => Err(Error::FeatureDisabled {
+                    feature: "postgres",
+                }),
+                #[cfg(feature = "sqlite")]
                 Target::Sqlite => crate::sqlite::prepare_schema(self, &options.sqlite).map(drop),
+                #[cfg(not(feature = "sqlite"))]
+                Target::Sqlite => Err(Error::FeatureDisabled { feature: "sqlite" }),
+                #[cfg(feature = "mariadb")]
                 Target::MariaDb { database } => {
                     crate::mariadb::prepare_schema(self, database, false, &options.mariadb)
                         .map(drop)
                 }
+                #[cfg(not(feature = "mariadb"))]
+                Target::MariaDb { .. } => Err(Error::FeatureDisabled { feature: "mariadb" }),
             };
             if let Err(error) = result {
                 return Err(Error::TargetValidation {
@@ -154,10 +182,12 @@ impl Schema {
         Ok(())
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     pub(crate) fn postgres_model(&self) -> Result<model::Schema, Error> {
         Ok(self.logical()?.to_model())
     }
 
+    #[cfg(feature = "sqlite")]
     pub(crate) fn native_sqlite(&self) -> Option<&[String]> {
         if let NativeSchema::Sqlite(definitions) = &self.native {
             Some(definitions)
@@ -166,6 +196,7 @@ impl Schema {
         }
     }
 
+    #[cfg(feature = "mariadb")]
     pub(crate) fn native_mariadb(&self) -> Option<&model::Schema> {
         if let NativeSchema::MariaDb(model) = &self.native {
             Some(model)
@@ -188,6 +219,36 @@ impl Target<'_> {
             Self::Postgres => "PostgreSQL",
             Self::Sqlite => "SQLite",
             Self::MariaDb { .. } => "MariaDB",
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    not(all(feature = "postgres", feature = "sqlite", feature = "mariadb"))
+))]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn postgres_ddl_is_available_and_disabled_targets_report_their_features() {
+        let schema = Schema::parse("CREATE TABLE item (id integer)", Dialect::Postgres).unwrap();
+        assert_eq!(schema.tables().unwrap().len(), 1);
+
+        let unavailable = [
+            #[cfg(not(feature = "postgres"))]
+            (Target::Postgres, "postgres"),
+            #[cfg(not(feature = "sqlite"))]
+            (Target::Sqlite, "sqlite"),
+            #[cfg(not(feature = "mariadb"))]
+            (Target::MariaDb { database: "app" }, "mariadb"),
+        ];
+        for (target, expected) in unavailable {
+            let error = schema
+                .validate_for(&[target], &MigrationOptions::default())
+                .unwrap_err();
+            assert!(matches!(error, Error::TargetValidation { source, .. }
+                if matches!(*source, Error::FeatureDisabled { feature } if feature == expected)));
         }
     }
 }
@@ -222,6 +283,7 @@ impl LogicalSchema {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     fn to_model(&self) -> model::Schema {
         model::Schema {
             schemas: self.namespaces.clone(),

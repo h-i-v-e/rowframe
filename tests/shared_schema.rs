@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 use rusqlite::{Connection, ErrorCode, params};
 use schema_conform::{
     Dialect, Error, MigrationOptions, MigrationReport, Schema, SqliteArrayStorage,
@@ -281,8 +283,10 @@ fn validates_a_portable_sqlite_schema_for_multiple_targets() {
     schema
         .validate_for(
             &[
+                #[cfg(feature = "postgres")]
                 Target::Postgres,
                 Target::Sqlite,
+                #[cfg(feature = "mariadb")]
                 Target::MariaDb { database: "app" },
             ],
             &options,
@@ -291,6 +295,7 @@ fn validates_a_portable_sqlite_schema_for_multiple_targets() {
 }
 
 #[test]
+#[cfg(feature = "mariadb")]
 fn applies_a_native_mariadb_schema_to_sqlite() {
     let schema = Schema::parse(
         "CREATE DATABASE inventory;
@@ -346,8 +351,11 @@ fn preserves_native_sqlite_features_and_rejects_cross_target_projection() {
     .unwrap();
     let options = MigrationOptions::default();
     schema.validate_for(&[Target::Sqlite], &options).unwrap();
+    #[cfg(any(feature = "postgres", feature = "mariadb"))]
     for (backend, name) in [
+        #[cfg(feature = "postgres")]
         (Target::Postgres, "PostgreSQL"),
+        #[cfg(feature = "mariadb")]
         (Target::MariaDb { database: "app" }, "MariaDB"),
     ] {
         let error = schema.validate_for(&[backend], &options).unwrap_err();
