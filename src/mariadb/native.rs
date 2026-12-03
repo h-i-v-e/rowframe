@@ -22,7 +22,14 @@ use crate::{
 
 use super::sql::valid_identifier;
 
-pub(super) fn parse(sql: &str, database: &str, case_insensitive: bool) -> Result<Schema, Error> {
+pub(crate) mod programs;
+use programs::Program;
+
+pub(super) fn parse(
+    sql: &str,
+    database: &str,
+    case_insensitive: bool,
+) -> Result<(Schema, Vec<Program>), Error> {
     let mut scope = DatabaseScope::Selected {
         name: database,
         case_insensitive,
@@ -30,13 +37,13 @@ pub(super) fn parse(sql: &str, database: &str, case_insensitive: bool) -> Result
     parse_with_scope(sql, &mut scope)
 }
 
-pub(crate) fn parse_unbound(sql: &str) -> Result<Schema, Error> {
+pub(crate) fn parse_unbound(sql: &str) -> Result<(Schema, Vec<Program>), Error> {
     let mut scope = DatabaseScope::Inferred(None);
-    let mut schema = parse_with_scope(sql, &mut scope)?;
+    let (mut schema, programs) = parse_with_scope(sql, &mut scope)?;
     if let DatabaseScope::Inferred(Some(name)) = scope {
         retarget_database(&mut schema, &name);
     }
-    Ok(schema)
+    Ok((schema, programs))
 }
 
 pub(crate) fn retarget_database(schema: &mut Schema, database: &str) {
@@ -69,10 +76,14 @@ pub(crate) fn validate_unbound(schema: &mut Schema, database: &str) -> Result<()
     super::sql::validate_schema(schema, database)
 }
 
-fn parse_with_scope(sql: &str, scope: &mut DatabaseScope<'_>) -> Result<Schema, Error> {
+fn parse_with_scope(
+    sql: &str,
+    scope: &mut DatabaseScope<'_>,
+) -> Result<(Schema, Vec<Program>), Error> {
     let mut parser = parser(sql, &MySqlDialect {})?;
     let mut desired = Schema::default();
     let mut standalone_indexes = Vec::new();
+    let mut programs: Vec<Program> = Vec::new();
 
     loop {
         while parser.consume_token(&Token::SemiColon) {}
@@ -81,6 +92,20 @@ fn parse_with_scope(sql: &str, scope: &mut DatabaseScope<'_>) -> Result<Schema, 
         }
         if !parser.parse_keyword(Keyword::CREATE) {
             return Err(unsupported_statement());
+        }
+        if let Some(program) = Program::parse(sql, &mut parser, scope)? {
+            if programs
+                .iter()
+                .any(|existing| program.same_object(existing))
+            {
+                return Err(Error::InvalidSchema(format!(
+                    "duplicate MariaDB {} {}",
+                    program.kind.keyword(),
+                    program.name
+                )));
+            }
+            programs.push(program);
+            continue;
         }
         let keyword = parser
             .parse_one_of_keywords(&[
@@ -153,7 +178,7 @@ fn parse_with_scope(sql: &str, scope: &mut DatabaseScope<'_>) -> Result<Schema, 
         })?;
         table.indexes.push(index);
     }
-    Ok(desired)
+    Ok((desired, programs))
 }
 
 fn parse_table(
@@ -663,10 +688,18 @@ fn unsupported_statement() -> Error {
 }
 
 fn parser<'a>(sql: &str, dialect: &'a MySqlDialect) -> Result<Parser<'a>, Error> {
+    parser_with_escapes(sql, dialect, true)
+}
+
+fn parser_with_escapes<'a>(
+    sql: &str,
+    dialect: &'a MySqlDialect,
+    backslash_escapes: bool,
+) -> Result<Parser<'a>, Error> {
     if sql.contains('\0') {
         return Err(Error::InvalidSchema("SQL contains a NUL byte".into()));
     }
-    let tokens = Tokenizer::new(&DeclarativeTokens, sql)
+    let tokens = Tokenizer::new(&DeclarativeTokens { backslash_escapes }, sql)
         .tokenize_with_location()
         .map_err(|error| invalid_sql(error.into()))?;
     if tokens.iter().any(|token| {
@@ -680,7 +713,9 @@ fn parser<'a>(sql: &str, dialect: &'a MySqlDialect) -> Result<Parser<'a>, Error>
 
 // Keep executable comments visible as comments instead of expanding their SQL.
 #[derive(Debug)]
-struct DeclarativeTokens;
+struct DeclarativeTokens {
+    backslash_escapes: bool,
+}
 
 impl Dialect for DeclarativeTokens {
     fn dialect(&self) -> TypeId {
@@ -700,7 +735,7 @@ impl Dialect for DeclarativeTokens {
     }
 
     fn supports_string_literal_backslash_escape(&self) -> bool {
-        true
+        self.backslash_escapes
     }
 
     fn ignores_wildcard_escapes(&self) -> bool {
@@ -730,7 +765,7 @@ mod tests {
 
     #[test]
     fn builds_a_model_from_native_declarations() {
-        let schema = parse(
+        let (schema, _) = parse(
             r#"
             # An index can precede its table.
             CREATE UNIQUE INDEX account_email ON `Account` (email);
@@ -793,7 +828,7 @@ mod tests {
                    CREATE TABLE App.Account (Id INT PRIMARY KEY, TeamId INT REFERENCES App.Team (Id));
                    CREATE INDEX account_team ON account (teamId)";
         assert!(parse(ddl, "app", false).is_err());
-        let schema = parse(ddl, "app", true).unwrap();
+        let (schema, _) = parse(ddl, "app", true).unwrap();
         let table = &schema.tables[&QualifiedName {
             schema: "app".into(),
             name: "account".into(),

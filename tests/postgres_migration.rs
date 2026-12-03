@@ -73,6 +73,91 @@ fn assert_database_error(error: Error, expected: &SqlState) {
 }
 
 #[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn reconciles_routines_and_triggers_with_overloads_and_transactional_replacement() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = |amount, return_type, event| {
+            format!(
+                "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.items (id integer);
+             CREATE FUNCTION {schema}.adjust(x int) RETURNS {return_type} LANGUAGE sql AS $body$
+                SELECT (x + {amount})::{return_type}
+             $body$;
+             CREATE FUNCTION {schema}.adjust(x text) RETURNS text LANGUAGE sql AS $$ SELECT x $$;
+             CREATE FUNCTION {schema}.read_items() RETURNS TABLE (id integer)
+             LANGUAGE sql STABLE COST 2 BEGIN ATOMIC SELECT items.id FROM items; END;
+             CREATE PROCEDURE {schema}.save(x int) LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO {schema}.items VALUES (x); END
+             $$;
+             CREATE FUNCTION {schema}.adjust_row() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.id := {schema}.adjust(NEW.id); RETURN NEW; END
+             $$;
+             CREATE TRIGGER adjust_item BEFORE {event} ON {schema}.items
+             FOR EACH ROW EXECUTE FUNCTION {schema}.adjust_row();"
+            )
+        };
+        let initial = desired(1, "integer", "INSERT");
+        migrate(client, &initial, false).unwrap();
+        client
+            .batch_execute(&format!("CALL {schema}.save(3)"))
+            .unwrap();
+        let value: i32 = client
+            .query_one(&format!("SELECT id FROM {schema}.items"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(value, 4);
+        assert_eq!(
+            migrate(client, &initial, false).unwrap(),
+            MigrationReport::default()
+        );
+
+        client
+            .batch_execute(&format!(
+                "REVOKE EXECUTE ON FUNCTION {schema}.adjust(integer) FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION {schema}.adjust(integer) TO pg_read_all_data;
+             COMMENT ON FUNCTION {schema}.adjust(integer) IS 'owner''s note';",
+            ))
+            .unwrap();
+        let changed = desired(5, "bigint", "INSERT OR UPDATE");
+        migrate(client, &changed, false).unwrap();
+        let row = client
+            .query_one(
+                &format!("SELECT {schema}.adjust(4), {schema}.adjust('still here'::text)"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 9);
+        assert_eq!(row.get::<_, &str>(1), "still here");
+        let row = client.query_one(&format!(
+            "SELECT has_function_privilege('pg_read_all_data', '{schema}.adjust(integer)', 'EXECUTE'),
+                    obj_description('{schema}.adjust(integer)'::regprocedure, 'pg_proc')"
+        ), &[]).unwrap();
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, &str>(1), "owner's note");
+        client
+            .batch_execute(&format!("UPDATE {schema}.items SET id = 5"))
+            .unwrap();
+        let value: i32 = client
+            .query_one(&format!("SELECT id FROM {schema}.read_items()"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(value, 10);
+        assert_eq!(
+            migrate(client, &changed, false).unwrap(),
+            MigrationReport::default()
+        );
+
+        let invalid = desired(9, "bigint", "INSERT").replace("adjust_row();", "missing();");
+        assert!(migrate(client, &invalid, false).is_err());
+        let value: i64 = client
+            .query_one(&format!("SELECT {schema}.adjust(4)"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(value, 9);
+    });
+}
+
+#[test]
 #[cfg(any(feature = "sqlite", feature = "mariadb"))]
 #[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
 fn applies_and_reapplies_native_sqlite_and_mariadb_sources() {

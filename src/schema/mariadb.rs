@@ -3,10 +3,16 @@ use crate::mariadb::native;
 use crate::model::{Column, Constraint, ConstraintKind, Generation, QualifiedName, Schema, Table};
 use crate::postgres::sql::canonical_default;
 
-pub(super) fn parse(sql: &str) -> Result<(Schema, Result<Schema, Error>), Error> {
-    let physical = native::parse_unbound(sql)?;
+pub(super) type Parsed = (
+    Schema,
+    Vec<native::programs::Program>,
+    Result<Schema, Error>,
+);
+
+pub(super) fn parse(sql: &str) -> Result<Parsed, Error> {
+    let (physical, programs) = native::parse_unbound(sql)?;
     let portable = project(&physical);
-    Ok((physical, portable))
+    Ok((physical, programs, portable))
 }
 
 fn project(physical: &Schema) -> Result<Schema, Error> {
@@ -208,7 +214,7 @@ mod tests {
 
     #[test]
     fn maintains_native_scope_and_projects_one_logical_namespace() {
-        let (physical, portable) = parse(
+        let (physical, _, portable) = parse(
             r#"
             CREATE INDEX ix_note ON Orders (note DESC);
             CREATE TABLE source_db.Accounts (
@@ -297,7 +303,7 @@ mod tests {
             "CREATE TABLE items (id INT, KEY items_id(id)); \
              CREATE TABLE refs (id INT REFERENCES items(id))",
         ] {
-            let (physical, portable) = parse(sql).unwrap();
+            let (physical, _, portable) = parse(sql).unwrap();
             assert!(!physical.tables.is_empty());
             assert!(matches!(portable, Err(Error::Unsupported(_))), "{sql}");
         }

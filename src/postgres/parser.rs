@@ -21,9 +21,21 @@ use crate::{
     },
 };
 
+use super::objects::Objects;
 use super::sql::{canonical_default, canonical_type, valid_identifier, valid_schema};
 
+#[cfg(any(feature = "sqlite", feature = "mariadb", test))]
 pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
+    let (schema, objects) = parse_native(sql)?;
+    if !objects.is_empty() {
+        return Err(Error::Unsupported(
+            "PostgreSQL routines and triggers require a PostgreSQL target".into(),
+        ));
+    }
+    Ok(schema)
+}
+
+pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
     if sql.contains('\0') {
         return Err(Error::InvalidSchema("SQL contains a NUL byte".into()));
     }
@@ -33,6 +45,7 @@ pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
         .try_with_sql(sql)
         .map_err(invalid_sql)?;
     let mut desired = Schema::default();
+    let mut objects = Objects::default();
     let mut indexes = BTreeMap::<QualifiedName, Vec<Index>>::new();
 
     loop {
@@ -42,6 +55,12 @@ pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
         }
         if !parser.parse_keyword(Keyword::CREATE) {
             return Err(unsupported_statement());
+        }
+        if objects.parse(sql, &mut parser)? {
+            if !matches!(parser.peek_token_ref().token, Token::EOF | Token::SemiColon) {
+                return Err(unsupported_statement());
+            }
+            continue;
         }
 
         match parser.parse_one_of_keywords(&[
@@ -113,7 +132,7 @@ pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
         table.indexes = indexes;
     }
     validate_relations(&desired)?;
-    Ok(desired)
+    Ok((desired, objects))
 }
 
 fn optional_if_not_exists(parser: &mut Parser<'_>) {
@@ -666,7 +685,7 @@ fn parse_table_name(parser: &mut Parser<'_>) -> Result<QualifiedName, Error> {
     table_name(parser.parse_object_name(false).map_err(invalid_sql)?)
 }
 
-fn table_name(name: ObjectName) -> Result<QualifiedName, Error> {
+pub(super) fn table_name(name: ObjectName) -> Result<QualifiedName, Error> {
     let mut parts = name.0.into_iter();
     match (parts.next(), parts.next(), parts.next()) {
         (Some(ObjectNamePart::Identifier(name)), None, None) => Ok(QualifiedName {
@@ -697,7 +716,7 @@ fn schema_identifier(ident: Ident) -> Result<String, Error> {
     Ok(name)
 }
 
-fn identifier(ident: Ident) -> Result<String, Error> {
+pub(super) fn identifier(ident: Ident) -> Result<String, Error> {
     let name = match ident.quote_style {
         None => ident.value.to_ascii_lowercase(),
         Some('"') => ident.value,
@@ -713,7 +732,7 @@ fn identifier(ident: Ident) -> Result<String, Error> {
     Ok(name)
 }
 
-fn invalid_sql(error: ParserError) -> Error {
+pub(super) fn invalid_sql(error: ParserError) -> Error {
     Error::InvalidSchema(error.to_string())
 }
 

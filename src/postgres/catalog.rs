@@ -40,9 +40,6 @@ const TABLE_FEATURES: &str = r"
              WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid
                AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
         )),
-        ('user trigger', EXISTS (
-            SELECT FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
-        )),
         ('rewrite rule', EXISTS (
             SELECT FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class = c.oid
         )),

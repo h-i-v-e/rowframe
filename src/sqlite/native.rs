@@ -16,6 +16,7 @@ use super::sql::qualified;
 enum Kind {
     Table,
     Index,
+    Trigger,
 }
 
 pub(crate) fn load(scratch: &mut Connection, sql: &str) -> Result<(), Error> {
@@ -25,19 +26,36 @@ pub(crate) fn load(scratch: &mut Connection, sql: &str) -> Result<(), Error> {
 
     let mut tables = Vec::new();
     let mut indexes = Vec::new();
-    let ends = tokens(sql)
-        .filter(|token| *token == ";")
-        .map(|token| offset_in(sql, token))
-        .chain(iter::once(sql.len()));
+    let mut triggers = Vec::new();
     let mut start = 0;
-    for end in ends {
+    let mut trigger = false;
+    let mut previous = "";
+    let mut before_previous = "";
+    let mut statement_tokens = 0;
+    for token in tokens(sql).chain(iter::once(&sql[sql.len()..])) {
+        if statement_tokens == 1 && token.eq_ignore_ascii_case("TRIGGER") {
+            trigger = previous.eq_ignore_ascii_case("CREATE");
+        }
+        let end_of_trigger = before_previous == ";" && previous.eq_ignore_ascii_case("END");
+        if !token.is_empty() && (token != ";" || (trigger && !end_of_trigger)) {
+            before_previous = previous;
+            previous = token;
+            statement_tokens += 1;
+            continue;
+        }
+        let end = offset_in(sql, token);
         if let Some((kind, declaration)) = declaration(&sql[start..end])? {
             match kind {
                 Kind::Table => tables.push(declaration),
                 Kind::Index => indexes.push(declaration),
+                Kind::Trigger => triggers.push(declaration),
             }
         }
         start = end + 1;
+        statement_tokens = 0;
+        trigger = false;
+        previous = "";
+        before_previous = "";
     }
 
     scratch
@@ -52,6 +70,14 @@ pub(crate) fn load(scratch: &mut Connection, sql: &str) -> Result<(), Error> {
                 .authorizer(Some(|context: AuthContext<'_>| authorize(context, true)))
                 .map_err(declaration_error)?;
             validate_defaults(scratch)
+        })
+        .and_then(|()| {
+            scratch
+                .authorizer(Some(|context: AuthContext<'_>| authorize(context, false)))
+                .map_err(declaration_error)?;
+            triggers
+                .into_iter()
+                .try_for_each(|sql| execute_declaration(scratch, &sql))
         });
     let cleared = scratch
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
@@ -112,6 +138,8 @@ fn declaration(sql: &str) -> Result<Option<(Kind, Cow<'_, str>)>, Error> {
 
     let kind = if consume(&mut tokens, "TABLE") {
         Kind::Table
+    } else if consume(&mut tokens, "TRIGGER") {
+        Kind::Trigger
     } else {
         consume(&mut tokens, "UNIQUE");
         if !consume(&mut tokens, "INDEX") {
@@ -181,7 +209,7 @@ fn validate_object_name<'a>(
 
 fn unsupported_declaration() -> Error {
     Error::Unsupported(
-        "SQLite schema accepts ordinary CREATE TABLE and CREATE INDEX declarations".into(),
+        "SQLite schema accepts CREATE TABLE, CREATE INDEX, and CREATE TRIGGER declarations".into(),
     )
 }
 
@@ -199,6 +227,7 @@ fn authorize(context: AuthContext<'_>, preparing_defaults: bool) -> Authorizatio
     let allowed = match context.action {
         AuthAction::CreateTable { .. }
         | AuthAction::CreateIndex { .. }
+        | AuthAction::CreateTrigger { .. }
         | AuthAction::Read { .. }
         | AuthAction::Reindex { .. }
         | AuthAction::Insert {

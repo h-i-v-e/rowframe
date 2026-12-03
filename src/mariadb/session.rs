@@ -9,10 +9,29 @@ const SQL_MODE: &str = concat!(
     "NO_AUTO_VALUE_ON_ZERO,NO_ZERO_IN_DATE,NO_ZERO_DATE"
 );
 
+const PROGRAM_SQL_MODE: &str = concat!(
+    "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,",
+    "NO_AUTO_VALUE_ON_ZERO,NO_ZERO_IN_DATE,NO_ZERO_DATE"
+);
+
 pub(super) struct Session {
     pub database: String,
     pub case_insensitive: bool,
     sql_mode: String,
+}
+
+pub(super) fn with_program_mode(
+    connection: &mut Conn,
+    completed: usize,
+    apply: impl FnOnce(&mut Conn) -> Result<usize, Error>,
+) -> Result<usize, Error> {
+    set_sql_mode(connection, PROGRAM_SQL_MODE).map_err(|error| with_progress(error, completed))?;
+    let result = apply(connection);
+    let restored = set_sql_mode(connection, SQL_MODE);
+    result.and_then(|count| {
+        restored.map_err(|error| with_progress(error, count))?;
+        Ok(count)
+    })
 }
 
 impl Session {

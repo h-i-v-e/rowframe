@@ -4,6 +4,7 @@ use crate::{Dialect, Error, MigrationOptions, MigrationReport, Schema, model};
 #[cfg(feature = "query-analysis")]
 use crate::{QueryTypeError, QueryTypeOptions, ResultColumn, query};
 
+use super::objects::{Objects, apply as objects};
 use super::{catalog, database_error, parser, planner, sql};
 
 // Fixed across schema_conform releases so overlapping scopes serialize on the same database.
@@ -28,7 +29,7 @@ pub fn infer_columns_with_options(
     query::infer_postgres(schema, sql, options)
 }
 
-/// Bring declared tables and their supported definitions into line with `schema_sql`.
+/// Reconcile declared PostgreSQL tables, routines, and triggers with `schema_sql`.
 /// Pass an idle connection so the migration can own its transaction.
 ///
 /// Use `allow_drops` to permit dropping omitted columns from declared tables and
@@ -45,8 +46,8 @@ pub fn migrate(
     schema_sql: &str,
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
-    let desired = parser::parse(schema_sql)?;
-    apply(client, &desired, allow_drops)
+    let (desired, objects) = parser::parse_native(schema_sql)?;
+    apply(client, &desired, &objects, allow_drops)
 }
 
 /// Parse and apply a schema written in any supported source dialect.
@@ -65,15 +66,26 @@ pub fn migrate_schema(
     schema: &Schema,
     options: &MigrationOptions,
 ) -> Result<MigrationReport, Error> {
-    let desired = schema.postgres_model()?;
+    let (desired, objects) = prepared(schema)?;
     validate_names(&desired)?;
-    apply(client, &desired, options.allow_drops)
+    apply(client, &desired, objects, options.allow_drops)
 }
 
 pub(crate) fn validate_schema(schema: &Schema) -> Result<(), Error> {
-    let desired = schema.postgres_model()?;
+    let (desired, _) = prepared(schema)?;
     validate_names(&desired)?;
     planner::plan(&desired, &model::Schema::default(), false).map(drop)
+}
+
+fn prepared(schema: &Schema) -> Result<(model::Schema, &Objects), Error> {
+    static EMPTY: Objects = Objects {
+        routines: Vec::new(),
+        triggers: Vec::new(),
+    };
+    if let Some(objects) = schema.native_postgres() {
+        return Ok((schema.table_model()?, objects));
+    }
+    Ok((schema.postgres_model()?, &EMPTY))
 }
 
 fn validate_names(desired: &model::Schema) -> Result<(), Error> {
@@ -116,6 +128,7 @@ fn validate_names(desired: &model::Schema) -> Result<(), Error> {
 fn apply(
     client: &mut Client,
     desired: &model::Schema,
+    objects: &Objects,
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
     require_idle_connection(client)?;
@@ -137,7 +150,7 @@ fn apply(
 
     let live = catalog::inspect(&mut tx, desired, allow_drops)?;
     let plan = planner::plan(desired, &live.schema, allow_drops)?;
-    if !plan.statements.is_empty() {
+    if !plan.statements.is_empty() || !objects.is_empty() {
         live.lock_tables(&mut tx)?;
         // PostgreSQL can re-resolve names after waiting for a table lock. Recheck
         // relation identities and definitions before applying statements by name.
@@ -145,10 +158,14 @@ fn apply(
             return Err(Error::ConcurrentSchemaChange);
         }
     }
+    let mut native = objects::Reconciliation::new(objects);
+    let mut applied_statements =
+        native.detach_for_table_changes(&mut tx, desired, &live.schema, allow_drops)?;
     for statement in &plan.statements {
         tx.batch_execute(statement)
             .map_err(|source| database_error(statement.as_str(), source))?;
     }
+    applied_statements += plan.statements.len() + native.apply(&mut tx)?;
 
     if !plan.statements.is_empty() {
         let applied = catalog::inspect(&mut tx, desired, allow_drops)?;
@@ -163,7 +180,7 @@ fn apply(
     tx.commit()
         .map_err(|source| database_error("commit migration", source))?;
     Ok(MigrationReport {
-        applied_statements: plan.statements.len(),
+        applied_statements,
         skipped_drops: plan.skipped_drops,
     })
 }

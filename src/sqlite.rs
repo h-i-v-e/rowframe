@@ -55,7 +55,7 @@ impl From<SourceDialect> for Dialect {
     }
 }
 
-/// Bring tables in SQLite's `main` database into line with `schema_sql`.
+/// Reconcile tables and declared native triggers in SQLite's `main` database.
 ///
 /// The migration owns a transaction on the supplied idle connection. Set
 /// `allow_drops` to remove omitted columns from declared tables. When a

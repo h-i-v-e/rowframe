@@ -71,6 +71,72 @@ fn has_table(connection: &mut Conn, table: &str) -> bool {
         .unwrap()
 }
 
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_MARIADB_URL"]
+fn reconciles_native_functions_procedures_and_compound_triggers() {
+    TestDatabase::run(|connection, _| {
+        let desired = |add, multiply| {
+            format!(
+                "CREATE TABLE items (id INT NOT NULL PRIMARY KEY);
+             CREATE FUNCTION adjust(x INT) RETURNS INT DETERMINISTIC RETURN x + {add};
+             CREATE DEFINER=CURRENT_USER FUNCTION label(x VARCHAR(20)) RETURNS VARCHAR(30)
+                RETURN CONCAT(x, '\\nnext');
+             CREATE PROCEDURE save(IN x INT) BEGIN
+                 INSERT INTO items VALUES (x);
+             END;
+             CREATE TRIGGER adjust_item BEFORE INSERT ON items FOR EACH ROW
+             BEGIN
+                IF NEW.id > 0 THEN SET NEW.id = adjust(NEW.id); END IF;
+                SET NEW.id = NEW.id * {multiply};
+             END;"
+            )
+        };
+        let initial = desired(1, 2);
+        let schema = Schema::parse(&initial, Dialect::MariaDb).unwrap();
+        migrate_schema(connection, &schema, &MigrationOptions::default()).unwrap();
+        connection.query_drop("CALL save(2)").unwrap();
+        assert_eq!(
+            connection
+                .query_first::<i32, _>("SELECT id FROM items")
+                .unwrap(),
+            Some(6)
+        );
+        assert_eq!(
+            migrate(connection, &initial, SourceDialect::MariaDb, false).unwrap(),
+            MigrationReport::default()
+        );
+        assert_eq!(
+            connection
+                .query_first::<String, _>("SELECT label('line')")
+                .unwrap()
+                .as_deref(),
+            Some("line\nnext")
+        );
+        connection.query_drop(
+            "CREATE TRIGGER last_item BEFORE INSERT ON items FOR EACH ROW SET NEW.id = NEW.id + 100"
+        ).unwrap();
+
+        let changed = desired(5, 3).replace("VALUES (x)", "VALUES (x + 1)");
+        assert_eq!(
+            migrate(connection, &changed, SourceDialect::MariaDb, false)
+                .unwrap()
+                .applied_statements,
+            3
+        );
+        connection.query_drop("CALL save(2)").unwrap();
+        assert_eq!(
+            connection
+                .query_first::<i32, _>("SELECT MAX(id) FROM items")
+                .unwrap(),
+            Some(124)
+        );
+        assert_eq!(
+            migrate(connection, &changed, SourceDialect::MariaDb, false).unwrap(),
+            MigrationReport::default()
+        );
+    });
+}
+
 fn has_column(connection: &mut Conn, table: &str, column: &str) -> bool {
     connection
         .exec_first(

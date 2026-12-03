@@ -21,7 +21,7 @@ use crate::{
     sqlite::native,
 };
 
-type ExtractedSchema = (Vec<String>, Result<Schema, Error>);
+type ExtractedSchema = (Vec<String>, bool, Result<Schema, Error>);
 
 pub(super) fn parse(sql: &str) -> Result<ExtractedSchema, Error> {
     let mut scratch = Connection::open_in_memory().map_err(read_error)?;
@@ -37,13 +37,24 @@ pub(super) fn parse(sql: &str) -> Result<ExtractedSchema, Error> {
              ORDER BY type DESC, rowid",
         )
         .map_err(read_error)?;
-    let definitions = statement
+    let mut definitions = statement
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(read_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(read_error)?;
     let model = project(&scratch, &definitions);
-    Ok((definitions, model))
+    let table_and_index_count = definitions.len();
+    let mut triggers = scratch
+        .prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY rowid")
+        .map_err(read_error)?;
+    for trigger in triggers
+        .query_map([], |row| row.get(0))
+        .map_err(read_error)?
+    {
+        definitions.push(trigger.map_err(read_error)?);
+    }
+    let has_triggers = definitions.len() != table_and_index_count;
+    Ok((definitions, has_triggers, model))
 }
 
 fn project(connection: &Connection, definitions: &[String]) -> Result<Schema, Error> {

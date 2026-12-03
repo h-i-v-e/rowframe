@@ -9,8 +9,11 @@ use crate::{Dialect, Error, MariaDbOptions, MigrationOptions, MigrationReport, S
 mod catalog;
 pub(crate) mod native;
 mod planner;
+mod programs;
 mod session;
 mod sql;
+
+use native::programs::Program;
 
 /// SQL dialect in the desired schema file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +34,7 @@ impl From<SourceDialect> for Dialect {
 }
 
 /// Bring the connection's selected MariaDB database into line with `schema_sql`.
+/// Native MariaDB declarations can include stored routines and triggers.
 ///
 /// Use an idle, autocommit connection to MariaDB 10.11 or newer. Set
 /// `allow_drops` to remove omitted columns and to remove omitted tables when
@@ -50,7 +54,7 @@ pub fn migrate(
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
     let session = session::Session::inspect(connection)?;
-    let desired = match source_dialect {
+    let (desired, programs) = match source_dialect {
         SourceDialect::Postgres => {
             let source = crate::postgres::parser::parse(schema_sql)?;
             let mut desired =
@@ -58,17 +62,17 @@ pub fn migrate(
             if session.case_insensitive {
                 fold_table_names(&mut desired)?;
             }
-            desired
+            (desired, Vec::new())
         }
         SourceDialect::MariaDb => {
-            let mut desired =
+            let (mut desired, programs) =
                 native::parse(schema_sql, &session.database, session.case_insensitive)?;
             sql::validate_schema(&mut desired, &session.database)?;
-            desired
+            (desired, programs)
         }
     };
 
-    migrate_prepared(connection, &session, &desired, allow_drops)
+    migrate_prepared(connection, &session, &desired, &programs, allow_drops)
 }
 
 /// Parse and apply a schema written in any supported source dialect.
@@ -92,45 +96,52 @@ pub fn migrate_schema(
     options: &MigrationOptions,
 ) -> Result<MigrationReport, Error> {
     let session = session::Session::inspect(connection)?;
-    let desired = prepare_schema(
+    let (desired, programs) = prepare_schema(
         schema,
         &session.database,
         session.case_insensitive,
         &options.mariadb,
     )?;
-    migrate_prepared(connection, &session, &desired, options.allow_drops)
+    migrate_prepared(
+        connection,
+        &session,
+        &desired,
+        programs,
+        options.allow_drops,
+    )
 }
 
-pub(crate) fn prepare_schema(
-    schema: &Schema,
+pub(crate) fn prepare_schema<'a>(
+    schema: &'a Schema,
     database: &str,
     case_insensitive: bool,
     options: &MariaDbOptions,
-) -> Result<model::Schema, Error> {
-    if let Some(native) = schema.native_mariadb() {
+) -> Result<(model::Schema, &'a [Program]), Error> {
+    if let Some((native, programs)) = schema.native_mariadb() {
         let mut desired = native.clone();
         native::retarget_database(&mut desired, database);
         if case_insensitive {
             fold_table_names(&mut desired)?;
         }
         sql::validate_schema(&mut desired, database)?;
-        return Ok(desired);
+        return Ok((desired, programs));
     }
     let mut desired = sql::project_postgres(schema.postgres_model()?, database, options)?;
     if case_insensitive {
         fold_table_names(&mut desired)?;
     }
-    Ok(desired)
+    Ok((desired, &[]))
 }
 
 fn migrate_prepared(
     connection: &mut Conn,
     session: &session::Session,
     desired: &model::Schema,
+    programs: &[Program],
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
     session.with_lock(connection, |connection| {
-        apply(connection, session, desired, allow_drops)
+        apply(connection, session, desired, programs, allow_drops)
     })
 }
 
@@ -138,6 +149,7 @@ fn apply(
     connection: &mut Conn,
     session: &session::Session,
     desired: &model::Schema,
+    programs: &[Program],
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
     let inspect = |connection: &mut Conn| {
@@ -160,7 +172,7 @@ fn apply(
             .map_err(|source| with_progress(database_error(statement, source), completed))?;
     }
 
-    let applied_statements = plan.statements.len();
+    let mut applied_statements = plan.statements.len();
     if applied_statements != 0 {
         let live = inspect(connection).map_err(|error| with_progress(error, applied_statements))?;
         let remaining = planner::plan(desired, &live, allow_drops)
@@ -173,6 +185,12 @@ fn apply(
                 applied_statements,
             ));
         }
+    }
+    if !programs.is_empty() {
+        applied_statements =
+            session::with_program_mode(connection, applied_statements, |connection| {
+                programs::apply(connection, session, programs, applied_statements)
+            })?;
     }
     Ok(MigrationReport {
         applied_statements,

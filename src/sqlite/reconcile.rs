@@ -36,8 +36,9 @@ pub(super) fn plan(
     manage_tables: bool,
 ) -> Result<Plan, Error> {
     let wanted = Catalog::inspect(desired)?;
-    let current = Catalog::inspect(live)?;
+    let mut current = Catalog::inspect(live)?;
     let mut plan = Plan::default();
+    let triggers_to_create = plan_triggers(&wanted, &mut current, &mut plan);
 
     if manage_tables {
         plan_omitted_tables(&wanted, &current, allow_drops, &mut plan)?;
@@ -95,7 +96,43 @@ pub(super) fn plan(
             plan.ddl(trigger.create_trigger()?);
         }
     }
+    for trigger in triggers_to_create {
+        plan.ddl(trigger.create_trigger()?);
+    }
     Ok(plan)
+}
+
+fn plan_triggers<'a>(
+    desired: &'a Catalog,
+    current: &mut Catalog,
+    plan: &mut Plan,
+) -> Vec<&'a Dependent> {
+    let mut unchanged = BTreeSet::new();
+    current.dependents.retain(|existing| {
+        if !existing.trigger || existing.temporary {
+            return true;
+        }
+        let wanted = desired
+            .dependents
+            .iter()
+            .find(|wanted| wanted.trigger && wanted.name.eq_ignore_ascii_case(&existing.name));
+        if let Some(wanted) = wanted
+            && existing.matches_trigger(wanted)
+        {
+            unchanged.insert(wanted.name.as_str());
+            return true;
+        }
+        if wanted.is_some() {
+            plan.ddl(format!("DROP TRIGGER {}", qualified(&existing.name)));
+            return false;
+        }
+        true
+    });
+    desired
+        .dependents
+        .iter()
+        .filter(|wanted| wanted.trigger && !unchanged.contains(wanted.name.as_str()))
+        .collect()
 }
 
 fn plan_omitted_tables(

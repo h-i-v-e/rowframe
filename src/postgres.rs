@@ -1,5 +1,6 @@
 //! Declarative migrations and result inference for PostgreSQL.
 
+pub(crate) mod objects;
 pub(crate) mod parser;
 pub(crate) mod sql;
 

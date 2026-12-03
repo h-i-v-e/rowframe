@@ -138,13 +138,15 @@ println!("Applied {} statements", report.applied_statements);
 - Named indexes over columns using the default B-tree operator classes and collations.
 - Column type changes that PostgreSQL can apply without a custom conversion expression.
 
-The desired SQL uses `CREATE TABLE`, `CREATE INDEX`, and optional `CREATE SCHEMA` declarations. Unqualified table names resolve to `public`. Use schema-qualified names for other namespaces. Unsupported definitions and changes produce errors. Developers handle data backfills, renames, custom type conversions, and advanced objects separately.
+The desired SQL uses `CREATE TABLE`, `CREATE INDEX`, and optional `CREATE SCHEMA` declarations. Native PostgreSQL schemas also accept `CREATE FUNCTION`, `CREATE PROCEDURE`, and `CREATE TRIGGER` on tables. Unqualified object names resolve to `public`. Use schema-qualified names for other namespaces. Developers handle data backfills, renames, and custom type conversions separately.
+
+PostgreSQL matches each routine by schema, name, and input argument types and matches each trigger by table and name. A compatible routine change uses `CREATE OR REPLACE`. If PostgreSQL requires recreation, the migration drops the routine with `RESTRICT` and restores its owner, grants, and comment. Other dependencies can block the drop and roll back the transaction. Declare routines in dependency order. The adapter applies trigger definitions after routines, and restores a trigger's enabled state and comment when replacing it.
 
 Migration calls on the same database serialize using a transaction-scoped advisory lock. Coordinate external schema changes with migration runs, especially operations that replace or rename entire schemas.
 
 ### SQLite target
 
-Pass `SourceDialect::Postgres` to use the same PostgreSQL schema file with SQLite. Pass `SourceDialect::Sqlite` for a native SQLite file containing ordinary `CREATE TABLE` and `CREATE [UNIQUE] INDEX` statements. Native schema expressions can use functions and collations supplied by the bundled SQLite library.
+Pass `SourceDialect::Postgres` to translate a PostgreSQL table schema. Pass `SourceDialect::Sqlite` for native `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, and `CREATE TRIGGER` statements. A native trigger declaration needs its target table in the desired schema. SQLite supports application-registered SQL functions and has no SQL stored-procedure DDL. Native schema expressions can use functions and collations supplied by the bundled SQLite library.
 
 ```rust,no_run
 # #[cfg(feature = "sqlite")]
@@ -180,11 +182,11 @@ Unqualified names and the PostgreSQL `public` and `main` namespaces map to SQLit
 
 Translated columns follow SQLite type affinity, including its numeric precision rules. With default options, PostgreSQL length limits, time zone handling, identity insertion rules, and index NULL ordering take on SQLite behavior. Arrays require the opt-in JSON representation. Types without mappings produce errors. Serial or identity columns require a single-column integer primary key. [SQLite type affinity](https://sqlite.org/datatype3.html)
 
-SQLite rebuilds a table when needed and copies existing rows by column name. Changes that fail a constraint roll back, including violations in affected foreign keys. An unqualified temporary trigger can block a rebuild when its target shares a name with a table in `main`. The migration preserves the caller's foreign key enforcement setting. Enable `PRAGMA foreign_keys = ON` on application connections to enforce constraints during regular writes.
+SQLite rebuilds a table when needed and copies existing rows by column name. It reinstalls persistent triggers after copying rows and replaces changed trigger definitions inside the same transaction. Changes that fail a constraint roll back, including violations in affected foreign keys. An unqualified temporary trigger can block a rebuild when its target shares a name with a table in `main`. The migration preserves the caller's foreign key enforcement setting. Enable `PRAGMA foreign_keys = ON` on application connections to enforce constraints during regular writes.
 
 ### MariaDB target
 
-Use MariaDB 10.11 or newer and select an existing database when opening the connection. Pass `SourceDialect::Postgres` to use the same PostgreSQL schema file or `SourceDialect::MariaDb` for native MariaDB DDL. The adapter supports ordinary InnoDB tables, common types and literal defaults, primary and unique keys, foreign keys, and column indexes.
+Use MariaDB 10.11 or newer and select an existing database when opening the connection. Pass `SourceDialect::Postgres` to translate a PostgreSQL table schema or `SourceDialect::MariaDb` for native MariaDB DDL. The adapter supports ordinary InnoDB tables, common types and literal defaults, primary and unique keys, foreign keys, and column indexes. Native declarations may also include stored functions, procedures, and triggers. Write compound bodies with their internal semicolons and terminate the entire declaration with a semicolon. Omit the MariaDB client's `DELIMITER` directives.
 
 ```rust,no_run
 # #[cfg(feature = "mariadb")]
@@ -208,6 +210,12 @@ println!("Applied {} statements", report.applied_statements);
 ```
 
 Unqualified PostgreSQL names and `public` map to the selected database. Use the selected database name to qualify native MariaDB names when calling the dialect-specific `migrate`. `CREATE TABLE` and `CREATE [UNIQUE] INDEX` declare the desired structure. PostgreSQL serial and identity map to `AUTO_INCREMENT` on a single integer primary key. MariaDB permits explicit values in these columns. Text comparisons and timestamp ranges follow the target database. PostgreSQL arrays and unsupported server-specific options produce errors. PostgreSQL `numeric` without a precision requires an explicit bounded decimal option. Give a foreign key a new constraint name when changing its actions so MariaDB can replace it in a single statement.
+
+MariaDB uses `CREATE OR REPLACE` for changed programs, keeps the live definer when the declaration omits one, and keeps an existing trigger's position within its event group unless the desired declaration specifies `FOLLOWS` or `PRECEDES`. Declare trigger order dependencies before the triggers that reference them. MariaDB applies these changes under its existing per-statement DDL and partial-migration semantics.
+
+### Scope of routine and trigger declarations
+
+Use the same engine for the source and target whenever the schema declares routines or triggers. Each declaration manages its matching object. Changing a declared definition can require replacement even with `allow_drops` disabled. For routines, an input signature change declares a different overload in PostgreSQL. Dropping a table can remove its attached triggers.
 
 Desired `FLOAT` defaults must round-trip through MariaDB's catalog representation. For existing defaults with more precision, comparison uses the rounded catalog value.
 

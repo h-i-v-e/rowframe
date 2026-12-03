@@ -55,13 +55,6 @@ const TABLE_CONSTRAINTS: &str = r"
      ORDER BY CONSTRAINT_NAME
 ";
 
-const TRIGGERS: &str = r"
-    SELECT EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME
-      FROM information_schema.TRIGGERS
-     WHERE EVENT_OBJECT_SCHEMA = ?
-     ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME
-";
-
 const FOREIGN_KEYS: &str = r"
     SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME,
            k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
@@ -163,7 +156,6 @@ pub(super) fn inspect(
         read_foreign_keys(conn, namespace, &inspected, &mut live)?;
     }
     if !inspected.is_empty() {
-        read_triggers(conn, namespace, &inspected, &mut live.schema)?;
         live.views = read_views(conn, namespace, &inspected)?;
     }
     Ok(live)
@@ -451,27 +443,6 @@ fn add_index(table: &mut Table, name: String, index: PhysicalIndex) {
             unique: index.unique,
         });
     }
-}
-
-fn read_triggers(
-    conn: &mut Conn,
-    namespace: Namespace<'_>,
-    inspected: &BTreeSet<QualifiedName>,
-    schema: &mut Schema,
-) -> Result<(), Error> {
-    for row in rows(conn, TRIGGERS, (namespace.database,))? {
-        let (database, table, trigger): (String, String, String) = decode(row)?;
-        let name = namespace.qualify(database, table);
-        if inspected.contains(&name) {
-            schema
-                .tables
-                .get_mut(&name)
-                .expect("inspected table")
-                .unsupported
-                .push(format!("trigger {trigger:?}"));
-        }
-    }
-    Ok(())
 }
 
 type ForeignKeyRow = (

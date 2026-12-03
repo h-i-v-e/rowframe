@@ -907,7 +907,7 @@ mod tests {
     use super::*;
 
     fn schema(ddl: &str) -> Schema {
-        let mut schema = native::parse(ddl, "app", false).unwrap();
+        let (mut schema, _) = native::parse(ddl, "app", false).unwrap();
         sql::validate_schema(&mut schema, "app").unwrap();
         schema
     }

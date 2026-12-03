@@ -402,6 +402,67 @@ fn preserves_a_view_and_temp_trigger_with_same_named_tables_and_columns() {
 }
 
 #[test]
+fn reconciles_native_triggers_across_rebuilds() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    let initial = "
+        CREATE TRIGGER record_item AFTER INSERT ON items BEGIN
+            INSERT INTO audit VALUES (CASE WHEN NEW.id = 1 THEN NEW.id ELSE 0 END);
+            INSERT INTO audit VALUES (100);
+        END;
+        CREATE TABLE audit (value INTEGER);
+        CREATE TABLE items (id INTEGER PRIMARY KEY);";
+    let schema = schema_conform::Schema::parse(initial, schema_conform::Dialect::Sqlite).unwrap();
+    schema_conform::sqlite::migrate_schema(
+        &mut connection,
+        &schema,
+        &schema_conform::MigrationOptions::default(),
+    )
+    .unwrap();
+    connection
+        .execute("INSERT INTO items VALUES (1)", [])
+        .unwrap();
+
+    let changed = "
+        CREATE TABLE audit (value INTEGER);
+        CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+        CREATE TRIGGER record_item AFTER INSERT ON items BEGIN
+            INSERT INTO audit VALUES (NEW.id * 10);
+        END;";
+    migrate(&mut connection, changed, SourceDialect::Sqlite, false).unwrap();
+    connection
+        .execute("INSERT INTO items (id) VALUES (2)", [])
+        .unwrap();
+    let audit: String = connection
+        .query_row("SELECT group_concat(value, ',') FROM audit", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(audit, "1,100,20");
+    assert_eq!(
+        migrate(&mut connection, changed, SourceDialect::Sqlite, false).unwrap(),
+        MigrationReport::default()
+    );
+
+    let without_trigger = changed.split("CREATE TRIGGER").next().unwrap();
+    migrate(
+        &mut connection,
+        without_trigger,
+        SourceDialect::Sqlite,
+        false,
+    )
+    .unwrap();
+    assert!(main_has_object(&connection, "record_item"));
+    migrate(
+        &mut connection,
+        without_trigger,
+        SourceDialect::Sqlite,
+        true,
+    )
+    .unwrap();
+    assert!(main_has_object(&connection, "record_item"));
+}
+
+#[test]
 fn rolls_back_schema_changes_when_a_new_index_conflicts_with_data() {
     let mut connection = Connection::open_in_memory().unwrap();
     connection

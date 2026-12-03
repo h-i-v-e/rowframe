@@ -345,6 +345,13 @@ impl Index {
 }
 
 impl Dependent {
+    pub fn matches_trigger(&self, other: &Self) -> bool {
+        self.table.eq_ignore_ascii_case(&other.table)
+            && after_object_name(&self.sql, "TRIGGER")
+                .zip(after_object_name(&other.sql, "TRIGGER"))
+                .is_some_and(|(left, right)| equivalent(left, right))
+    }
+
     pub fn mentions(&self, name: &str) -> bool {
         tokens(&self.sql).any(|token| matches_identifier(token, name))
     }
