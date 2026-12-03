@@ -13,6 +13,11 @@ pub enum Error {
     InvalidInput(&'static str),
     Protocol(&'static str),
     Unsupported(&'static str),
+    Authentication(&'static str),
+    #[cfg(feature = "postgres-tls")]
+    Tls(rustls::Error),
+    #[cfg(feature = "postgres-tls")]
+    TlsConfiguration(&'static str),
     NullField,
     DecodeField {
         target: &'static str,
@@ -55,6 +60,15 @@ impl fmt::Display for Error {
             Self::InvalidInput(message) => write!(out, "invalid input: {message}"),
             Self::Protocol(message) => write!(out, "invalid database response: {message}"),
             Self::Unsupported(message) => write!(out, "unsupported operation: {message}"),
+            Self::Authentication(message) => {
+                write!(out, "PostgreSQL authentication failed: {message}")
+            }
+            #[cfg(feature = "postgres-tls")]
+            Self::Tls(error) => write!(out, "PostgreSQL TLS failed: {error}"),
+            #[cfg(feature = "postgres-tls")]
+            Self::TlsConfiguration(message) => {
+                write!(out, "invalid PostgreSQL TLS configuration: {message}")
+            }
             Self::NullField => out.write_str("cannot convert a SQL NULL field"),
             Self::DecodeField { target } => write!(out, "cannot decode field as {target}"),
             Self::ColumnCount { expected, actual } => {
@@ -106,6 +120,8 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Buffer(error) => Some(error),
+            #[cfg(feature = "postgres-tls")]
+            Self::Tls(error) => Some(error),
             _ => None,
         }
     }
@@ -120,5 +136,12 @@ impl From<io::Error> for Error {
 impl From<TryReserveError> for Error {
     fn from(error: TryReserveError) -> Self {
         Self::Buffer(error)
+    }
+}
+
+#[cfg(feature = "postgres-tls")]
+impl From<rustls::Error> for Error {
+    fn from(error: rustls::Error) -> Self {
+        Self::Tls(error)
     }
 }

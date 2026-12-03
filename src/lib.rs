@@ -1,32 +1,50 @@
 //! Low-level, blocking PostgreSQL and SQLite queries with reusable result storage.
 //!
-//! A connection borrows a caller-owned `Vec<u8>`. Successful queries return a
-//! view into it, with fields in SQL result order. The view's lifetime prevents
-//! the next execution from overwriting the bytes while they are in use.
+//! Direct connections borrow a caller-owned `Vec<u8>` and return views into it.
+//! Pooled async PostgreSQL connections return responses that own their receive
+//! buffer lease. Fields are borrowed from the response in SQL result order.
 //!
 //! Declared queries supply a column layout in result order. SQLite checks that
 //! layout while writing rows. PostgreSQL can also return raw rows without a
 //! supplied layout, in either text or binary wire format. Each backend uses its
 //! own SQL and placeholder syntax. Both accept the same `Param` values.
 
+#[cfg(any(feature = "sqlite", all(feature = "postgres", unix)))]
 use std::path::Path;
 
+#[cfg(feature = "postgres-async")]
+mod buffer_pool;
+#[cfg(feature = "postgres-deadpool")]
+pub mod deadpool;
 mod error;
 mod field;
 mod param_type;
-#[cfg(all(feature = "postgres", unix))]
+#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
 mod postgres;
 mod rows;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
+#[cfg(feature = "postgres-async")]
+pub use buffer_pool::{BufferPool, PooledResponse};
 pub use error::Error;
 pub use field::Field;
 pub use param_type::ParamType;
+#[cfg(feature = "postgres-tls")]
+pub use postgres::PostgresTlsConfig;
+#[cfg(feature = "postgres-async")]
+pub use postgres::{
+    AsyncPostgresConnection, AsyncPostgresStatement, PooledPostgresConnection,
+    PooledPostgresStatement, PostgresTransactionStatus,
+};
 pub use rows::{Fields, Response, Row, Rows};
 
-#[cfg(not(any(feature = "sqlite", all(feature = "postgres", unix))))]
-compile_error!("enable the sqlite feature or enable postgres on Unix");
+#[cfg(not(any(
+    feature = "sqlite",
+    feature = "postgres-tcp",
+    all(feature = "postgres", unix)
+)))]
+compile_error!("enable sqlite, postgres-tcp, or postgres on Unix");
 
 /// The encoding of a field in the result buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +56,7 @@ pub enum PostgresFormat {
 }
 
 /// The format selection for a raw PostgreSQL query.
-#[cfg(all(feature = "postgres", unix))]
+#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PostgresFormats<'a> {
     /// One format for all fields, with the column count read from the wire.
@@ -47,7 +65,7 @@ pub enum PostgresFormats<'a> {
     PerColumn(&'a [PostgresFormat]),
 }
 
-#[cfg(all(feature = "postgres", unix))]
+#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
 impl From<PostgresFormat> for PostgresFormats<'_> {
     fn from(format: PostgresFormat) -> Self {
         Self::Uniform(format)
@@ -142,7 +160,7 @@ impl Param<'_> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ResultLayout<'a> {
     Declared(&'a [ColumnType]),
-    #[cfg(all(feature = "postgres", unix))]
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     Postgres(PostgresFormats<'a>),
 }
 
@@ -150,12 +168,12 @@ impl<'a> ResultLayout<'a> {
     pub(crate) fn columns(self) -> Option<&'a [ColumnType]> {
         match self {
             Self::Declared(columns) => Some(columns),
-            #[cfg(all(feature = "postgres", unix))]
+            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
             Self::Postgres(_) => None,
         }
     }
 
-    #[cfg(all(feature = "postgres", unix))]
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     pub(crate) fn expected_count(self) -> Option<usize> {
         match self {
             Self::Declared(columns) => Some(columns.len()),
@@ -167,9 +185,9 @@ impl<'a> ResultLayout<'a> {
     pub(crate) fn format(self, _column: usize) -> PostgresFormat {
         match self {
             Self::Declared(_) => PostgresFormat::Binary,
-            #[cfg(all(feature = "postgres", unix))]
+            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
             Self::Postgres(PostgresFormats::Uniform(format)) => format,
-            #[cfg(all(feature = "postgres", unix))]
+            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
             Self::Postgres(PostgresFormats::PerColumn(formats)) => formats[_column],
         }
     }
@@ -182,10 +200,22 @@ impl<'a> ResultLayout<'a> {
 }
 
 enum Backend {
-    #[cfg(all(feature = "postgres", unix))]
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     Postgres(postgres::Database),
     #[cfg(feature = "sqlite")]
     Sqlite(sqlite::Database),
+}
+
+/// Credentials used during PostgreSQL startup.
+#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+#[derive(Clone, Copy)]
+pub struct PostgresCredentials<'a> {
+    /// PostgreSQL role to authenticate as.
+    pub user: &'a str,
+    /// Initial PostgreSQL database.
+    pub database: &'a str,
+    /// A password or, over verified TLS, a database authentication token.
+    pub password: Option<&'a [u8]>,
 }
 
 /// A single database connection with reusable result storage.
@@ -212,6 +242,40 @@ impl<'buffer> Connection<'buffer> {
             socket_path.as_ref(),
             user,
             database,
+            buffer,
+        )?);
+        Ok(Self { backend, buffer })
+    }
+
+    /// Connect to a PostgreSQL server with blocking TCP and SCRAM or MD5 authentication.
+    #[cfg(feature = "postgres-tcp")]
+    pub fn postgres_tcp(
+        addr: impl std::net::ToSocketAddrs,
+        credentials: PostgresCredentials<'_>,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let backend =
+            Backend::Postgres(postgres::Database::connect_tcp(addr, credentials, buffer)?);
+        Ok(Self { backend, buffer })
+    }
+
+    /// Connect to PostgreSQL over verified TLS on a blocking TCP socket.
+    ///
+    /// `server_name` is the certificate name to verify. For Aurora, use the
+    /// AWS-provided endpoint hostname and the corresponding RDS CA bundle.
+    #[cfg(feature = "postgres-tls")]
+    pub fn postgres_tls(
+        addr: impl std::net::ToSocketAddrs,
+        server_name: &str,
+        credentials: PostgresCredentials<'_>,
+        tls: &PostgresTlsConfig,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let backend = Backend::Postgres(postgres::Database::connect_tls(
+            addr,
+            server_name,
+            credentials,
+            tls,
             buffer,
         )?);
         Ok(Self { backend, buffer })
@@ -253,7 +317,7 @@ impl<'buffer> Connection<'buffer> {
     ///
     /// Each row supplies its own field count. A single format applies to all
     /// columns. Use `PostgresFormats::PerColumn` to choose formats individually.
-    #[cfg(all(feature = "postgres", unix))]
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     pub fn query_raw<'query>(
         &'query mut self,
         sql: &str,
@@ -274,7 +338,7 @@ impl<'buffer> Connection<'buffer> {
             param.validate()?;
         }
         let range = match &mut self.backend {
-            #[cfg(all(feature = "postgres", unix))]
+            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
             Backend::Postgres(database) => database.query(self.buffer, sql, params, layout),
             #[cfg(feature = "sqlite")]
             Backend::Sqlite(database) => {
@@ -302,7 +366,7 @@ impl<'buffer> Connection<'buffer> {
     /// Supply one type per parameter, using [`ParamType::Infer`] to let PostgreSQL
     /// infer a type from the statement. A single format or a per-column list
     /// selects the encoding of the borrowed result fields.
-    #[cfg(all(feature = "postgres", unix))]
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     pub fn prepare_raw<'conn, 'schema>(
         &'conn mut self,
         sql: &str,
@@ -320,7 +384,7 @@ impl<'buffer> Connection<'buffer> {
     ) -> Result<Statement<'conn, 'schema>, Error> {
         validate_sql(sql)?;
         let backend = match &mut self.backend {
-            #[cfg(all(feature = "postgres", unix))]
+            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
             Backend::Postgres(database) => {
                 Prepared::Postgres(database.prepare(self.buffer, sql, parameter_types)?)
             }
@@ -340,7 +404,7 @@ impl<'buffer> Connection<'buffer> {
 }
 
 enum Prepared<'conn> {
-    #[cfg(all(feature = "postgres", unix))]
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     Postgres(postgres::Statement<'conn>),
     #[cfg(feature = "sqlite")]
     Sqlite(sqlite::Statement<'conn>),
@@ -358,26 +422,9 @@ pub struct Statement<'conn, 'schema> {
 impl Statement<'_, '_> {
     /// Execute with a fresh value for each declared parameter.
     pub fn query(&mut self, params: &[Param<'_>]) -> Result<Response<'_>, Error> {
-        if params.len() != self.parameter_types.len() {
-            return Err(Error::ParameterCount {
-                expected: self.parameter_types.len(),
-                actual: params.len(),
-            });
-        }
-        for (parameter, (&param, &expected)) in params.iter().zip(self.parameter_types).enumerate()
-        {
-            param.validate()?;
-            let actual = param.param_type();
-            if expected != ParamType::Infer && actual != ParamType::Infer && expected != actual {
-                return Err(Error::ParameterType {
-                    parameter,
-                    expected,
-                    actual,
-                });
-            }
-        }
+        validate_parameters(self.parameter_types, params)?;
         let range = match &mut self.backend {
-            #[cfg(all(feature = "postgres", unix))]
+            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
             Prepared::Postgres(statement) => statement.query(self.buffer, params, self.layout),
             #[cfg(feature = "sqlite")]
             Prepared::Sqlite(statement) => {
@@ -388,7 +435,31 @@ impl Statement<'_, '_> {
     }
 }
 
-fn validate_sql(sql: &str) -> Result<(), Error> {
+pub(crate) fn validate_parameters(
+    parameter_types: &[ParamType],
+    params: &[Param<'_>],
+) -> Result<(), Error> {
+    if params.len() != parameter_types.len() {
+        return Err(Error::ParameterCount {
+            expected: parameter_types.len(),
+            actual: params.len(),
+        });
+    }
+    for (parameter, (&param, &expected)) in params.iter().zip(parameter_types).enumerate() {
+        param.validate()?;
+        let actual = param.param_type();
+        if expected != ParamType::Infer && actual != ParamType::Infer && expected != actual {
+            return Err(Error::ParameterType {
+                parameter,
+                expected,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_sql(sql: &str) -> Result<(), Error> {
     if sql.trim().is_empty() {
         return Err(Error::InvalidInput("SQL must contain one statement"));
     }
