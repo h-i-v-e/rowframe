@@ -1,0 +1,10 @@
+[package]
+name = "rowframe"
+version = "0.1.0"
+edition = "2024"
+description = "Low-level PostgreSQL and SQLite queries with borrowed rows and reusable result buffers"
+
+[features]
+default = ["postgres", "sqlite"]
+postgres = []
+sqlite = []
