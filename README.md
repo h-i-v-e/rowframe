@@ -163,8 +163,38 @@ this response type.
 
 The same call accepts the optional result from `Account::by_id`. A found
 row writes one object and a missing row writes `null`. Generated serializers
-use SQL output names as object keys, including aliases. SQL NULL appears
-as `null` within an object. Decode errors become serialization errors.
+use SQL output names as object keys by default, including aliases. SQL NULL
+appears as `null` within an object by default. Decode errors become
+serialization errors.
+
+Set `omit_null` and `rename` on the struct to configure every query that
+returns that projection.
+
+```ignore
+#[rowframe_query::query_row(
+    omit_null = only(display_name, email),
+    rename = all(camelCase, _type => "type"),
+    queries(
+        all = "SELECT id, display_name, email, account_type AS _type FROM account",
+    ),
+)]
+pub struct Account;
+```
+
+- `omit_null = all` skips every nullable field whose value is `None`.
+  `omit_null = only(display_name, email)` skips just the listed fields when
+  they are `None`. A nonnullable field is always emitted. A missing optional
+  row still serializes as `null`.
+- `rename = all(camelCase)` applies a case convention to every key.
+  `rename = only(_type => "type")` changes selected keys. Explicit mappings
+  within `all(...)` take precedence over case conversion.
+- Case conventions use Serde's spellings. Supported styles are `lowercase`,
+  `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`,
+  `SCREAMING_SNAKE_CASE`, `"kebab-case"`, and `"SCREAMING-KEBAB-CASE"`.
+
+Selectors refer to the generated Rust fields, including raw identifiers such
+as `r#type`. The macro rejects unknown or repeated selectors and duplicate
+serialized keys at compile time. These options configure serialization only.
 
 ## Connections
 
@@ -223,4 +253,5 @@ and user. The test reads `ROWFRAME_QUERY_TEST_PG_PASSWORD` when it is set.
 ```sh
 cargo test --test queries postgres_generated_queries -- --ignored
 cargo test --test named_queries postgres_named_struct_parameters -- --ignored
+cargo test --features serde --test serde postgres_serializes -- --ignored
 ```

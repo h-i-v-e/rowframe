@@ -1,9 +1,13 @@
 use rf::{Error, QueryExecutor, SingleRow, query_row};
 
-#[query_row(queries(
-    all = "SELECT id, email, display_name FROM account ORDER BY id",
-    by_id(id: i64) = file("db/by_id.sql"),
-))]
+#[query_row(
+    queries(
+        all = "SELECT id, email, display_name FROM account ORDER BY id",
+        by_id(id: i64) = file("db/by_id.sql"),
+    ),
+    omit_null = only(display_name, email),
+    rename = all(camelCase, email => "email_address"),
+)]
 pub struct Account;
 
 pub fn field_types(account: Account<'_>) -> (i64, &str, Option<&str>) {
@@ -45,6 +49,17 @@ pub struct AccountEmail;
 
 pub fn joined_field_type(account: AccountEmail<'_>) -> Option<&str> {
     account.email
+}
+
+#[query_row(
+    queries(all = "SELECT display_name AS \"type\" FROM account"),
+    omit_null = only(r#type),
+    rename = only(r#type => "kind"),
+)]
+pub struct AccountType;
+
+pub fn raw_field_type(account: AccountType<'_>) -> Option<&str> {
+    account.r#type
 }
 
 #[cfg(any(feature = "json-output", feature = "probe-json"))]

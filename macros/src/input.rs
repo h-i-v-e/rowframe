@@ -8,11 +8,16 @@ use syn::{
     punctuated::Punctuated,
 };
 
+mod serde;
+use serde::SerdeOptions;
+
 mod kw {
     syn::custom_keyword!(dialect);
     syn::custom_keyword!(file);
+    syn::custom_keyword!(omit_null);
     syn::custom_keyword!(owned);
     syn::custom_keyword!(queries);
+    syn::custom_keyword!(rename);
     syn::custom_keyword!(schema);
     syn::custom_keyword!(sqlite_queries);
 }
@@ -22,6 +27,7 @@ pub(crate) struct QueryRow {
     pub owned: bool,
     pub queries: Punctuated<Query, Token![,]>,
     pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
+    pub(crate) serde: SerdeOptions,
 }
 
 impl Parse for QueryRow {
@@ -31,6 +37,8 @@ impl Parse for QueryRow {
         let mut owned = None;
         let mut queries = None;
         let mut sqlite_queries = None;
+        let mut omit_null = None;
+        let mut rename = None;
         while !input.is_empty() {
             let option = input.lookahead1();
             if option.peek(kw::schema) {
@@ -51,6 +59,14 @@ impl Parse for QueryRow {
             } else if option.peek(kw::owned) {
                 let option = input.parse::<kw::owned>()?;
                 set_once(&mut owned, (), option.span, "owned")?;
+            } else if option.peek(kw::omit_null) {
+                let option = input.parse::<kw::omit_null>()?;
+                input.parse::<Token![=]>()?;
+                set_once(&mut omit_null, input.parse()?, option.span, "omit_null")?;
+            } else if option.peek(kw::rename) {
+                let option = input.parse::<kw::rename>()?;
+                input.parse::<Token![=]>()?;
+                set_once(&mut rename, input.parse()?, option.span, "rename")?;
             } else if option.peek(kw::queries) {
                 let option = input.parse::<kw::queries>()?;
                 let content;
@@ -79,6 +95,7 @@ impl Parse for QueryRow {
             owned: owned.is_some(),
             queries,
             sqlite_queries: sqlite_queries.unwrap_or_default(),
+            serde: SerdeOptions { omit_null, rename },
         })
     }
 }

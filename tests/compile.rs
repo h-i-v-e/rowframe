@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output};
@@ -63,6 +64,9 @@ probe-json = ["dep:serde_json"]
         "{}",
         String::from_utf8_lossy(&serde_enabled.stderr)
     );
+
+    check_serde_option_diagnostics(root, &consumer);
+    fs::write(&consumer, CONSUMER).unwrap();
 
     fs::write(&named_by_id, NAMED_BY_ID.replace(":id", ":unknown")).unwrap();
     let missing_field = check(root, &[]);
@@ -135,6 +139,62 @@ probe-json = ["dep:serde_json"]
             && diagnostic.contains("TypedResponse"),
         "expected the lookup to lose its optional result after removing the key: {diagnostic}"
     );
+}
+
+fn check_serde_option_diagnostics(root: &Path, consumer: &Path) {
+    let projection = "SELECT display_name, email FROM account";
+    let cases = [
+        (
+            "omit_null = only(missing)",
+            projection,
+            "unknown field `missing` in `omit_null`",
+        ),
+        (
+            "omit_null = only(display_name, display_name)",
+            projection,
+            "duplicate field `display_name` in `omit_null`",
+        ),
+        (
+            r#"rename = only(missing => "name")"#,
+            projection,
+            "unknown field `missing` in `rename`",
+        ),
+        (
+            r#"rename = all(camelCase, r#email => "workEmail", email => "personalEmail")"#,
+            projection,
+            "duplicate field `email` in `rename`",
+        ),
+        (
+            "rename = all(camelCase)",
+            r#"SELECT email AS email_address, email AS "emailAddress" FROM account"#,
+            r#"duplicate serialized field name "emailAddress""#,
+        ),
+        (
+            r#"rename = all(camelCase, email => "displayName")"#,
+            projection,
+            r#"duplicate serialized field name "displayName""#,
+        ),
+    ];
+
+    let mut source = String::from(CONSUMER);
+    for (index, (options, sql, _)) in cases.iter().enumerate() {
+        writeln!(
+            source,
+            "\n#[query_row(queries(all = {sql:?}), {options})]\npub struct InvalidOptions{index};"
+        )
+        .unwrap();
+    }
+    fs::write(consumer, source).unwrap();
+
+    let invalid_options = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&invalid_options.stderr);
+    assert!(!invalid_options.status.success(), "{diagnostic}");
+    for (options, _, expected) in cases {
+        assert!(
+            diagnostic.contains(&format!("error: {expected}")),
+            "expected an error for {options}: {diagnostic}"
+        );
+    }
 }
 
 fn check(root: &Path, args: &[&str]) -> Output {

@@ -13,8 +13,8 @@ impl serde::Serialize for SerializeBytes<'_> {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __rowframe_query_serialize {
-    ($name:ident $(<$row:lifetime>)?, $type_name:literal, $field_count:literal,
-        $receiver:ident { $($column:literal => $value:expr),* $(,)? }) => {
+    ($name:ident $(<$row:lifetime>)?, $type_name:literal, $always_emitted:literal,
+        $receiver:ident { $($column:literal $(if $present:expr)? => $value:expr),* $(,)? }) => {
         impl $(<$row>)? $crate::__private::serde::Serialize for $name $(<$row>)? {
             fn serialize<S: $crate::__private::serde::Serializer>(
                 &$receiver,
@@ -22,10 +22,23 @@ macro_rules! __rowframe_query_serialize {
             ) -> ::core::result::Result<S::Ok, S::Error> {
                 use $crate::__private::serde::ser::SerializeStruct;
 
-                let mut record = serializer.serialize_struct($type_name, $field_count)?;
-                $(record.serialize_field($column, $value)?;)*
+                let field_count = $always_emitted $($(+ ::core::primitive::usize::from($present))?)*;
+                let mut record = serializer.serialize_struct($type_name, field_count)?;
+                $(
+                    $crate::__rowframe_query_serialize!(@field record, $column, $value $(, $present)?);
+                )*
                 record.end()
             }
+        }
+    };
+    (@field $record:ident, $column:literal, $value:expr) => {
+        $record.serialize_field($column, $value)?;
+    };
+    (@field $record:ident, $column:literal, $value:expr, $present:expr) => {
+        if $present {
+            $record.serialize_field($column, $value)?;
+        } else {
+            $record.skip_field($column)?;
         }
     };
 }

@@ -6,7 +6,7 @@ use rowframe::Rows;
 use rowframe::postgres::{
     AsyncPostgresConnection, BufferPool, PooledPostgresConnection, PostgresCredentials,
 };
-use rowframe_query::{Error, QueryExecutor, RowSource, TypedResponse, query_row};
+use rowframe_query::{Error, FromRow, QueryExecutor, RowSource, TypedResponse, query_row};
 use serde::Serialize;
 use serde_json::{Serializer, Value, json, ser::Formatter};
 use tokio::runtime::{Builder, Runtime};
@@ -43,6 +43,55 @@ struct BorrowedItem;
 )]
 #[allow(non_snake_case)]
 struct OwnedItem;
+
+#[query_row(
+    schema = "tests/fixtures/serde_schema.sql",
+    omit_null = only(display_name, selected_payload),
+    rename = all(camelCase, _type => "type", label => "caption"),
+    queries(
+        through_id(max_id: i64) = "SELECT id AS item_id, label, note AS display_name,
+            note AS _type, payload, payload AS selected_payload
+            FROM serde_item WHERE id <= $1 ORDER BY id",
+        by_id(id: i64) = "SELECT id AS item_id, label, note AS display_name,
+            note AS _type, payload, payload AS selected_payload FROM serde_item WHERE id = $1",
+    ),
+    sqlite_queries(
+        through_id = "SELECT id AS item_id, label, note AS display_name,
+            note AS _type, payload, payload AS selected_payload
+            FROM serde_item WHERE id <= ?1 ORDER BY id",
+        by_id = "SELECT id AS item_id, label, note AS display_name,
+            note AS _type, payload, payload AS selected_payload FROM serde_item WHERE id = ?1",
+    ),
+)]
+struct SelectiveItem;
+
+#[query_row(
+    schema = "tests/fixtures/serde_schema.sql",
+    owned,
+    omit_null = all,
+    rename = only(_type => "type"),
+    queries(
+        by_id(id: i64) = "SELECT id AS \"ItemID\", label AS item_label, note AS _type, payload
+            FROM serde_item WHERE id = $1",
+    ),
+    sqlite_queries(
+        by_id = "SELECT id AS \"ItemID\", label AS item_label, note AS _type, payload
+            FROM serde_item WHERE id = ?1",
+    ),
+)]
+#[allow(non_snake_case)]
+struct OwnedCompactItem;
+
+#[query_row(
+    schema = "tests/fixtures/serde_schema.sql",
+    omit_null = all,
+    rename = all(camelCase),
+    queries(
+        first = "SELECT note AS display_name FROM serde_item ORDER BY id LIMIT 1",
+        last = "SELECT note AS display_name FROM serde_item ORDER BY id DESC LIMIT 1",
+    ),
+)]
+struct DisplayName;
 
 #[test]
 #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
@@ -120,26 +169,12 @@ async fn check_serialization(db: &mut impl QueryExecutor, storage: Range<usize>)
     let one = BorrowedItem::through_id(db, 1).await.unwrap();
     assert_eq!(serde_json::to_value(one).unwrap(), json!([ada()]));
 
-    let many = BorrowedItem::through_id(db, 2).await.unwrap();
-    let counted = TypedResponse::<_, BorrowedItem<'static>>::new(CountedResponse {
-        inner: many.into_inner(),
-        row_reads: Cell::new(0),
-    });
-    let mut output = Vec::new();
-    let mut writes = FieldWrites::default();
-    let formatter = BorrowedFieldFormatter {
-        storage,
-        writes: &mut writes,
-    };
-    counted
-        .serialize(&mut Serializer::with_formatter(&mut output, formatter))
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output).unwrap(),
-        json!([ada(), grace()])
+    assert_borrowed_response(
+        BorrowedItem::through_id(db, 2).await.unwrap(),
+        &storage,
+        json!([ada(), grace()]),
+        FieldWrites { text: 3, bytes: 1 },
     );
-    assert_eq!(writes, FieldWrites { text: 3, bytes: 1 });
-    assert_eq!(counted.into_inner().row_reads.get(), 1);
 
     let missing = BorrowedItem::by_id(db, 0).await.unwrap();
     assert_eq!(serde_json::to_value(missing).unwrap(), Value::Null);
@@ -151,12 +186,87 @@ async fn check_serialization(db: &mut impl QueryExecutor, storage: Range<usize>)
     assert_eq!(serde_json::to_value(owned).unwrap(), ada());
     assert_eq!(serde_json::to_value(owned_missing).unwrap(), Value::Null);
 
+    check_configured_serialization(db, &storage).await;
+
     let _ = db
         .execute("INSERT INTO serde_item (id) VALUES (3)", None, [])
         .await
         .unwrap();
     assert_null_decode_error(BorrowedItem::through_id(db, 3).await.unwrap());
     assert_null_decode_error(BorrowedItem::by_id(db, 3).await.unwrap());
+}
+
+async fn check_configured_serialization(db: &mut impl QueryExecutor, storage: &Range<usize>) {
+    let ada = json!({
+        "itemId": 1, "caption": "Ada", "type": null, "payload": [0, 255],
+        "selectedPayload": [0, 255],
+    });
+    let grace = json!({
+        "itemId": 2, "caption": "Grace", "displayName": "Rear deck", "type": "Rear deck",
+        "payload": null,
+    });
+    let empty = SelectiveItem::through_id(db, 0).await.unwrap();
+    assert_eq!(serde_json::to_value(empty).unwrap(), json!([]));
+    assert_borrowed_response(
+        SelectiveItem::through_id(db, 2).await.unwrap(),
+        storage,
+        json!([ada, grace]),
+        FieldWrites { text: 4, bytes: 2 },
+    );
+
+    let found = SelectiveItem::by_id(db, 1).await.unwrap();
+    assert_eq!(serde_json::to_value(found).unwrap(), ada);
+    let missing = SelectiveItem::by_id(db, 0).await.unwrap();
+    assert_eq!(serde_json::to_value(missing).unwrap(), Value::Null);
+
+    let owned: Option<OwnedCompactItem> = OwnedCompactItem::by_id(db, 1).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(owned).unwrap(),
+        json!({"ItemID": 1, "item_label": "Ada", "payload": [0, 255]})
+    );
+    let owned = OwnedCompactItem::by_id(db, 2).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(owned).unwrap(),
+        json!({"ItemID": 2, "item_label": "Grace", "type": "Rear deck"})
+    );
+    let missing = OwnedCompactItem::by_id(db, 0).await.unwrap();
+    assert_eq!(serde_json::to_value(missing).unwrap(), Value::Null);
+
+    {
+        let first = DisplayName::first(db).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&first).unwrap(), "{}");
+    }
+    let last = DisplayName::last(db).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(last).unwrap(),
+        json!({"displayName": "Rear deck"})
+    );
+}
+
+fn assert_borrowed_response<R: RowSource, T: FromRow>(
+    response: TypedResponse<R, T>,
+    storage: &Range<usize>,
+    expected: Value,
+    expected_writes: FieldWrites,
+) where
+    for<'row> T::Output<'row>: Serialize,
+{
+    let counted = TypedResponse::<_, T>::new(CountedResponse {
+        inner: response.into_inner(),
+        row_reads: Cell::new(0),
+    });
+    let mut output = Vec::new();
+    let mut writes = FieldWrites::default();
+    let formatter = BorrowedFieldFormatter {
+        storage,
+        writes: &mut writes,
+    };
+    counted
+        .serialize(&mut Serializer::with_formatter(&mut output, formatter))
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), expected);
+    assert_eq!(writes, expected_writes);
+    assert_eq!(counted.into_inner().row_reads.get(), 1);
 }
 
 fn assert_null_decode_error(value: impl Serialize) {
@@ -202,7 +312,7 @@ struct FieldWrites {
 }
 
 struct BorrowedFieldFormatter<'a> {
-    storage: Range<usize>,
+    storage: &'a Range<usize>,
     writes: &'a mut FieldWrites,
 }
 

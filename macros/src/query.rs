@@ -123,21 +123,32 @@ pub(crate) fn expand(
         quote!(#vis #field: #ty)
     });
     let serde_name = name.unraw().to_string();
-    let field_count = columns.len();
-    let serde_fields = columns.iter().map(|column| {
-        let sql_name = &column.name;
-        let field = &column.field;
-        let bytes = quote!(#runtime::__private::SerializeBytes);
-        let value = match (column.ty, column.nullable) {
-            (RustType::Bytes | RustType::OwnedBytes, true) => {
-                quote!(&self.#field.as_deref().map(#bytes))
-            }
-            (RustType::Bytes, false) => quote!(&#bytes(self.#field)),
-            (RustType::OwnedBytes, false) => quote!(&#bytes(self.#field.as_slice())),
-            _ => quote!(&self.#field),
-        };
-        quote!(#sql_name => #value)
-    });
+    let serde_fields = options.serde.resolve(
+        columns
+            .iter()
+            .map(|column| (&column.field, column.name.as_str(), column.nullable)),
+    )?;
+    let always_emitted = serde_fields.iter().filter(|field| !field.omit_null).count();
+    let serialize_fields = columns
+        .iter()
+        .zip(&serde_fields)
+        .map(|(column, serde_field)| {
+            let output_name = &serde_field.name;
+            let field = &column.field;
+            let guard = serde_field
+                .omit_null
+                .then(|| quote!(if self.#field.is_some()));
+            let bytes = quote!(#runtime::__private::SerializeBytes);
+            let value = match (column.ty, column.nullable) {
+                (RustType::Bytes | RustType::OwnedBytes, true) => {
+                    quote!(&self.#field.as_deref().map(#bytes))
+                }
+                (RustType::Bytes, false) => quote!(&#bytes(self.#field)),
+                (RustType::OwnedBytes, false) => quote!(&#bytes(self.#field.as_slice())),
+                _ => quote!(&self.#field),
+            };
+            quote!(#output_name #guard => #value)
+        });
 
     Ok(quote! {
         #(#attrs)*
@@ -148,8 +159,8 @@ pub(crate) fn expand(
 
         #(#cfg_attrs)*
         #runtime::__rowframe_query_serialize! {
-            #name #generics, #serde_name, #field_count, self {
-                #(#serde_fields,)*
+            #name #generics, #serde_name, #always_emitted, self {
+                #(#serialize_fields,)*
             }
         }
 
