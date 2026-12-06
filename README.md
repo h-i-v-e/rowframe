@@ -1,9 +1,9 @@
 # rowframe-query
 
 Generate Rust row types and async PostgreSQL methods from SQL and a
-`schema_conform` schema. Each method returns a `rowframe::TypedResponse`.
-Await the query to receive the buffered response, then iterate to decode rows.
-Text and byte fields borrow the response.
+`schema_conform` schema. Queries proven to return at most one row have an
+optional result. Other queries return a `rowframe::TypedResponse` and decode
+rows as you iterate. By default, text and byte fields borrow the response.
 
 ## Declare queries
 
@@ -56,17 +56,56 @@ tracks the schema and query files.
 The checked SQL and schema are read at compile time. The database used for
 execution should match the declared schema.
 
+This example generates `Account<'row>` with `id: i64` and
+`email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
+also works on manually declared structs decoded by field order.
+
+## Optional rows
+
+`Account::by_id` is inferred to return at most one row because its `WHERE`
+clause fixes the primary key. The same rule applies when a plain single-table
+query fixes every column of a composite primary or unique key. Inner joins
+with explicit `ON` predicates can prove the bound from either side when the
+predicates fix a complete unique key on each table. A chain containing left
+joins needs a unique lookup in the preserved input and at most one match at
+each subsequent join. For example, a lookup on `account.id` stays optional when it left
+joins `profile` on `profile.account_id = account.id` and `profile.account_id`
+is unique.
+
+A literal `LIMIT 1` or `FETCH FIRST 1 ROW ONLY` also proves the bound. Queries
+without a proven bound, such as `Account::all`, return a typed response.
+
 ```ignore
-let accounts = Account::by_id(&mut conn, 42).await?;
+if let Some(row) = Account::by_id(&mut conn, 42).await? {
+    let account = row.project()?;
+    println!("{} {:?}", account.id, account.email);
+}
+
+let accounts = Account::all(&mut conn).await?;
 for account in accounts.rows() {
     let account = account?;
     println!("{} {:?}", account.id, account.email);
 }
 ```
 
-This example generates `Account<'row>` with `id: i64` and
-`email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
-also works on manually declared structs decoded by field order.
+The optional response holds the buffer for a borrowed row. A struct with only
+owned fields returns `Result<Option<Self>, rowframe::Error>` directly. Use the
+`owned` flag on `#[query_row]` to generate `String` and `Vec<u8>` fields for
+text and bytes, so the result can outlive the response buffer.
+
+```ignore
+#[rowframe_query::query_row(
+    owned,
+    queries(by_id(id: i64) = file("db/queries/account_by_id.sql")),
+)]
+pub struct OwnedAccount;
+
+// In an async function:
+let account: Option<OwnedAccount> = OwnedAccount::by_id(&mut conn, 42).await?;
+```
+
+Zero rows return `None`. If execution yields a second row, the optional
+method returns `rowframe::Error::TooManyRows`, including for SQLite overrides.
 
 ## Connections
 

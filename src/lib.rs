@@ -7,7 +7,7 @@ mod executor;
 
 pub use executor::QueryExecutor;
 pub use rowframe;
-pub use rowframe::{Error, FromRow, Response, Row, RowSource, TypedResponse};
+pub use rowframe::{Error, FromRow, Response, Row, RowSource, SingleRow, TypedResponse};
 pub use rowframe_query_macros::{FromRow, query_row};
 
 #[doc(hidden)]

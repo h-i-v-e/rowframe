@@ -11,6 +11,7 @@ use syn::{
 mod kw {
     syn::custom_keyword!(dialect);
     syn::custom_keyword!(file);
+    syn::custom_keyword!(owned);
     syn::custom_keyword!(queries);
     syn::custom_keyword!(schema);
     syn::custom_keyword!(sqlite_queries);
@@ -18,6 +19,7 @@ mod kw {
 
 pub(crate) struct QueryRow {
     pub schema: LitStr,
+    pub owned: bool,
     pub queries: Punctuated<Query, Token![,]>,
     pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
 }
@@ -26,6 +28,7 @@ impl Parse for QueryRow {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut schema = None;
         let mut dialect = None;
+        let mut owned = None;
         let mut queries = None;
         let mut sqlite_queries = None;
         while !input.is_empty() {
@@ -45,6 +48,9 @@ impl Parse for QueryRow {
                     ));
                 }
                 set_once(&mut dialect, value, option.span, "dialect")?;
+            } else if option.peek(kw::owned) {
+                let option = input.parse::<kw::owned>()?;
+                set_once(&mut owned, (), option.span, "owned")?;
             } else if option.peek(kw::queries) {
                 let option = input.parse::<kw::queries>()?;
                 let content;
@@ -70,6 +76,7 @@ impl Parse for QueryRow {
             .ok_or_else(|| input.error("expected at least one query in `queries(...)`"))?;
         Ok(Self {
             schema: schema.unwrap_or_else(|| LitStr::new("db/schema.sql", Span::call_site())),
+            owned: owned.is_some(),
             queries,
             sqlite_queries: sqlite_queries.unwrap_or_default(),
         })

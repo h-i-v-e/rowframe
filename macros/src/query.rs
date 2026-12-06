@@ -5,7 +5,9 @@ use std::{
 
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
-use schema_conform::{Dialect, QueryTypeError, QueryTypeOptions, Schema, postgres::describe_query};
+use schema_conform::{
+    Dialect, QueryTypeError, QueryTypeOptions, RowBound, Schema, postgres::describe_query,
+};
 use syn::{
     Attribute, Error, ItemStruct, Lifetime, Meta, Result, Token, ext::IdentExt,
     punctuated::Punctuated,
@@ -75,7 +77,8 @@ pub(crate) fn expand(
             .get(&name)
             .map(|sql| sql.load(&manifest_dir))
             .transpose()?;
-        let columns = columns(query, &schema, &sql)?;
+        let (columns, row_bound) = describe(query, &schema, &sql, options.owned)?;
+        let borrows = columns.iter().any(|column| column.ty.borrows());
         if let Some(projection) = &mut projection {
             merge(projection, &columns, &sql)?;
         } else {
@@ -84,7 +87,14 @@ pub(crate) fn expand(
                 columns,
             });
         }
-        methods.push(method(query, &sql, sqlite.as_ref(), runtime));
+        methods.push(method(
+            query,
+            &sql,
+            sqlite.as_ref(),
+            runtime,
+            row_bound,
+            borrows,
+        ));
     }
 
     // The attribute parser guarantees at least one method and therefore a projection.
@@ -177,7 +187,12 @@ struct Column {
     nullable: bool,
 }
 
-fn columns(query: &Query, schema: &Schema, sql: &LoadedSql<'_>) -> Result<Vec<Column>> {
+fn describe(
+    query: &Query,
+    schema: &Schema,
+    sql: &LoadedSql<'_>,
+    owned: bool,
+) -> Result<(Vec<Column>, RowBound)> {
     let mut options = QueryTypeOptions::default();
     let mut params = BTreeSet::new();
     for (index, param) in query.params.iter().enumerate() {
@@ -219,7 +234,7 @@ fn columns(query: &Query, schema: &Schema, sql: &LoadedSql<'_>) -> Result<Vec<Co
     }
 
     let mut field_names = BTreeSet::new();
-    description.columns.into_iter().enumerate().map(|(index, column)| {
+    let columns = description.columns.into_iter().enumerate().map(|(index, column)| {
         let position = index + 1;
         let normalized = column.name.nfc().collect::<String>();
         let field = rust_field(&normalized, query.name.span()).ok_or_else(|| {
@@ -234,14 +249,15 @@ fn columns(query: &Query, schema: &Schema, sql: &LoadedSql<'_>) -> Result<Vec<Co
                 column.name
             )));
         }
-        let ty = RustType::from_column(&column.column_type).ok_or_else(|| {
+        let ty = RustType::from_column(&column.column_type, owned).ok_or_else(|| {
             sql.error(format!(
                 "result column {position} ({:?}) has unsupported PostgreSQL type {:?}; cast it to a type supported by rowframe-query (for example text)",
                 column.name, column.column_type
             ))
         })?;
         Ok(Column {name: column.name, field, ty, nullable: column.nullable })
-    }).collect()
+    }).collect::<Result<_>>()?;
+    Ok((columns, description.row_bound))
 }
 
 fn analysis_error(sql: &LoadedSql<'_>, error: QueryTypeError, options: &QueryTypeOptions) -> Error {
@@ -316,6 +332,8 @@ fn method(
     sql: &LoadedSql<'_>,
     sqlite: Option<&LoadedSql<'_>>,
     runtime: &TokenStream,
+    row_bound: RowBound,
+    borrows: bool,
 ) -> TokenStream {
     let name = &query.name;
     let sql = sql.query_tokens();
@@ -343,19 +361,32 @@ fn method(
     let connection = Ident::new(&connection_name, Span::mixed_site());
     let lifetime = Lifetime::new("'__rowframe_conn", Span::mixed_site());
     let executor = Ident::new("__RowframeQueryExecutor", Span::mixed_site());
+    let response_type = quote!(#executor::Response<#lifetime>);
+    let (result, convert) = match (row_bound, borrows) {
+        (RowBound::AtMostOne, true) => (
+            quote!(::core::option::Option<#runtime::rowframe::SingleRow<#response_type, Self>>),
+            quote!(response.into_single_row()),
+        ),
+        (RowBound::AtMostOne, false) => (
+            quote!(::core::option::Option<Self>),
+            quote!(response.into_optional()),
+        ),
+        _ => (
+            quote!(#runtime::rowframe::TypedResponse<#response_type, Self>),
+            quote!(::core::result::Result::Ok(response)),
+        ),
+    };
 
     quote! {
         pub async fn #name<#lifetime, #executor: #runtime::QueryExecutor>(
             #connection: &#lifetime mut #executor,
             #(#args),*
-        ) -> ::core::result::Result<
-            #runtime::rowframe::TypedResponse<#executor::Response<#lifetime>, Self>,
-            #runtime::rowframe::Error,
-        > {
+        ) -> ::core::result::Result<#result, #runtime::rowframe::Error> {
             let response = #runtime::QueryExecutor::execute(
                 #connection, #sql, #sqlite, [#(&#values),*],
             ).await?;
-            ::core::result::Result::Ok(#runtime::rowframe::TypedResponse::new(response))
+            let response = #runtime::rowframe::TypedResponse::<_, Self>::new(response);
+            #convert
         }
     }
 }

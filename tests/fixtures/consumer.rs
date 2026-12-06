@@ -1,4 +1,4 @@
-use rowframe_query::query_row;
+use rowframe_query::{Error, QueryExecutor, SingleRow, query_row};
 
 #[query_row(queries(
     all = "SELECT id, email, display_name FROM account ORDER BY id",
@@ -8,6 +8,19 @@ pub struct Account;
 
 pub fn field_types(account: Account<'_>) -> (i64, &str, Option<&str>) {
     (account.id, account.email, account.display_name)
+}
+
+pub async fn lookup<C: QueryExecutor>(
+    db: &mut C,
+) -> Result<Option<SingleRow<C::Response<'_>, Account<'static>>>, Error> {
+    Account::by_id(db, 42).await
+}
+
+#[query_row(queries(by_id(id: i64) = "SELECT id FROM account WHERE id = $1"))]
+pub struct AccountId;
+
+pub async fn lookup_id<C: QueryExecutor>(db: &mut C) -> Result<Option<AccountId>, Error> {
+    AccountId::by_id(db, 42).await
 }
 
 #[query_row(queries(

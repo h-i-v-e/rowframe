@@ -13,6 +13,9 @@ mod input;
 mod query;
 
 /// Generate a typed record and its query methods from PostgreSQL projections.
+///
+/// Methods inferred to return at most one row return an optional record or a
+/// borrowing row handle. Use `owned` to generate `String` and `Vec<u8>` fields.
 #[proc_macro_attribute]
 pub fn query_row(attr: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attr as input::QueryRow);

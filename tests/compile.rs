@@ -69,6 +69,16 @@ fn default_schema_and_file_query_changes_are_rechecked() {
             && diagnostic.contains("Option<&str>"),
         "expected an inferred type error for the changed default schema: {diagnostic}"
     );
+
+    fs::write(&schema, SCHEMA.replace("PRIMARY KEY", "NOT NULL")).unwrap();
+    let without_key = check(root);
+    let diagnostic = String::from_utf8_lossy(&without_key.stderr);
+    assert!(
+        !without_key.status.success()
+            && diagnostic.contains("mismatched types")
+            && diagnostic.contains("TypedResponse"),
+        "expected the lookup to lose its optional result after removing the key: {diagnostic}"
+    );
 }
 
 fn check(root: &Path) -> Output {

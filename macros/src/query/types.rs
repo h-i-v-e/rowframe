@@ -12,12 +12,14 @@ pub(super) enum RustType {
     F64,
     Bool,
     Text,
+    OwnedText,
     Bytes,
+    OwnedBytes,
     Uuid,
 }
 
 impl RustType {
-    pub(super) fn from_column(ty: &ColumnType) -> Option<Self> {
+    pub(super) fn from_column(ty: &ColumnType, owned: bool) -> Option<Self> {
         Some(match ty {
             ColumnType::Integer(IntegerWidth::Small) => Self::I16,
             ColumnType::Integer(IntegerWidth::Regular) => Self::I32,
@@ -25,8 +27,20 @@ impl RustType {
             ColumnType::Boolean => Self::Bool,
             ColumnType::Real => Self::F32,
             ColumnType::Double => Self::F64,
-            ColumnType::Text | ColumnType::Character(_) | ColumnType::Varchar(_) => Self::Text,
-            ColumnType::Bytes => Self::Bytes,
+            ColumnType::Text | ColumnType::Character(_) | ColumnType::Varchar(_) => {
+                if owned {
+                    Self::OwnedText
+                } else {
+                    Self::Text
+                }
+            }
+            ColumnType::Bytes => {
+                if owned {
+                    Self::OwnedBytes
+                } else {
+                    Self::Bytes
+                }
+            }
             ColumnType::Uuid => Self::Uuid,
             _ => return None,
         })
@@ -41,7 +55,9 @@ impl RustType {
             Self::F64 => "f64",
             Self::Bool => "bool",
             Self::Text => "&str",
+            Self::OwnedText => "String",
             Self::Bytes => "&[u8]",
+            Self::OwnedBytes => "Vec<u8>",
             Self::Uuid => "u128",
         }
     }
@@ -53,7 +69,9 @@ impl RustType {
     pub(super) fn tokens(self, row: &Lifetime) -> TokenStream {
         match self {
             Self::Text => quote!(&#row ::core::primitive::str),
+            Self::OwnedText => quote!(::std::string::String),
             Self::Bytes => quote!(&#row [::core::primitive::u8]),
+            Self::OwnedBytes => quote!(::std::vec::Vec<::core::primitive::u8>),
             primitive => {
                 let name = Ident::new(primitive.name(), Span::mixed_site());
                 quote!(::core::primitive::#name)
