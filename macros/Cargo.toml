@@ -1,0 +1,16 @@
+[package]
+name = "rowframe-query-macros"
+version = "0.1.0"
+edition = "2024"
+description = "Compile-time SQL projections and row decoders for rowframe-query"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro-crate = "3"
+proc-macro2 = "1"
+quote = "1"
+schema_conform = { path = "../../schema_conform", default-features = false, features = ["postgres", "query-analysis"] }
+syn = { version = "2", features = ["full"] }
+unicode-normalization = "0.1"

@@ -1,0 +1,22 @@
+[package]
+name = "rowframe-query"
+version = "0.1.0"
+edition = "2024"
+description = "Schema-checked async queries and derived row decoders for rowframe"
+
+[workspace]
+members = ["macros"]
+resolver = "3"
+
+[features]
+postgres-async-tls = ["rowframe/postgres-async-tls"]
+postgres-deadpool = ["rowframe/postgres-deadpool"]
+sqlite-test = ["rowframe/sqlite"]
+
+[dependencies]
+rowframe = { path = "../rowframe", default-features = false, features = ["postgres-async"] }
+rowframe-query-macros = { path = "macros" }
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "io-util", "time", "net"] }

@@ -1,0 +1,45 @@
+//! Compile-time SQL projections and row decoders for `rowframe-query`.
+
+#![forbid(unsafe_code)]
+
+use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::{Ident, Span, TokenStream as Tokens};
+use quote::quote;
+use syn::{DeriveInput, ItemStruct, parse_macro_input};
+
+mod derive;
+mod input;
+mod query;
+
+/// Generate a typed record and its query methods from PostgreSQL projections.
+#[proc_macro_attribute]
+pub fn query_row(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let options = parse_macro_input!(attr as input::QueryRow);
+    let item = parse_macro_input!(item as ItemStruct);
+    runtime(item.ident.span())
+        .and_then(|runtime| query::expand(&options, &item, &runtime))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Decode a struct in its declared field order using the underlying row fields.
+#[proc_macro_derive(FromRow)]
+pub fn from_row(item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as DeriveInput);
+    runtime(item.ident.span())
+        .and_then(|runtime| derive::expand(&item, &runtime))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn runtime(span: Span) -> syn::Result<Tokens> {
+    match crate_name("rowframe-query") {
+        Ok(FoundCrate::Itself) => Ok(quote!(::rowframe_query)),
+        Ok(FoundCrate::Name(name)) => {
+            let name = Ident::new_raw(&name, Span::call_site());
+            Ok(quote!(::#name))
+        }
+        Err(error) => Err(syn::Error::new(span, error)),
+    }
+}

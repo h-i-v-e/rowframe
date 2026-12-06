@@ -1,0 +1,232 @@
+use std::{fs, path::Path};
+
+use proc_macro2::{Span, TokenStream};
+use quote::quote;
+use syn::{
+    Error, Ident, LitStr, Result, Token, Type, parenthesized,
+    parse::{Parse, ParseStream},
+    punctuated::Punctuated,
+};
+
+mod kw {
+    syn::custom_keyword!(dialect);
+    syn::custom_keyword!(file);
+    syn::custom_keyword!(queries);
+    syn::custom_keyword!(schema);
+    syn::custom_keyword!(sqlite_queries);
+}
+
+pub(crate) struct QueryRow {
+    pub schema: LitStr,
+    pub queries: Punctuated<Query, Token![,]>,
+    pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
+}
+
+impl Parse for QueryRow {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let mut schema = None;
+        let mut dialect = None;
+        let mut queries = None;
+        let mut sqlite_queries = None;
+        while !input.is_empty() {
+            let option = input.lookahead1();
+            if option.peek(kw::schema) {
+                let option = input.parse::<kw::schema>()?;
+                input.parse::<Token![=]>()?;
+                set_once(&mut schema, input.parse()?, option.span, "schema")?;
+            } else if option.peek(kw::dialect) {
+                let option = input.parse::<kw::dialect>()?;
+                input.parse::<Token![=]>()?;
+                let value = input.parse::<LitStr>()?;
+                if value.value() != "postgres" {
+                    return Err(Error::new(
+                        value.span(),
+                        "query analysis requires `postgres`",
+                    ));
+                }
+                set_once(&mut dialect, value, option.span, "dialect")?;
+            } else if option.peek(kw::queries) {
+                let option = input.parse::<kw::queries>()?;
+                let content;
+                parenthesized!(content in input);
+                let value = content.parse_terminated(Query::parse, Token![,])?;
+                set_once(&mut queries, value, option.span, "queries")?;
+            } else if option.peek(kw::sqlite_queries) {
+                let option = input.parse::<kw::sqlite_queries>()?;
+                let content;
+                parenthesized!(content in input);
+                let value = content.parse_terminated(SqliteQuery::parse, Token![,])?;
+                set_once(&mut sqlite_queries, value, option.span, "sqlite_queries")?;
+            } else {
+                return Err(option.error());
+            }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+
+        let queries = queries
+            .filter(|queries| !queries.is_empty())
+            .ok_or_else(|| input.error("expected at least one query in `queries(...)`"))?;
+        Ok(Self {
+            schema: schema.unwrap_or_else(|| LitStr::new("db/schema.sql", Span::call_site())),
+            queries,
+            sqlite_queries: sqlite_queries.unwrap_or_default(),
+        })
+    }
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, option: &str) -> Result<()> {
+    if slot.is_some() {
+        return Err(Error::new(span, format!("duplicate `{option}` option")));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+pub(crate) struct Query {
+    pub name: Ident,
+    pub params: Punctuated<Param, Token![,]>,
+    pub sql: Sql,
+}
+
+impl Parse for Query {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let name = input.parse()?;
+        let params = if input.peek(syn::token::Paren) {
+            let content;
+            parenthesized!(content in input);
+            content.parse_terminated(Param::parse, Token![,])?
+        } else {
+            Punctuated::new()
+        };
+        input.parse::<Token![=]>()?;
+        let sql = input.parse()?;
+        Ok(Self { name, params, sql })
+    }
+}
+
+pub(crate) struct Param {
+    pub name: Ident,
+    pub ty: Type,
+}
+
+impl Parse for Param {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let name = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let ty = input.parse()?;
+        Ok(Self { name, ty })
+    }
+}
+
+pub(crate) struct SqliteQuery {
+    pub name: Ident,
+    pub sql: Sql,
+}
+
+impl Parse for SqliteQuery {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let name = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let sql = input.parse()?;
+        Ok(Self { name, sql })
+    }
+}
+
+pub(crate) enum Sql {
+    Inline(LitStr),
+    File(LitStr),
+}
+
+impl Parse for Sql {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let value = input.lookahead1();
+        if value.peek(LitStr) {
+            Ok(Self::Inline(input.parse()?))
+        } else if value.peek(kw::file) {
+            input.parse::<kw::file>()?;
+            let content;
+            parenthesized!(content in input);
+            let path = content.parse()?;
+            if !content.is_empty() {
+                return Err(content.error("expected exactly one SQL file path"));
+            }
+            Ok(Self::File(path))
+        } else {
+            Err(value.error())
+        }
+    }
+}
+
+pub(crate) struct LoadedSql<'a> {
+    origin: &'a LitStr,
+    include: Option<LitStr>,
+    pub text: String,
+}
+
+impl Sql {
+    pub fn load(&self, root: &Path) -> Result<LoadedSql<'_>> {
+        let sql = match self {
+            Self::Inline(origin) => LoadedSql {
+                origin,
+                include: None,
+                text: origin.value(),
+            },
+            Self::File(path) => LoadedSql::file(path, root)?,
+        };
+        if sql.text.trim().is_empty() || sql.text.contains('\0') {
+            return Err(sql.error("expected nonempty SQL without NUL bytes"));
+        }
+        Ok(sql)
+    }
+}
+
+impl<'a> LoadedSql<'a> {
+    pub fn file(origin: &'a LitStr, root: &Path) -> Result<Self> {
+        let path = origin.value();
+        let full_path = root.join(&path);
+        let text = fs::read_to_string(&full_path).map_err(|error| {
+            Error::new(
+                origin.span(),
+                format!("could not read SQL file {}: {error}", full_path.display()),
+            )
+        })?;
+        let include = full_path.to_str().ok_or_else(|| {
+            Error::new(origin.span(), "the full SQL file path must be valid UTF-8")
+        })?;
+        Ok(Self {
+            origin,
+            include: Some(LitStr::new(include, origin.span())),
+            text,
+        })
+    }
+
+    pub fn error(&self, message: impl std::fmt::Display) -> Error {
+        let message = if self.include.is_some() {
+            format!("{}: {message}", self.origin.value())
+        } else {
+            message.to_string()
+        };
+        Error::new(self.origin.span(), message)
+    }
+
+    pub fn tracking(&self) -> TokenStream {
+        self.include.as_ref().map_or_else(TokenStream::new, |path| {
+            quote!(
+                const _: &::core::primitive::str = ::core::include_str!(#path);
+            )
+        })
+    }
+
+    pub fn query_tokens(&self) -> TokenStream {
+        if self.include.is_none() {
+            let literal = self.origin;
+            return quote!(#literal);
+        }
+        let tracking = self.tracking();
+        // Execute the same bytes that were checked, even if an edit races this build.
+        let literal = LitStr::new(&self.text, self.origin.span());
+        quote!({ #tracking #literal })
+    }
+}
