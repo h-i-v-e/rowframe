@@ -42,6 +42,9 @@ pub struct QueryDescription {
     pub columns: Vec<DescribedColumn>,
     /// Distinct placeholders used by the statement, such as `$1`.
     pub parameters: Vec<String>,
+    /// Inferred or hinted types, keyed by the placeholder spelling.
+    /// Placeholders used only in skipped clauses may have no entry.
+    pub parameter_types: BTreeMap<String, ColumnType>,
     /// A conservative upper bound on the number of returned rows.
     pub row_bound: RowBound,
 }
@@ -184,11 +187,20 @@ pub(crate) fn describe_postgres(
         &statements,
         &placeholders,
     );
+    let analyzed_parameters = analyzer.parameters.into_inner();
     let mut parameters: BTreeSet<_> = placeholders.into_values().collect();
-    parameters.extend(analyzer.parameters.into_inner().into_keys());
+    for name in analyzed_parameters.keys() {
+        if !parameters.contains(name) {
+            parameters.insert(name.clone());
+        }
+    }
     Ok(QueryDescription {
         columns,
         parameters: parameters.into_iter().collect(),
+        parameter_types: analyzed_parameters
+            .into_iter()
+            .filter_map(|(name, ty)| ty.map(|ty| (name, ty)))
+            .collect(),
         row_bound,
     })
 }

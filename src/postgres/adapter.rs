@@ -29,8 +29,9 @@ pub fn infer_columns_with_options(
     query::infer_postgres(schema, sql, options)
 }
 
-/// Describe a PostgreSQL statement's output columns, parameters, and row bound.
+/// Describe a PostgreSQL statement's output columns, bind slots, and row bound.
 ///
+/// The description includes each bind slot type resolved during analysis.
 /// Column nullability is conservative. As with [`infer_columns_with_options`],
 /// computed expressions require aliases and analysis uses the supplied schema
 /// without connecting to PostgreSQL.

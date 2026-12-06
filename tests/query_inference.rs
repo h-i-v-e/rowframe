@@ -78,13 +78,23 @@ fn postgres_description_preserves_types_nullability_and_used_parameters() {
                '$9' AS quoted, $$ $8 $$ AS dollar_quoted,
                1 AS constant, NULL AS absent, e.id IS NOT NULL AS matched
         FROM query_account AS a LEFT JOIN query_event AS e ON e.id = a.id
-        WHERE a.id = $2 AND $1 IS NOT NULL /* $6 */
+        WHERE a.id = $2 AND $1 IS NOT NULL AND $5::uuid IS NULL /* $6 */
         ",
         &options,
     )
     .unwrap();
 
-    assert_eq!(description.parameters, ["$1", "$2", "$3"]);
+    assert_eq!(description.parameters, ["$1", "$2", "$3", "$5"]);
+    assert_eq!(
+        description.parameter_types,
+        [
+            ("$1".into(), BIG),
+            ("$2".into(), BIG),
+            ("$3".into(), BIG),
+            ("$5".into(), ColumnType::Uuid),
+        ]
+        .into(),
+    );
     assert_eq!(
         description
             .columns
@@ -107,6 +117,51 @@ fn postgres_description_preserves_types_nullability_and_used_parameters() {
             ("matched", &ColumnType::Boolean, false),
         ]
     );
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_resolves_reused_slots_in_nullable_predicates() {
+    let description = postgres::describe_query(
+        &schema(),
+        "SELECT id, $2 AS input FROM query_event
+         WHERE id = $1 AND ($2 IS NULL OR detail IS NOT DISTINCT FROM $2)",
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(description.parameters, ["$1", "$2"]);
+    assert_eq!(
+        description.parameter_types,
+        [("$1".into(), BIG), ("$2".into(), ColumnType::Text)].into(),
+    );
+    assert_eq!(description.row_bound, RowBound::AtMostOne);
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_resolves_slots_in_returning_statements() {
+    let schema = schema();
+    for sql in [
+        "INSERT INTO query_event (id, score, detail) VALUES ($1, $2, $3)
+         RETURNING id, score, $3 AS input",
+        "UPDATE query_event SET score = $2, detail = $3 WHERE id = $1
+         RETURNING id, score, $3 AS input",
+    ] {
+        let description = postgres::describe_query(&schema, sql, &QueryTypeOptions::default())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(description.parameters, ["$1", "$2", "$3"]);
+        assert_eq!(
+            description.parameter_types,
+            [
+                ("$1".into(), BIG),
+                ("$2".into(), SMALL),
+                ("$3".into(), ColumnType::Text),
+            ]
+            .into(),
+        );
+        assert_eq!(description.row_bound, RowBound::Unknown);
+    }
 }
 
 #[test]
@@ -358,16 +413,27 @@ fn postgres_description_is_conservative_for_grouping_sets_and_recursion() {
 #[test]
 #[cfg(feature = "postgres")]
 fn postgres_description_collects_placeholders_in_named_window_frames() {
+    let options = QueryTypeOptions {
+        parameter_types: [("$2".into(), BIG)].into(),
+        ..QueryTypeOptions::default()
+    };
     let description = postgres::describe_query(
         &schema(),
         "
         SELECT count(*) OVER recent AS total FROM query_account
-        WINDOW recent AS (ORDER BY id ROWS BETWEEN $1 PRECEDING AND CURRENT ROW)
+        WHERE id = $1
+        WINDOW recent AS (ORDER BY id ROWS BETWEEN $1 PRECEDING AND $2 FOLLOWING)
+        LIMIT $3
         ",
-        &QueryTypeOptions::default(),
+        &options,
     )
     .unwrap();
-    assert_eq!(description.parameters, ["$1"]);
+    assert_eq!(description.parameters, ["$1", "$2", "$3"]);
+    assert_eq!(
+        description.parameter_types,
+        [("$1".into(), BIG), ("$3".into(), BIG)].into(),
+    );
+    assert_eq!(description.row_bound, RowBound::Unknown);
 }
 
 #[test]
