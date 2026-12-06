@@ -21,6 +21,7 @@ mod field;
 mod param_type;
 #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
 mod postgres;
+mod projection;
 mod rows;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -37,6 +38,7 @@ pub use postgres::{
     AsyncPostgresConnection, AsyncPostgresStatement, PooledPostgresConnection,
     PooledPostgresStatement, PostgresTransactionStatus,
 };
+pub use projection::{FromRow, RowSource, SingleRow, TypedResponse, TypedRows};
 pub use rows::{Fields, Response, Row, Rows};
 
 #[cfg(not(any(

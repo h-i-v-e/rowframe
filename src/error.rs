@@ -35,6 +35,8 @@ pub enum Error {
         expected: usize,
         actual: usize,
     },
+    /// A query that expected zero or one row returned multiple rows.
+    TooManyRows,
     ParameterCount {
         expected: usize,
         actual: usize,
@@ -87,6 +89,7 @@ impl fmt::Display for Error {
                     "expected {expected} bytes in result column {column}, got {actual}"
                 )
             }
+            Self::TooManyRows => out.write_str("expected at most one result row"),
             Self::ParameterCount { expected, actual } => {
                 write!(out, "expected {expected} parameters, got {actual}")
             }

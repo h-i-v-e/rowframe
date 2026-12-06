@@ -2,7 +2,7 @@ use std::mem;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{Error, Response, ResultLayout, Rows};
+use crate::{Error, Response, ResultLayout, RowSource, Rows};
 
 /// A shared cache of receive buffers for pooled PostgreSQL connections.
 ///
@@ -143,6 +143,12 @@ impl<'schema> PooledResponse<'schema> {
     /// Iterates over the rows in response order.
     pub fn rows(&self) -> Rows<'_> {
         Response::new(&self.lease.buffer[self.range.clone()], self.layout).rows()
+    }
+}
+
+impl RowSource for PooledResponse<'_> {
+    fn rows(&self) -> Rows<'_> {
+        PooledResponse::rows(self)
     }
 }
 

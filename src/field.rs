@@ -4,7 +4,7 @@ use crate::{Error, PostgresFormat};
 
 /// A nullable field borrowed from a response.
 ///
-/// Use `TryInto` to decode an owned primitive or borrow UTF-8 text or raw bytes.
+/// Use `TryInto` to decode a value or borrow UTF-8 text or raw bytes.
 /// A plain target returns [`Error::NullField`] for SQL NULL. An `Option<T>`
 /// target returns `None` for NULL and decodes other values as `T`.
 ///
@@ -22,6 +22,7 @@ use crate::{Error, PostgresFormat};
 /// - `u128` for binary or canonical text UUIDs
 /// - `char` for one UTF-8 scalar, `&str` for UTF-8, and `&[u8]` or
 ///   `&[u8; N]` for the original wire bytes
+/// - `String` for owned UTF-8 text and `Vec<u8>` for owned wire bytes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field<'a> {
     value: Option<&'a [u8]>,
@@ -116,6 +117,22 @@ impl<'a> TryFrom<Field<'a>> for &'a str {
 
     fn try_from(field: Field<'a>) -> Result<Self, Self::Error> {
         str::from_utf8(field.required()?).map_err(|_| Error::DecodeField { target: "&str" })
+    }
+}
+
+impl TryFrom<Field<'_>> for String {
+    type Error = Error;
+
+    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+        <&str>::try_from(field).map(str::to_owned)
+    }
+}
+
+impl TryFrom<Field<'_>> for Vec<u8> {
+    type Error = Error;
+
+    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+        <&[u8]>::try_from(field).map(<[u8]>::to_vec)
     }
 }
 
