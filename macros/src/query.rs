@@ -6,7 +6,8 @@ use std::{
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use schema_conform::{
-    Dialect, QueryTypeError, QueryTypeOptions, RowBound, Schema, postgres::describe_query,
+    DescribedColumn, Dialect, QueryDescription, QueryTypeError, QueryTypeOptions, RowBound, Schema,
+    postgres::describe_query,
 };
 use syn::{
     Attribute, Error, ItemStruct, Lifetime, Meta, Result, Token, ext::IdentExt,
@@ -14,10 +15,13 @@ use syn::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-use crate::input::{LoadedSql, Query, QueryRow};
+use crate::{
+    input::{LoadedSql, Query, QueryRow},
+    named::{self, NamedSql},
+};
 
 mod types;
-use types::{RustType, postgres_param_type};
+use types::{RustType, named_param_type, postgres_param_type};
 
 pub(crate) fn expand(
     options: &QueryRow,
@@ -77,7 +81,9 @@ pub(crate) fn expand(
             .get(&name)
             .map(|sql| sql.load(&manifest_dir))
             .transpose()?;
-        let (columns, row_bound) = describe(query, &schema, &sql, options.owned)?;
+        let (description, execution) =
+            prepare_query(query, &schema, &sql, sqlite.as_ref(), runtime)?;
+        let columns = describe_columns(query, &sql, description.columns, options.owned)?;
         let borrows = columns.iter().any(|column| column.ty.borrows());
         if let Some(projection) = &mut projection {
             merge(projection, &columns, &sql)?;
@@ -89,10 +95,9 @@ pub(crate) fn expand(
         }
         methods.push(method(
             query,
-            &sql,
-            sqlite.as_ref(),
+            &execution,
             runtime,
-            row_bound,
+            description.row_bound,
             borrows,
         ));
     }
@@ -187,12 +192,56 @@ struct Column {
     nullable: bool,
 }
 
-fn describe(
+struct Execution {
+    postgres: TokenStream,
+    sqlite: Option<TokenStream>,
+    bindings: TokenStream,
+}
+
+fn prepare_query(
     query: &Query,
     schema: &Schema,
     sql: &LoadedSql<'_>,
-    owned: bool,
-) -> Result<(Vec<Column>, RowBound)> {
+    sqlite: Option<&LoadedSql<'_>>,
+    runtime: &TokenStream,
+) -> Result<(QueryDescription, Execution)> {
+    let Some(named) = named::rewrite(&sql.text).map_err(|error| sql.error(error))? else {
+        let description = describe_positional(query, schema, sql)?;
+        let values = query.params.iter().map(|param| &param.name);
+        return Ok((
+            description,
+            Execution {
+                postgres: sql.query_tokens(),
+                sqlite: sqlite.map(LoadedSql::query_tokens),
+                bindings: quote!(#(&#values),*),
+            },
+        ));
+    };
+
+    let (description, bindings) = describe_named(query, schema, sql, &named, runtime)?;
+    let sqlite = if let Some(sqlite) = sqlite {
+        let rewritten = named
+            .rewrite_sqlite(&sqlite.text)
+            .map_err(|error| sqlite.error(error))?;
+        sqlite.rewritten_query_tokens(&rewritten)
+    } else {
+        sql.rewritten_query_tokens(&named.sqlite)
+    };
+    Ok((
+        description,
+        Execution {
+            postgres: sql.rewritten_query_tokens(&named.postgres),
+            sqlite: Some(sqlite),
+            bindings,
+        },
+    ))
+}
+
+fn describe_positional(
+    query: &Query,
+    schema: &Schema,
+    sql: &LoadedSql<'_>,
+) -> Result<QueryDescription> {
     let mut options = QueryTypeOptions::default();
     let mut params = BTreeSet::new();
     for (index, param) in query.params.iter().enumerate() {
@@ -229,12 +278,75 @@ fn describe(
             )));
         }
     }
-    if description.columns.is_empty() {
+    Ok(description)
+}
+
+fn describe_named(
+    query: &Query,
+    schema: &Schema,
+    sql: &LoadedSql<'_>,
+    named: &NamedSql,
+    runtime: &TokenStream,
+) -> Result<(QueryDescription, TokenStream)> {
+    let Some(param) = query.params.first().filter(|_| query.params.len() == 1) else {
+        return Err(Error::new(
+            query.name.span(),
+            "a query with named SQL parameters requires exactly one Rust argument containing the named fields",
+        ));
+    };
+    let argument = &param.name;
+    let mut options = QueryTypeOptions::default();
+    let inferred = describe_query(schema, &named.postgres, &options)
+        .map_err(|error| named_analysis_error(sql, named, error))?
+        .parameter_types;
+    let mut bindings = TokenStream::new();
+    for (index, name) in named.names.iter().enumerate() {
+        let slot = format!("${}", index + 1);
+        let ty = inferred
+            .get(&slot)
+            .ok_or_else(|| unresolved_named_parameter(sql, named, name))?;
+        let (ty, marker) = named_param_type(ty).ok_or_else(|| {
+            named_error_at_parameter(
+                sql,
+                named,
+                name,
+                format_args!(
+                    "named SQL parameter `:{name}` has unsupported PostgreSQL type {ty:?}. Add an explicit SQL cast to a supported bind type"
+                ),
+            )
+        })?;
+        let field = rust_field(name, argument.span()).ok_or_else(|| {
+            named_error_at_parameter(
+                sql,
+                named,
+                name,
+                format_args!("named SQL parameter `:{name}` is not a valid Rust field name"),
+            )
+        })?;
+        options.parameter_types.insert(slot, ty);
+        bindings.extend(quote!(
+            #runtime::__private::bind_named::<#runtime::__private::#marker, _>(&#argument.#field),
+        ));
+    }
+    // PostgreSQL receives rowframe's wire types in the Parse message. Use those
+    // exact types for result inference and the proof of the row bound.
+    let description = describe_query(schema, &named.postgres, &options)
+        .map_err(|error| named_analysis_error(sql, named, error))?;
+    Ok((description, bindings))
+}
+
+fn describe_columns(
+    query: &Query,
+    sql: &LoadedSql<'_>,
+    description: Vec<DescribedColumn>,
+    owned: bool,
+) -> Result<Vec<Column>> {
+    if description.is_empty() {
         return Err(sql.error("expected a query that returns columns"));
     }
 
     let mut field_names = BTreeSet::new();
-    let columns = description.columns.into_iter().enumerate().map(|(index, column)| {
+    description.into_iter().enumerate().map(|(index, column)| {
         let position = index + 1;
         let normalized = column.name.nfc().collect::<String>();
         let field = rust_field(&normalized, query.name.span()).ok_or_else(|| {
@@ -256,8 +368,7 @@ fn describe(
             ))
         })?;
         Ok(Column {name: column.name, field, ty, nullable: column.nullable })
-    }).collect::<Result<_>>()?;
-    Ok((columns, description.row_bound))
+    }).collect()
 }
 
 fn analysis_error(sql: &LoadedSql<'_>, error: QueryTypeError, options: &QueryTypeOptions) -> Error {
@@ -274,6 +385,87 @@ fn analysis_error(sql: &LoadedSql<'_>, error: QueryTypeError, options: &QueryTyp
             undeclared_parameter(sql, name, options.parameter_types.len())
         }
         _ => sql.error(error),
+    }
+}
+
+fn named_analysis_error(sql: &LoadedSql<'_>, named: &NamedSql, error: QueryTypeError) -> Error {
+    match &error {
+        QueryTypeError::MissingColumnAlias {
+            span: Some(span), ..
+        } => {
+            let (line, column) = named.original_location(span.start_line, span.start_column);
+            sql.error(format_args!("{error} at SQL line {line}, column {column}"))
+        }
+        QueryTypeError::UnresolvedParameter { name } => {
+            let field = name
+                .strip_prefix('$')
+                .and_then(|slot| slot.parse::<usize>().ok())
+                .and_then(|slot| slot.checked_sub(1))
+                .and_then(|index| named.names.get(index));
+            match field {
+                Some(field) => unresolved_named_parameter(sql, named, field),
+                None => sql.error(error),
+            }
+        }
+        QueryTypeError::Parse(_) => {
+            let message = error.to_string();
+            // sqlparser reports these positions in the display text.
+            let position = message
+                .rsplit_once(" at Line: ")
+                .and_then(|(message, loc)| {
+                    let (line, column) = loc.split_once(", Column: ")?;
+                    Some((message, line.parse().ok()?, column.parse().ok()?))
+                });
+            if let Some((message, line, column)) = position {
+                let (line, column) = named.original_location(line, column);
+                sql.error(format_args!(
+                    "{message} at SQL line {line}, column {column}"
+                ))
+            } else {
+                sql.error(message)
+            }
+        }
+        _ if needs_named_operand_cast(&error) => sql.error(format_args!(
+            "{error}. Add explicit SQL casts for any ambiguous named operands"
+        )),
+        _ => sql.error(error),
+    }
+}
+
+fn needs_named_operand_cast(error: &QueryTypeError) -> bool {
+    match error {
+        QueryTypeError::AmbiguousFunction { .. } => true,
+        QueryTypeError::TypeMismatch { message } => {
+            message.starts_with("ambiguous PostgreSQL operator ")
+                || message.starts_with("cannot resolve polymorphic arguments to ")
+        }
+        _ => false,
+    }
+}
+
+fn unresolved_named_parameter(sql: &LoadedSql<'_>, named: &NamedSql, name: &str) -> Error {
+    named_error_at_parameter(
+        sql,
+        named,
+        name,
+        format_args!(
+            "cannot infer the PostgreSQL type of named SQL parameter `:{name}`. Add an explicit SQL cast to a supported bind type"
+        ),
+    )
+}
+
+fn named_error_at_parameter(
+    sql: &LoadedSql<'_>,
+    named: &NamedSql,
+    name: &str,
+    message: std::fmt::Arguments<'_>,
+) -> Error {
+    if let Some((line, column)) = named.location(name) {
+        sql.error(format_args!(
+            "{message} at SQL line {line}, column {column}"
+        ))
+    } else {
+        sql.error(message)
     }
 }
 
@@ -329,27 +521,23 @@ fn merge(projection: &mut Projection, columns: &[Column], sql: &LoadedSql<'_>) -
 
 fn method(
     query: &Query,
-    sql: &LoadedSql<'_>,
-    sqlite: Option<&LoadedSql<'_>>,
+    execution: &Execution,
     runtime: &TokenStream,
     row_bound: RowBound,
     borrows: bool,
 ) -> TokenStream {
     let name = &query.name;
-    let sql = sql.query_tokens();
-    let sqlite = sqlite.map_or_else(
+    let sql = &execution.postgres;
+    let bindings = &execution.bindings;
+    let sqlite = execution.sqlite.as_ref().map_or_else(
         || quote!(::core::option::Option::None),
-        |sqlite| {
-            let sqlite = sqlite.query_tokens();
-            quote!(::core::option::Option::Some(#sqlite))
-        },
+        |sqlite| quote!(::core::option::Option::Some(#sqlite)),
     );
     let args = query.params.iter().map(|param| {
         let name = &param.name;
         let ty = &param.ty;
         quote!(#name: #ty)
     });
-    let values = query.params.iter().map(|param| &param.name);
     let mut connection_name = "__rowframe_connection".to_owned();
     while query
         .params
@@ -383,7 +571,7 @@ fn method(
             #(#args),*
         ) -> ::core::result::Result<#result, #runtime::rowframe::Error> {
             let response = #runtime::QueryExecutor::execute(
-                #connection, #sql, #sqlite, [#(&#values),*],
+                #connection, #sql, #sqlite, [#bindings],
             ).await?;
             let response = #runtime::rowframe::TypedResponse::<_, Self>::new(response);
             #convert

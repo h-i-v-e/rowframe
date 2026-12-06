@@ -16,11 +16,25 @@ pub async fn lookup<C: QueryExecutor>(
     Account::by_id(db, 42).await
 }
 
-#[query_row(queries(by_id(id: i64) = "SELECT id FROM account WHERE id = $1"))]
+pub struct NamedLookup {
+    pub id: i64,
+}
+
+#[query_row(queries(
+    by_id(id: i64) = "SELECT id FROM account WHERE id = $1",
+    named_by_id(args: &NamedLookup) = file("db/named_by_id.sql"),
+))]
 pub struct AccountId;
 
 pub async fn lookup_id<C: QueryExecutor>(db: &mut C) -> Result<Option<AccountId>, Error> {
     AccountId::by_id(db, 42).await
+}
+
+pub async fn lookup_named_id<C: QueryExecutor>(
+    db: &mut C,
+    args: &NamedLookup,
+) -> Result<Option<AccountId>, Error> {
+    AccountId::named_by_id(db, args).await
 }
 
 #[query_row(queries(

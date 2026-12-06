@@ -95,6 +95,26 @@ pub(super) fn postgres_param_type(ty: &Type) -> Option<ColumnType> {
     }
 }
 
+pub(super) fn named_param_type(ty: &ColumnType) -> Option<(ColumnType, Ident)> {
+    use ColumnType::{Boolean, Bytes, Double, Integer, Real, Text, Varchar};
+    use IntegerWidth::{Big, Regular, Small};
+
+    let (ty, marker) = match ty {
+        Boolean => (Boolean, "Boolean"),
+        Integer(Small) => (Integer(Small), "SmallInt"),
+        Integer(Regular) => (Integer(Regular), "Integer"),
+        Integer(Big) => (Integer(Big), "BigInt"),
+        Real => (Real, "Real"),
+        Double => (Double, "DoublePrecision"),
+        // VARCHAR and text can interchange without changing the wire bytes.
+        // Character (bpchar) has different semantics for trailing spaces.
+        Text | Varchar(_) => (Text, "Text"),
+        Bytes => (Bytes, "Bytes"),
+        _ => return None,
+    };
+    Some((ty, Ident::new(marker, Span::mixed_site())))
+}
+
 fn postgres_path_type(ty: &TypePath) -> Option<ColumnType> {
     let last = ty.path.segments.last()?;
     let name = last.ident.to_string();

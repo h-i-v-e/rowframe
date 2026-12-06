@@ -231,9 +231,16 @@ impl<'a> LoadedSql<'a> {
             let literal = self.origin;
             return quote!(#literal);
         }
-        let tracking = self.tracking();
+        self.rewritten_query_tokens(&self.text)
+    }
+
+    pub fn rewritten_query_tokens(&self, text: &str) -> TokenStream {
         // Execute the same bytes that were checked, even if an edit races this build.
-        let literal = LitStr::new(&self.text, self.origin.span());
+        let literal = LitStr::new(text, self.origin.span());
+        if self.include.is_none() {
+            return quote!(#literal);
+        }
+        let tracking = self.tracking();
         quote!({ #tracking #literal })
     }
 }

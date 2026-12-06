@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA: &str = include_str!("fixtures/schema.sql");
 const BY_ID: &str = include_str!("fixtures/by_id.sql");
+const NAMED_BY_ID: &str = include_str!("fixtures/named_by_id.sql");
+const CONSUMER: &str = include_str!("fixtures/consumer.rs");
 
 #[test]
 fn default_schema_and_file_query_changes_are_rechecked() {
@@ -21,15 +23,14 @@ fn default_schema_and_file_query_changes_are_rechecked() {
         ),
     )
     .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        include_str!("fixtures/consumer.rs"),
-    )
-    .unwrap();
+    let consumer = root.join("src/lib.rs");
+    fs::write(&consumer, CONSUMER).unwrap();
     let schema = root.join("db/schema.sql");
     let by_id = root.join("db/by_id.sql");
     fs::write(&schema, SCHEMA).unwrap();
     fs::write(&by_id, BY_ID).unwrap();
+    let named_by_id = root.join("db/named_by_id.sql");
+    fs::write(&named_by_id, NAMED_BY_ID).unwrap();
 
     let first = check(root);
     assert!(
@@ -37,6 +38,36 @@ fn default_schema_and_file_query_changes_are_rechecked() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
+
+    fs::write(&named_by_id, NAMED_BY_ID.replace(":id", ":unknown")).unwrap();
+    let missing_field = check(root);
+    let diagnostic = String::from_utf8_lossy(&missing_field.stderr);
+    assert!(
+        !missing_field.status.success()
+            && diagnostic.contains("no field")
+            && diagnostic.contains("unknown"),
+        "expected an unknown-field error after editing the named SQL file: {diagnostic}"
+    );
+
+    fs::write(&named_by_id, "SELECT id FROM account WHERE :id IS NULL").unwrap();
+    let unknown_type = check(root);
+    let diagnostic = String::from_utf8_lossy(&unknown_type.stderr);
+    assert!(
+        !unknown_type.status.success() && diagnostic.contains(":id") && diagnostic.contains("cast"),
+        "expected a cast hint for an unresolved named parameter: {diagnostic}"
+    );
+
+    fs::write(&named_by_id, NAMED_BY_ID).unwrap();
+    fs::write(&consumer, CONSUMER.replace("pub id: i64", "pub id: i32")).unwrap();
+    let wrong_field_type = check(root);
+    let diagnostic = String::from_utf8_lossy(&wrong_field_type.stderr);
+    assert!(
+        !wrong_field_type.status.success()
+            && diagnostic.contains("NamedParameter")
+            && diagnostic.contains("BigInt"),
+        "expected a type error for the bigint named parameter: {diagnostic}"
+    );
+    fs::write(&consumer, CONSUMER).unwrap();
 
     fs::write(
         &by_id,

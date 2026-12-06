@@ -12,5 +12,6 @@ proc-macro-crate = "3"
 proc-macro2 = "1"
 quote = "1"
 schema_conform = { path = "../../schema_conform", default-features = false, features = ["postgres", "query-analysis"] }
+sqlparser = "0.64"
 syn = { version = "2", features = ["full"] }
 unicode-normalization = "0.1"

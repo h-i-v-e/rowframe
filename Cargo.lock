@@ -756,6 +756,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "schema_conform",
+ "sqlparser",
  "syn 2.0.119",
  "unicode-normalization",
 ]

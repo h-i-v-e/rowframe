@@ -60,6 +60,44 @@ This example generates `Account<'row>` with `id: i64` and
 `email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
 also works on manually declared structs decoded by field order.
 
+## Named parameters from a struct
+
+Pass a single struct argument to a query that uses `:field` placeholders.
+Each name matches a Rust field and can appear more than once. Fields can be
+declared in any order and the same struct can supply different queries.
+
+```ignore
+pub struct AccountFilter<'a> {
+    pub id: i64,
+    pub email: &'a str,
+}
+
+#[rowframe_query::query_row(
+    queries(by_email(filter: &AccountFilter<'_>) = "
+        SELECT id, email FROM account
+        WHERE id = :id AND email = :email
+    "),
+)]
+pub struct Account;
+
+// In an async function:
+let filter = AccountFilter { id: 42, email: "ada@example.test" };
+let result = Account::by_email(&mut conn, &filter).await?;
+```
+
+The macro infers PostgreSQL bind types from the SQL and schema at compile
+time. Rust checks the corresponding field types. Use a cast such as
+`CAST(:email AS text)` when
+a placeholder has no type context. An `Option<T>` field binds SQL NULL
+when it is `None`. Values are bound separately from the statement, and any
+fields borrowed by the output come from the result buffer.
+
+Named parameters also work in `file("...")` queries. Each query uses
+either named fields or positional arguments. An SQLite override reuses the
+same named fields and can reference them in a different order. In a
+PostgreSQL array subscript, parenthesize a named expression as in
+`items[(:index)]` to distinguish it from a slice separator.
+
 ## Optional rows
 
 `Account::by_id` is inferred to return at most one row because its `WHERE`
@@ -163,4 +201,5 @@ and user. The test reads `ROWFRAME_QUERY_TEST_PG_PASSWORD` when it is set.
 
 ```sh
 cargo test --test queries postgres_generated_queries -- --ignored
+cargo test --test named_queries postgres_named_struct_parameters -- --ignored
 ```

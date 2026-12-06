@@ -10,6 +10,7 @@ use syn::{DeriveInput, ItemStruct, parse_macro_input};
 
 mod derive;
 mod input;
+mod named;
 mod query;
 
 /// Generate a typed record and its query methods from PostgreSQL projections.
