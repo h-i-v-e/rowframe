@@ -67,6 +67,12 @@ impl Relation {
         self.columns.append(&mut other.columns);
     }
 
+    pub(super) fn null_extend(&mut self) {
+        for column in &mut self.columns {
+            column.nullable = true;
+        }
+    }
+
     pub(super) fn push(&mut self, column: Projection) -> usize {
         let index = self.columns.len();
         self.columns.push(column);
@@ -249,7 +255,7 @@ impl<'a> Scope<'a> {
     }
 }
 
-pub(super) fn identifier_path(
+pub(in crate::query) fn identifier_path(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     name: &ObjectName,
 ) -> Result<Vec<String>, QueryTypeError> {

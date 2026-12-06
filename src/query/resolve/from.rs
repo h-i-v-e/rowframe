@@ -69,7 +69,7 @@ fn joins(
             join.relation,
             TableFactor::Derived { lateral: true, .. } | TableFactor::NestedJoin { .. }
         );
-        let right = if can_correlate && !matches!(kind, JoinKind::Right | JoinKind::Full) {
+        let mut right = if can_correlate && !matches!(kind, JoinKind::Right | JoinKind::Full) {
             let mut sources = Vec::with_capacity(prior.len() + 1);
             sources.extend_from_slice(prior);
             sources.push(&left);
@@ -92,6 +92,13 @@ fn joins(
             JoinConstraint::None => None,
         };
 
+        if matches!(kind, JoinKind::Right | JoinKind::Full) {
+            left.null_extend();
+        }
+        if matches!(kind, JoinKind::Left | JoinKind::Full) {
+            right.null_extend();
+        }
+
         if let Some(using) = using.filter(|columns| !columns.is_empty()) {
             let right_start = left.visible.len();
             left.append(right);
@@ -111,7 +118,7 @@ fn joins(
     Ok(left)
 }
 
-fn factor(
+pub(in crate::query) fn factor(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     factor: &TableFactor,
     parent: Option<&Scope<'_>>,
@@ -274,6 +281,12 @@ fn using_column(
     projection.ty = analyzer
         .dialect
         .using_column_type(analyzer, kind, &left.ty, &right.ty)?;
+    // The merged key keeps the preserved side's value on unmatched rows.
+    projection.nullable = match kind {
+        JoinKind::Left => left.nullable,
+        JoinKind::Right => right.nullable,
+        JoinKind::Inner | JoinKind::Full => left.nullable || right.nullable,
+    };
     Ok(UsingColumn {
         left_position,
         right_position,

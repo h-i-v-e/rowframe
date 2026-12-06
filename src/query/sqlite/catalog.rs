@@ -44,6 +44,7 @@ fn sqlite_columns(database: &Connection, table: &str) -> Result<Vec<Projection>,
                 name: Some(name),
                 ty: sqlite_type(&declared),
                 span: None,
+                nullable: true,
             }))
         })
         .map_err(sqlite_error)?;

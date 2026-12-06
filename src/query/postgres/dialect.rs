@@ -4,6 +4,7 @@ use sqlparser::{
     ast::{Expr, Ident, Statement},
     dialect::PostgreSqlDialect,
     parser::{Parser, ParserError},
+    tokenizer::{Location, Token, Tokenizer},
 };
 
 use crate::{
@@ -20,6 +21,48 @@ use super::super::{
 
 pub(in crate::query) struct Postgres<'a>(pub &'a BTreeMap<QualifiedName, Table>);
 
+impl Postgres<'_> {
+    pub(super) fn table(
+        &self,
+        names: &[String],
+        options: &QueryTypeOptions,
+    ) -> Option<(&QualifiedName, &Table)> {
+        let lookup = |schema: &str, name: &str| {
+            self.0.get_key_value(&QualifiedName {
+                schema: schema.into(),
+                name: name.into(),
+            })
+        };
+        match names {
+            [name] if options.search_path.is_empty() => lookup("public", name),
+            [name] => options
+                .search_path
+                .iter()
+                .find_map(|schema| lookup(schema, name)),
+            [schema, name] => lookup(schema, name),
+            _ => None,
+        }
+    }
+}
+
+pub(in crate::query) fn parse_with_parameters(
+    sql: &str,
+) -> Result<(Vec<Statement>, BTreeMap<Location, String>), ParserError> {
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
+    let parameters = tokens
+        .iter()
+        .filter_map(|token| match &token.token {
+            Token::Placeholder(name) => Some((token.span.start, name.clone())),
+            _ => None,
+        })
+        .collect();
+    let statements = Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()?;
+    Ok((statements, parameters))
+}
+
 impl QueryDialect for Postgres<'_> {
     fn parse(&self, sql: &str) -> Result<Vec<Statement>, ParserError> {
         Parser::parse_sql(&PostgreSqlDialect {}, sql)
@@ -30,21 +73,7 @@ impl QueryDialect for Postgres<'_> {
         names: &[String],
         options: &QueryTypeOptions,
     ) -> Option<(Vec<String>, Vec<Projection>)> {
-        let lookup = |schema: &str, name: &str| {
-            self.0.get_key_value(&QualifiedName {
-                schema: schema.into(),
-                name: name.into(),
-            })
-        };
-        let (name, table) = match names {
-            [name] if options.search_path.is_empty() => lookup("public", name),
-            [name] => options
-                .search_path
-                .iter()
-                .find_map(|schema| lookup(schema, name)),
-            [schema, name] => lookup(schema, name),
-            _ => None,
-        }?;
+        let (name, table) = self.table(names, options)?;
         let columns = table
             .columns
             .iter()
@@ -52,6 +81,7 @@ impl QueryDialect for Postgres<'_> {
                 name: Some(column.name.clone()),
                 ty: ExprType::Known(column.data_type.clone()),
                 span: None,
+                nullable: column.nullable,
             })
             .collect();
         Some((vec![name.schema.clone(), name.name.clone()], columns))

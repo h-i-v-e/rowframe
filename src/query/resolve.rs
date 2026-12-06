@@ -15,11 +15,13 @@ mod from;
 mod scope;
 
 use ctes::validate_aliases;
-use scope::{identifier_path, unique_column};
+use scope::unique_column;
 
 pub(super) use ctes::{Ctes, with_ctes};
+#[cfg(feature = "postgres")]
+pub(super) use from::factor;
 pub(super) use from::{from, target};
-pub(super) use scope::{Relation, Scope};
+pub(super) use scope::{Relation, Scope, identifier_path};
 
 pub(super) fn query(
     analyzer: &Analyzer<'_, impl QueryDialect>,
@@ -84,6 +86,7 @@ fn set_expr(
             }
             for (left, right) in left.iter_mut().zip(right) {
                 left.ty = analyzer.common_type(&[left.ty.clone(), right.ty])?;
+                left.nullable |= right.nullable;
             }
             Ok(left)
         }
@@ -128,7 +131,7 @@ fn select_query(
     let relation = from(analyzer, &select.from, parent, ctes)?;
     let sources = [&relation];
     let scope = Scope::new(parent, &sources);
-    let columns = project(analyzer, &select.projection, &scope, ctes)?;
+    let mut columns = project(analyzer, &select.projection, &scope, ctes)?;
     let condition_scope = if analyzer.dialect.rules().predicate_aliases {
         Scope::new(parent, &sources).with_output_aliases(&columns)
     } else {
@@ -160,6 +163,19 @@ fn select_query(
     if let Some(order) = order {
         order_by(analyzer, order, &columns, Some(&condition_scope), ctes)?;
     }
+    // Grouping sets can replace a non-null grouping key with NULL.
+    if let GroupByExpr::Expressions(groups, _) = &select.group_by
+        && groups.iter().any(|expr| {
+            matches!(
+                expr,
+                Expr::GroupingSets(_) | Expr::Cube(_) | Expr::Rollup(_)
+            )
+        })
+    {
+        for column in &mut columns {
+            column.nullable = true;
+        }
+    }
     Ok(columns)
 }
 
@@ -179,6 +195,7 @@ pub(super) fn project(
                         name: None,
                         ty: analyzer.expr(expr, scope, ctes)?,
                         span: None,
+                        nullable: projection_nullable(analyzer, expr, scope),
                     },
                 };
                 column.span = query_span(expr);
@@ -189,6 +206,7 @@ pub(super) fn project(
                     name: Some(analyzer.identifier(alias)),
                     ty: analyzer.expr(expr, scope, ctes)?,
                     span: query_span(expr),
+                    nullable: projection_nullable(analyzer, expr, scope),
                 });
             }
             SelectItem::Wildcard(options) => {
@@ -270,6 +288,36 @@ fn projected_source<'a>(
     }
 }
 
+fn projection_nullable(
+    analyzer: &Analyzer<'_, impl QueryDialect>,
+    expr: &Expr,
+    scope: &Scope<'_>,
+) -> bool {
+    match expr {
+        Expr::Identifier(name) if analyzer.dialect.value_identifier(name).is_none() => scope
+            .resolve_column(analyzer, std::slice::from_ref(name))
+            .map_or(true, |column| column.nullable),
+        Expr::CompoundIdentifier(path) => scope
+            .resolve_column(analyzer, path)
+            .map_or(true, |column| column.nullable),
+        Expr::Nested(inner) => projection_nullable(analyzer, inner, scope),
+        Expr::Value(value) => matches!(value.value, Value::Null | Value::Placeholder(_)),
+        Expr::TypedString(_)
+        | Expr::Array(_)
+        | Expr::Tuple(_)
+        | Expr::Exists { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_) => false,
+        _ => true,
+    }
+}
+
 fn values(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     values: &Values,
@@ -280,9 +328,9 @@ fn values(
         return Err(type_mismatch("VALUES must contain at least one row"));
     };
     let scope = Scope::new(parent, &[]);
-    let mut by_column: Vec<Vec<ExprType>> = first
+    let mut by_column: Vec<_> = first
         .iter()
-        .map(|_| Vec::with_capacity(values.rows.len()))
+        .map(|_| (Vec::with_capacity(values.rows.len()), false))
         .collect();
     for row in std::iter::once(first).chain(rest) {
         if row.len() != by_column.len() {
@@ -290,18 +338,20 @@ fn values(
                 "VALUES rows must have the same number of columns",
             ));
         }
-        for (types, expr) in by_column.iter_mut().zip(row.iter()) {
+        for ((types, nullable), expr) in by_column.iter_mut().zip(row.iter()) {
             types.push(analyzer.expr(expr, &scope, ctes)?);
+            *nullable |= projection_nullable(analyzer, expr, &scope);
         }
     }
     by_column
         .into_iter()
         .zip(first.iter())
-        .map(|(types, expr)| {
+        .map(|((types, nullable), expr)| {
             Ok(Projection {
                 name: None,
                 ty: analyzer.common_type(&types)?,
                 span: query_span(expr),
+                nullable,
             })
         })
         .collect()

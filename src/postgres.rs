@@ -14,7 +14,7 @@ mod planner;
 #[cfg(feature = "postgres")]
 pub(crate) use adapter::validate_schema;
 #[cfg(all(feature = "postgres", feature = "query-analysis"))]
-pub use adapter::{infer_columns, infer_columns_with_options};
+pub use adapter::{describe_query, infer_columns, infer_columns_with_options};
 #[cfg(feature = "postgres")]
 pub use adapter::{migrate, migrate_schema, migrate_with_options};
 

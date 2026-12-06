@@ -20,6 +20,8 @@ pub mod schema;
 pub mod sqlite;
 
 pub use options::*;
+#[cfg(all(feature = "postgres", feature = "query-analysis"))]
+pub use query::{DescribedColumn, QueryDescription, RowBound};
 #[cfg(all(
     feature = "query-analysis",
     any(feature = "postgres", feature = "sqlite")

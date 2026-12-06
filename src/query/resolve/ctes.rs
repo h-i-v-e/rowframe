@@ -186,6 +186,10 @@ fn bind_recursive_cte(
         analyzer.dialect.rules().ctes.exact_alias_count,
     )?;
     close_columns(analyzer, &mut anchor);
+    // Later iterations can feed nullable values back through the recursive reference.
+    for column in &mut anchor {
+        column.nullable = true;
+    }
     ctes.entries[index].columns = Some(anchor);
     let result = bind_cte(analyzer, cte, parent, ctes);
     let anchor = ctes.entries[index]

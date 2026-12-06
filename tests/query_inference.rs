@@ -6,7 +6,7 @@
 use schema_conform::schema::{ColumnType, IntegerWidth};
 use schema_conform::{Dialect, QueryTypeError, QueryTypeOptions, ResultColumn, Schema};
 #[cfg(feature = "postgres")]
-use schema_conform::{QueryFunctionSignature, postgres};
+use schema_conform::{QueryFunctionSignature, RowBound, postgres};
 #[cfg(feature = "sqlite")]
 use schema_conform::{SqliteDateStorage, SqliteOptions, sqlite};
 
@@ -27,7 +27,7 @@ const SCHEMA_SQL: &str = "
 
 #[cfg(feature = "postgres")]
 const SMALL: ColumnType = ColumnType::Integer(IntegerWidth::Small);
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 const INTEGER: ColumnType = ColumnType::Integer(IntegerWidth::Regular);
 const BIG: ColumnType = ColumnType::Integer(IntegerWidth::Big);
 #[cfg(feature = "postgres")]
@@ -61,6 +61,313 @@ fn postgres_checks_parameters_used_only_by_predicates() {
         .unwrap(),
         &[("lookup", BIG)],
     );
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_preserves_types_nullability_and_used_parameters() {
+    let mut options = QueryTypeOptions::default();
+    options.parameter_types.insert("$1".into(), BIG);
+    options.parameter_types.insert("$4".into(), BIG);
+    let description = postgres::describe_query(
+        &schema(),
+        "
+        SELECT a.id AS account_id, a.label, e.*,
+               $1 AS hinted, $2::bigint AS explicit_cast,
+               (SELECT id FROM query_event WHERE id = $3) AS scalar,
+               '$9' AS quoted, $$ $8 $$ AS dollar_quoted,
+               1 AS constant, NULL AS absent, e.id IS NOT NULL AS matched
+        FROM query_account AS a LEFT JOIN query_event AS e ON e.id = a.id
+        WHERE a.id = $2 AND $1 IS NOT NULL /* $6 */
+        ",
+        &options,
+    )
+    .unwrap();
+
+    assert_eq!(description.parameters, ["$1", "$2", "$3"]);
+    assert_eq!(
+        description
+            .columns
+            .iter()
+            .map(|column| (column.name.as_str(), &column.column_type, column.nullable))
+            .collect::<Vec<_>>(),
+        [
+            ("account_id", &BIG, false),
+            ("label", &ColumnType::Varchar(Some(80)), true),
+            ("id", &BIG, true),
+            ("score", &SMALL, true),
+            ("detail", &ColumnType::Text, true),
+            ("hinted", &BIG, true),
+            ("explicit_cast", &BIG, true),
+            ("scalar", &BIG, true),
+            ("quoted", &ColumnType::Text, false),
+            ("dollar_quoted", &ColumnType::Text, false),
+            ("constant", &INTEGER, false),
+            ("absent", &ColumnType::Text, true),
+            ("matched", &ColumnType::Boolean, false),
+        ]
+    );
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_proves_single_rows_from_complete_keys() {
+    let schema = Schema::parse(
+        "CREATE TABLE accounts (id bigint PRIMARY KEY, ref bigint, email text UNIQUE);
+         CREATE TABLE memberships (
+             account_id bigint,
+             region varchar(10),
+             badge uuid,
+             serial smallint NOT NULL UNIQUE,
+             UNIQUE (account_id, region)
+         );
+         CREATE UNIQUE INDEX membership_badge ON memberships (badge DESC);",
+        Dialect::Postgres,
+    )
+    .unwrap();
+    for sql in [
+        "SELECT * FROM accounts WHERE id = $1",
+        "SELECT (a.id + 1) AS next_id FROM accounts AS a WHERE $1 = (a.id)",
+        "SELECT a.* FROM accounts AS a (key, id) WHERE a.key = 1",
+        "SELECT id FROM ONLY (accounts) WHERE public.accounts.id = -1",
+        "SELECT id FROM accounts WHERE id = $1 AND (ref IN (1, 2) OR email IS NULL)",
+        "SELECT id FROM accounts WHERE email = $1::text ORDER BY id",
+        "SELECT id FROM accounts WHERE email = 'one@example.test'",
+        "SELECT account_id FROM memberships WHERE account_id = 7 AND ($1 = memberships.region)",
+        "SELECT badge FROM memberships WHERE badge = UUID '66edc57b-c13a-4fd4-bfab-72b7af433343'",
+        "SELECT serial FROM memberships WHERE serial IS NOT DISTINCT FROM $1",
+    ] {
+        let description = postgres::describe_query(&schema, sql, &QueryTypeOptions::default())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(description.row_bound, RowBound::AtMostOne, "{sql}");
+    }
+
+    for sql in [
+        "SELECT id FROM accounts WHERE id = $1 OR id = $2",
+        "SELECT id FROM accounts WHERE (id = $1 AND ref = 1) OR ref = 2",
+        "SELECT id FROM accounts WHERE id = ref",
+        "SELECT id FROM accounts AS a (key, id) WHERE a.id = 1",
+        "SELECT id FROM accounts WHERE id::text = $1",
+        "SELECT id FROM accounts WHERE id = $1::double precision",
+        "SELECT $01::double precision AS input FROM accounts WHERE id = $1",
+        "SELECT id FROM accounts TABLESAMPLE SYSTEM ($1) WHERE id = $1",
+        "SELECT (SELECT count(*) FROM accounts TABLESAMPLE SYSTEM ($1)) AS sampled FROM accounts WHERE id = $1",
+        "SELECT id FROM accounts WHERE email IS NOT DISTINCT FROM $1",
+        "SELECT id FROM accounts WHERE email COLLATE \"case_insensitive\" = $1",
+        "SELECT id FROM accounts WHERE email = 'fixed' COLLATE \"case_insensitive\"",
+        "SELECT account_id FROM memberships WHERE account_id = 7",
+        "SELECT account_id FROM memberships WHERE account_id = 7 AND (region = 'a' OR region = 'b')",
+        "SELECT a.id FROM accounts AS a JOIN memberships AS m ON m.account_id = a.id WHERE a.id = 1",
+        "WITH accounts(id) AS (VALUES (1), (1)) SELECT id FROM accounts WHERE id = 1",
+        "SELECT generate_series(1, 5)::bigint AS generated FROM accounts WHERE id = 1",
+        "SELECT id FROM accounts WHERE id = 1 ORDER BY generate_series(1, 5)",
+        "SELECT id FROM accounts WHERE id = 1 GROUP BY GROUPING SETS ((id), (id))",
+        "SELECT id FROM accounts WHERE id = 1 UNION ALL SELECT id FROM accounts WHERE id = 1",
+    ] {
+        let description = postgres::describe_query(&schema, sql, &QueryTypeOptions::default())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(description.row_bound, RowBound::Unknown, "{sql}");
+    }
+
+    let options = QueryTypeOptions {
+        parameter_types: [("$1".into(), ColumnType::Double)].into(),
+        ..QueryTypeOptions::default()
+    };
+    let description =
+        postgres::describe_query(&schema, "SELECT id FROM accounts WHERE id = $1", &options)
+            .unwrap();
+    assert_eq!(description.row_bound, RowBound::Unknown);
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_proves_key_preserving_joins() {
+    let schema = Schema::parse(
+        "CREATE TABLE account (id bigint PRIMARY KEY, backup_id bigint);
+         CREATE TABLE profile (
+            user_id bigint PRIMARY KEY REFERENCES account(id),
+            country_code text NOT NULL,
+            row_number integer,
+            UNIQUE (country_code, row_number)
+         );
+         CREATE TABLE region (country_code text, row_number integer,
+            UNIQUE (country_code, row_number));
+         CREATE TABLE comment (account_id bigint REFERENCES account(id));
+         CREATE TABLE measurement (precise_id bigint UNIQUE, approximate_id double precision UNIQUE);",
+        Dialect::Postgres,
+    )
+    .unwrap();
+    let options = QueryTypeOptions::default();
+    let by_key = [
+        "SELECT a.id FROM account a JOIN profile p ON p.user_id = a.id WHERE a.id = $1",
+        "SELECT a.id FROM account a JOIN profile p ON p.user_id = a.id WHERE p.user_id = $1",
+        "SELECT a.id FROM account a JOIN profile p ON p.user_id = a.id AND p.user_id = $1",
+        "SELECT a.id FROM account a JOIN profile p ON TRUE WHERE p.user_id = $1 AND p.user_id = a.id",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON a.id = p.user_id WHERE a.id = $1",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON p.user_id IS NOT DISTINCT FROM a.backup_id WHERE a.id = $1",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON p.user_id = $2 WHERE a.id = $1",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON p.user_id = a.id
+            LEFT JOIN region r ON r.country_code = p.country_code AND r.row_number = p.row_number WHERE a.id = $1",
+        "SELECT a.id FROM account a JOIN profile p ON p.user_id = a.id
+            JOIN region r ON r.country_code = p.country_code AND r.row_number = p.row_number
+            WHERE r.country_code = 'CA' AND r.row_number = 1",
+        "SELECT a.id FROM account a JOIN profile p ON p.user_id = a.id
+            LEFT JOIN region r ON r.country_code = p.country_code AND r.row_number = p.row_number WHERE p.user_id = $1",
+        "SELECT a.id FROM account a JOIN account b (key, spare) ON b.key = a.backup_id WHERE a.id = $1",
+        "SELECT m.approximate_id FROM account a JOIN measurement m ON m.approximate_id = a.id WHERE a.id = $1",
+    ];
+    let unproven = [
+        "SELECT a.id FROM account a JOIN profile p ON p.user_id = a.id",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON p.user_id = a.id AND a.id = $1",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON p.user_id = a.id WHERE p.user_id = $1",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON TRUE WHERE a.id = p.user_id",
+        "SELECT a.id FROM account a LEFT JOIN profile p ON p.user_id = a.id OR p.user_id = a.backup_id WHERE a.id = $1",
+        "SELECT a.id FROM account a JOIN comment c ON c.account_id = a.id WHERE a.id = $1",
+        "SELECT p.user_id FROM profile p LEFT JOIN region r ON r.country_code = p.country_code WHERE p.user_id = $1",
+        "SELECT p.user_id FROM profile p LEFT JOIN region r
+            ON r.country_code = p.country_code AND r.row_number IS NOT DISTINCT FROM p.row_number
+            WHERE p.user_id = $1",
+        "SELECT a.id FROM account a LEFT JOIN account b (key, spare) ON b.spare = a.id WHERE a.id = $1",
+        "SELECT m.precise_id FROM measurement m JOIN account a ON m.precise_id = a.id::double precision WHERE a.id = $1",
+        "SELECT a.id FROM account a JOIN profile p ON a.id::text = p.user_id::text WHERE a.id = $1",
+        "SELECT a.id FROM account a FULL JOIN profile p ON p.user_id = a.id WHERE a.id = $1",
+    ];
+    for (queries, expected) in [
+        (&by_key[..], RowBound::AtMostOne),
+        (&unproven[..], RowBound::Unknown),
+    ] {
+        for &sql in queries {
+            let description = postgres::describe_query(&schema, sql, &options)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(description.row_bound, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_resolves_key_table_through_search_path() {
+    let schema = Schema::parse(
+        "CREATE TABLE accounts (id bigint PRIMARY KEY);
+         CREATE SCHEMA inventory;
+         CREATE TABLE inventory.accounts (id bigint);",
+        Dialect::Postgres,
+    )
+    .unwrap();
+    let options = QueryTypeOptions {
+        search_path: vec!["inventory".into(), "public".into()],
+        ..QueryTypeOptions::default()
+    };
+    for (table, expected) in [
+        ("accounts", RowBound::Unknown),
+        ("public.accounts", RowBound::AtMostOne),
+    ] {
+        let sql = format!("SELECT id FROM {table} WHERE id = $1");
+        assert_eq!(
+            postgres::describe_query(&schema, &sql, &options)
+                .unwrap()
+                .row_bound,
+            expected
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_proves_constant_limits_without_ties() {
+    let schema = schema();
+    for (suffix, expected) in [
+        ("LIMIT 0", RowBound::AtMostOne),
+        ("LIMIT (1) OFFSET 10", RowBound::AtMostOne),
+        ("OFFSET 2 ROWS FETCH FIRST ROW ONLY", RowBound::AtMostOne),
+        ("FETCH FIRST 1 ROW ONLY", RowBound::AtMostOne),
+        ("LIMIT $1", RowBound::Unknown),
+        ("LIMIT 2", RowBound::Unknown),
+        ("FETCH FIRST 1 ROW WITH TIES", RowBound::Unknown),
+    ] {
+        let sql = format!("SELECT balance FROM query_account ORDER BY balance {suffix}");
+        let description = postgres::describe_query(&schema, &sql, &QueryTypeOptions::default())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(description.row_bound, expected, "{sql}");
+    }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_carries_nullability_through_outer_join_keys_and_ctes() {
+    let schema = schema();
+    for (join, nullable) in [
+        ("LEFT", [false, false, true, true]),
+        ("RIGHT", [false, true, false, true]),
+        ("FULL", [false, true, true, true]),
+    ] {
+        let sql = format!(
+            "WITH joined AS (
+                 SELECT id AS merged_id, a.id AS account_id, e.id AS event_id, id AS optional_id
+                 FROM query_account AS a {join} JOIN query_event AS e USING (id)
+             ), combined AS (
+                 SELECT * FROM joined
+                 UNION ALL
+                 SELECT id, id, id, NULL FROM query_account
+             )
+             SELECT combined.* FROM combined"
+        );
+        let description =
+            postgres::describe_query(&schema, &sql, &QueryTypeOptions::default()).unwrap();
+        assert_eq!(
+            description
+                .columns
+                .iter()
+                .map(|column| column.nullable)
+                .collect::<Vec<_>>(),
+            nullable,
+            "{join} JOIN",
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_is_conservative_for_grouping_sets_and_recursion() {
+    let schema = schema();
+    let options = QueryTypeOptions::default();
+    let grouped = postgres::describe_query(
+        &schema,
+        "SELECT id FROM query_account GROUP BY ROLLUP(id)",
+        &options,
+    )
+    .unwrap();
+    assert!(grouped.columns[0].nullable);
+
+    let recursive = postgres::describe_query(
+        &schema,
+        "
+        WITH RECURSIVE chain(a, b) AS (
+            SELECT 1 AS a, 2 AS b
+            UNION ALL
+            SELECT b AS a, NULL AS b FROM chain WHERE a < 10
+        )
+        SELECT * FROM chain
+        ",
+        &options,
+    )
+    .unwrap();
+    assert!(recursive.columns.iter().all(|column| column.nullable));
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_collects_placeholders_in_named_window_frames() {
+    let description = postgres::describe_query(
+        &schema(),
+        "
+        SELECT count(*) OVER recent AS total FROM query_account
+        WINDOW recent AS (ORDER BY id ROWS BETWEEN $1 PRECEDING AND CURRENT ROW)
+        ",
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(description.parameters, ["$1"]);
 }
 
 #[test]

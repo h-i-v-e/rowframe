@@ -1,11 +1,12 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sqlparser::{
     ast::{
         Expr, Ident, ObjectName, ObjectNamePart, Query, Spanned, Statement, Value, ValueWithSpan,
     },
     parser::ParserError,
+    tokenizer::Location,
 };
 
 #[cfg(feature = "sqlite")]
@@ -31,6 +32,39 @@ pub struct ResultColumn {
     pub name: String,
     /// Inferred PostgreSQL type or schema-derived SQLite representation.
     pub column_type: ColumnType,
+}
+
+/// The PostgreSQL output columns, parameters, and row bound of a statement.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryDescription {
+    /// Projected columns in statement output order.
+    pub columns: Vec<DescribedColumn>,
+    /// Distinct placeholders used by the statement, such as `$1`.
+    pub parameters: Vec<String>,
+    /// A conservative upper bound on the number of returned rows.
+    pub row_bound: RowBound,
+}
+
+/// A schema-based upper bound on the number of rows returned by a query.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowBound {
+    /// The analysis did not establish a bound of one row.
+    Unknown,
+    /// The query can return zero or one row under the declared schema.
+    AtMostOne,
+}
+
+/// The name, type and conservative nullability of one projected column.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DescribedColumn {
+    /// Output alias or the inherited name of a column reference.
+    pub name: String,
+    /// Inferred PostgreSQL type.
+    pub column_type: ColumnType,
+    /// Whether the expression can yield NULL or its nullability is unknown.
+    pub nullable: bool,
 }
 
 /// A position in the original SQL, using one-based lines and columns.
@@ -115,12 +149,14 @@ struct Projection {
     name: Option<String>,
     ty: ExprType,
     span: Option<QuerySpan>,
+    nullable: bool,
 }
 
 struct Analyzer<'a, D: QueryDialect> {
     dialect: D,
     options: &'a QueryTypeOptions,
     parameters: RefCell<BTreeMap<String, Option<ColumnType>>>,
+    parameter_locations: Option<RefCell<BTreeSet<Location>>>,
 }
 
 #[cfg(feature = "postgres")]
@@ -130,6 +166,31 @@ pub(crate) fn infer_postgres(
     options: &QueryTypeOptions,
 ) -> Result<Vec<ResultColumn>, QueryTypeError> {
     Analyzer::new(postgres::Postgres(schema.tables()?), options).infer(sql)
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn describe_postgres(
+    schema: &Schema,
+    sql: &str,
+    options: &QueryTypeOptions,
+) -> Result<QueryDescription, QueryTypeError> {
+    let mut analyzer = Analyzer::new(postgres::Postgres(schema.tables()?), options);
+    analyzer.parameter_locations = Some(RefCell::default());
+    let (statements, placeholders) = postgres::parse_with_parameters(sql)?;
+    let columns = analyzer.analyze(&statements)?;
+    let row_bound = postgres::row_bound(
+        &analyzer,
+        schema.source_dialect(),
+        &statements,
+        &placeholders,
+    );
+    let mut parameters: BTreeSet<_> = placeholders.into_values().collect();
+    parameters.extend(analyzer.parameters.into_inner().into_keys());
+    Ok(QueryDescription {
+        columns,
+        parameters: parameters.into_iter().collect(),
+        row_bound,
+    })
 }
 
 #[cfg(feature = "sqlite")]
@@ -148,12 +209,23 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
             dialect,
             options,
             parameters: RefCell::default(),
+            parameter_locations: None,
         }
     }
 
     fn infer(&self, sql: &str) -> Result<Vec<ResultColumn>, QueryTypeError> {
-        let statements = self.dialect.parse(sql)?;
-        let [statement] = statements.as_slice() else {
+        Ok(self
+            .analyze(&self.dialect.parse(sql)?)?
+            .into_iter()
+            .map(|column| ResultColumn {
+                name: column.name,
+                column_type: column.column_type,
+            })
+            .collect())
+    }
+
+    fn analyze(&self, statements: &[Statement]) -> Result<Vec<DescribedColumn>, QueryTypeError> {
+        let [statement] = statements else {
             return Err(QueryTypeError::StatementCount {
                 count: statements.len(),
             });
@@ -177,7 +249,11 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
                     }
                     _ => return Err(QueryTypeError::IndeterminateColumnType { name }),
                 };
-                Ok(ResultColumn { name, column_type })
+                Ok(DescribedColumn {
+                    name,
+                    column_type,
+                    nullable: projection.nullable,
+                })
             })
             .collect::<Result<Vec<_>, QueryTypeError>>()?;
         if let Some((name, _)) = self.parameters.borrow().iter().find(|(_, ty)| ty.is_none()) {
@@ -209,10 +285,20 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
             }) => Ok(ExprType::Null),
             Expr::Value(ValueWithSpan {
                 value: Value::Placeholder(name),
-                ..
+                span,
             }) => {
+                if let Some(locations) = &self.parameter_locations {
+                    locations.borrow_mut().insert(span.start);
+                }
                 if let Some(hint) = self.options.parameter_types.get(name) {
-                    return self.dialect.parameter_hint(name, hint).map(ExprType::Known);
+                    let ty = self.dialect.parameter_hint(name, hint)?;
+                    if self.dialect.infers_parameters() {
+                        self.parameters
+                            .borrow_mut()
+                            .entry(name.clone())
+                            .or_insert_with(|| Some(ty.clone()));
+                    }
+                    return Ok(ExprType::Known(ty));
                 }
                 if let Some(ty) = self.parameter(name) {
                     return Ok(ExprType::Known(ty));

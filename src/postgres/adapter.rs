@@ -2,7 +2,7 @@ use ::postgres::{Client, IsolationLevel};
 
 use crate::{Dialect, Error, MigrationOptions, MigrationReport, Schema, model};
 #[cfg(feature = "query-analysis")]
-use crate::{QueryTypeError, QueryTypeOptions, ResultColumn, query};
+use crate::{QueryDescription, QueryTypeError, QueryTypeOptions, ResultColumn, query};
 
 use super::objects::{Objects, apply as objects};
 use super::{catalog, database_error, parser, planner, sql};
@@ -27,6 +27,20 @@ pub fn infer_columns_with_options(
     options: &QueryTypeOptions,
 ) -> Result<Vec<ResultColumn>, QueryTypeError> {
     query::infer_postgres(schema, sql, options)
+}
+
+/// Describe a PostgreSQL statement's output columns, parameters, and row bound.
+///
+/// Column nullability is conservative. As with [`infer_columns_with_options`],
+/// computed expressions require aliases and analysis uses the supplied schema
+/// without connecting to PostgreSQL.
+#[cfg(feature = "query-analysis")]
+pub fn describe_query(
+    schema: &Schema,
+    sql: &str,
+    options: &QueryTypeOptions,
+) -> Result<QueryDescription, QueryTypeError> {
+    query::describe_postgres(schema, sql, options)
 }
 
 /// Reconcile declared PostgreSQL tables, routines, and triggers with `schema_sql`.

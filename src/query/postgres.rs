@@ -11,10 +11,12 @@ mod catalog;
 mod dialect;
 mod functions;
 mod overload;
+mod row_bound;
 mod types;
 
-pub(super) use dialect::Postgres;
+pub(super) use dialect::{Postgres, parse_with_parameters};
 use overload::{Candidate, Overload, Resolved};
+pub(super) use row_bound::row_bound;
 pub(super) use types::common_type;
 
 type Result<T = ExprType> = std::result::Result<T, QueryTypeError>;
