@@ -122,12 +122,35 @@ pub(crate) fn expand(
         };
         quote!(#vis #field: #ty)
     });
+    let serde_name = name.unraw().to_string();
+    let field_count = columns.len();
+    let serde_fields = columns.iter().map(|column| {
+        let sql_name = &column.name;
+        let field = &column.field;
+        let bytes = quote!(#runtime::__private::SerializeBytes);
+        let value = match (column.ty, column.nullable) {
+            (RustType::Bytes | RustType::OwnedBytes, true) => {
+                quote!(&self.#field.as_deref().map(#bytes))
+            }
+            (RustType::Bytes, false) => quote!(&#bytes(self.#field)),
+            (RustType::OwnedBytes, false) => quote!(&#bytes(self.#field.as_slice())),
+            _ => quote!(&self.#field),
+        };
+        quote!(#sql_name => #value)
+    });
 
     Ok(quote! {
         #(#attrs)*
         #[derive(#runtime::FromRow)]
         #vis struct #name #generics {
             #(#fields,)*
+        }
+
+        #(#cfg_attrs)*
+        #runtime::__rowframe_query_serialize! {
+            #name #generics, #serde_name, #field_count, self {
+                #(#serde_fields,)*
+            }
         }
 
         #(#cfg_attrs)*

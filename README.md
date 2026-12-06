@@ -145,6 +145,27 @@ let account: Option<OwnedAccount> = OwnedAccount::by_id(&mut conn, 42).await?;
 Zero rows return `None`. If execution yields a second row, the optional
 method returns `rowframe::Error::TooManyRows`, including for SQLite overrides.
 
+## JSON and Serde
+
+Enable the `serde` feature on `rowframe-query` and pass the query response
+to `serde_json::to_writer`.
+
+```ignore
+let accounts = Account::all(&mut conn).await?;
+serde_json::to_writer(&mut writer, &accounts)?;
+```
+
+A many-row response writes a JSON array in row order, including `[]` for an
+empty response. It visits the buffered rows once and passes each decoded
+projection to the serializer. Borrowed text and bytes come directly from
+the buffer. Formats accepting unknown-length sequences can serialize
+this response type.
+
+The same call accepts the optional result from `Account::by_id`. A found
+row writes one object and a missing row writes `null`. Generated serializers
+use SQL output names as object keys, including aliases. SQL NULL appears
+as `null` within an object. Decode errors become serialization errors.
+
 ## Connections
 
 - `rowframe::postgres::AsyncPostgresConnection` returns a response borrowing

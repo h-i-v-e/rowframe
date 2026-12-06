@@ -5,6 +5,7 @@ extern crate self as rowframe_query;
 
 mod executor;
 mod named_binding;
+mod serialization;
 
 pub use executor::QueryExecutor;
 pub use rowframe;
@@ -17,4 +18,8 @@ pub mod __private {
     pub use crate::named_binding::{
         BigInt, Boolean, Bytes, DoublePrecision, Integer, Real, SmallInt, Text, bind_named,
     };
+    #[cfg(feature = "serde")]
+    pub use crate::serialization::SerializeBytes;
+    #[cfg(feature = "serde")]
+    pub use serde;
 }

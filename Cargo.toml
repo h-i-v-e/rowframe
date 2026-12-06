@@ -11,12 +11,15 @@ resolver = "3"
 [features]
 postgres-async-tls = ["rowframe/postgres-async-tls"]
 postgres-deadpool = ["rowframe/postgres-deadpool"]
+serde = ["dep:serde", "rowframe/serde"]
 sqlite-test = ["rowframe/sqlite"]
 
 [dependencies]
 rowframe = { path = "../rowframe", default-features = false, features = ["postgres-async"] }
 rowframe-query-macros = { path = "macros" }
+serde = { version = "1", optional = true }
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "io-util", "time", "net"] }

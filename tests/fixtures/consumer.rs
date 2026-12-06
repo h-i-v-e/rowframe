@@ -1,4 +1,4 @@
-use rowframe_query::{Error, QueryExecutor, SingleRow, query_row};
+use rf::{Error, QueryExecutor, SingleRow, query_row};
 
 #[query_row(queries(
     all = "SELECT id, email, display_name FROM account ORDER BY id",
@@ -45,4 +45,17 @@ pub struct AccountEmail;
 
 pub fn joined_field_type(account: AccountEmail<'_>) -> Option<&str> {
     account.email
+}
+
+#[cfg(any(feature = "json-output", feature = "probe-json"))]
+pub fn serialize_results(
+    many: &rf::TypedResponse<rf::Response<'_>, Account<'static>>,
+    borrowed: &Option<SingleRow<rf::Response<'_>, Account<'static>>>,
+    owned: &Option<AccountId>,
+) -> serde_json::Result<[String; 3]> {
+    Ok([
+        serde_json::to_string(many)?,
+        serde_json::to_string(borrowed)?,
+        serde_json::to_string(owned)?,
+    ])
 }
