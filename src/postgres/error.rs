@@ -10,16 +10,12 @@ pub enum PostgresError {
     /// Authentication failed.
     Authentication(&'static str),
     /// The session already has an open or failed transaction.
-    #[cfg(feature = "postgres-async")]
     TransactionAlreadyOpen,
     /// The guarded transaction has already ended.
-    #[cfg(feature = "postgres-async")]
     TransactionNotActive,
     /// PostgreSQL rolled the transaction back instead of committing it.
-    #[cfg(feature = "postgres-async")]
     TransactionRolledBack,
     /// The connection failed before the result of `COMMIT` could be confirmed.
-    #[cfg(feature = "postgres-async")]
     CommitOutcomeUnknown(Box<Error>),
     /// TLS connection or certificate validation failed.
     #[cfg(feature = "postgres-tls")]
@@ -66,17 +62,13 @@ impl fmt::Display for PostgresError {
             Self::Authentication(message) => {
                 write!(out, "PostgreSQL authentication failed: {message}")
             }
-            #[cfg(feature = "postgres-async")]
             Self::TransactionAlreadyOpen => {
                 out.write_str("a PostgreSQL transaction is already open")
             }
-            #[cfg(feature = "postgres-async")]
             Self::TransactionNotActive => out.write_str("the PostgreSQL transaction has ended"),
-            #[cfg(feature = "postgres-async")]
             Self::TransactionRolledBack => {
                 out.write_str("the PostgreSQL transaction was rolled back")
             }
-            #[cfg(feature = "postgres-async")]
             Self::CommitOutcomeUnknown(error) => {
                 write!(out, "PostgreSQL commit outcome is unknown: {error}")
             }
@@ -107,7 +99,6 @@ impl fmt::Display for PostgresError {
 impl std::error::Error for PostgresError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(feature = "postgres-async")]
             Self::CommitOutcomeUnknown(error) => Some(error.as_ref()),
             #[cfg(feature = "postgres-tls")]
             Self::Tls(error) => Some(error),

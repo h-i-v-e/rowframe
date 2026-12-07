@@ -1,11 +1,14 @@
 use std::ops::{Deref, DerefMut};
 
 use super::receive::TransactionCommand;
-use super::{IDENTIFIER_COMMAND_LEN, PostgresError, PostgresTransactionStatus, identifier_command};
+use super::transaction_control::{
+    active_status, complete_command, complete_commit, require_idle, savepoint_sql,
+};
+use super::{IDENTIFIER_COMMAND_LEN, PostgresError, PostgresTransactionStatus};
 use crate::Error;
 
 use PostgresTransactionStatus::{FailedTransaction, Idle, InTransaction};
-use TransactionCommand::{Begin, Commit, Release, Rollback, Savepoint};
+use TransactionCommand::{Begin, Release, Rollback, Savepoint};
 
 pub(super) mod private {
     use std::future::Future;
@@ -41,12 +44,10 @@ pub struct Transaction<'connection, C: TransactionConnection> {
 }
 
 impl<'connection, C: TransactionConnection> Transaction<'connection, C> {
-    pub(super) async fn start(connection: &'connection mut C) -> Result<Self, Error> {
-        if connection.status().ok_or_else(closed)? != Idle {
-            return Err(PostgresError::TransactionAlreadyOpen.into());
-        }
+    pub(super) async fn start(connection: &'connection mut C, sql: &str) -> Result<Self, Error> {
+        require_idle(connection.status())?;
         let mut transaction = Self { connection };
-        transaction.command("BEGIN", Begin, InTransaction).await?;
+        transaction.command(sql, Begin, InTransaction).await?;
         Ok(transaction)
     }
 
@@ -63,29 +64,20 @@ impl<'connection, C: TransactionConnection> Transaction<'connection, C> {
     /// Cancelling an in-progress commit closes the connection and can leave the
     /// outcome unknown.
     pub async fn commit(self) -> Result<(), Error> {
-        if self.active_status()? == FailedTransaction {
+        if active_status(self.connection.status())? == FailedTransaction {
             self.rollback().await?;
             return Err(PostgresError::TransactionRolledBack.into());
         }
 
         let result = self.connection.execute_control("COMMIT").await;
-        match (result, self.connection.status()) {
-            (Ok(result), Some(Idle)) if result.command_is(Commit) => Ok(()),
-            (Ok(result), Some(Idle)) if result.command_is(Rollback) => {
-                Err(PostgresError::TransactionRolledBack.into())
-            }
-            (Err(error), Some(_)) => Err(error),
-            (Err(error), None) => Err(PostgresError::CommitOutcomeUnknown(Box::new(error)).into()),
-            (Ok(_), _) => {
-                self.connection.discard();
-                Err(PostgresError::CommitOutcomeUnknown(Box::new(unexpected_completion())).into())
-            }
-        }
+        complete_commit(result, self.connection.status(), || {
+            self.connection.discard();
+        })
     }
 
     /// Roll back the transaction and leave the connection ready for reuse.
     pub async fn rollback(mut self) -> Result<(), Error> {
-        self.active_status()?;
+        active_status(self.connection.status())?;
         self.command("ROLLBACK", Rollback, Idle).await
     }
 
@@ -111,25 +103,15 @@ impl<'connection, C: TransactionConnection> Transaction<'connection, C> {
             .await
     }
 
-    fn active_status(&self) -> Result<PostgresTransactionStatus, Error> {
-        match self.connection.status() {
-            Some(status @ (InTransaction | FailedTransaction)) => Ok(status),
-            Some(Idle) => Err(PostgresError::TransactionNotActive.into()),
-            None => Err(closed()),
-        }
-    }
-
     async fn savepoint_command(
         &mut self,
         prefix: &str,
         tag: TransactionCommand,
         name: &str,
     ) -> Result<(), Error> {
-        self.active_status()?;
+        active_status(self.connection.status())?;
         let mut buffer = [0; IDENTIFIER_COMMAND_LEN];
-        let sql = identifier_command(prefix, name, &mut buffer).ok_or(Error::InvalidInput(
-            "PostgreSQL savepoint names must occupy 1–63 bytes and contain no NUL",
-        ))?;
+        let sql = savepoint_sql(prefix, name, &mut buffer)?;
         self.command(sql, tag, InTransaction).await
     }
 
@@ -140,12 +122,9 @@ impl<'connection, C: TransactionConnection> Transaction<'connection, C> {
         status: PostgresTransactionStatus,
     ) -> Result<(), Error> {
         let result = self.connection.execute_control(sql).await?;
-        if result.command_is(tag) && self.connection.status() == Some(status) {
-            Ok(())
-        } else {
+        complete_command(result, self.connection.status(), tag, status, || {
             self.connection.discard();
-            Err(unexpected_completion())
-        }
+        })
     }
 }
 
@@ -169,12 +148,4 @@ impl<C: TransactionConnection> Drop for Transaction<'_, C> {
             self.connection.discard();
         }
     }
-}
-
-fn closed() -> Error {
-    Error::Protocol("PostgreSQL connection is closed")
-}
-
-fn unexpected_completion() -> Error {
-    Error::Protocol("unexpected PostgreSQL transaction command completion")
 }

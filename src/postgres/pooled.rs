@@ -20,11 +20,12 @@ use super::statement_cache::CachedRequest;
 #[cfg(feature = "postgres-async-tls")]
 use super::tls::PostgresTlsConfig;
 use super::transaction::private::Session;
+use super::transaction_control::BEGIN_COMMAND_LEN;
 use super::{
     BufferPool, ExecuteResult, PooledResponse, PostgresCredentials, PostgresFormat, PostgresFormats,
 };
 use super::{ParamType, ToSql};
-use super::{Transaction, TransactionConnection};
+use super::{Transaction, TransactionConnection, TransactionOptions};
 use super::{prepare_message, query_message};
 use crate::{Error, FromSql, Response, RowSource, Rows, projection};
 
@@ -104,7 +105,16 @@ impl PooledPostgresConnection<TlsStream<TcpStream>> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> PooledPostgresConnection<S> {
     /// Begin a transaction that exclusively borrows this connection.
     pub async fn begin(&mut self) -> Result<Transaction<'_, Self>, Error> {
-        Transaction::start(self).await
+        Transaction::start(self, "BEGIN").await
+    }
+
+    /// Begin a transaction with explicit isolation or access settings.
+    pub async fn begin_with(
+        &mut self,
+        options: TransactionOptions,
+    ) -> Result<Transaction<'_, Self>, Error> {
+        let mut buffer = [0; BEGIN_COMMAND_LEN];
+        Transaction::start(self, options.begin_sql(&mut buffer)).await
     }
 }
 

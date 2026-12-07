@@ -10,8 +10,10 @@ use std::path::Path;
 #[cfg(feature = "postgres-tls")]
 use super::PostgresTlsConfig;
 use super::param::Parameters;
+use super::transaction_control::BEGIN_COMMAND_LEN;
 use super::{
-    ExecuteResult, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, ToSql,
+    BlockingTransaction, ExecuteResult, ParamType, PostgresCredentials, PostgresFormat,
+    PostgresFormats, PostgresTransactionStatus, ToSql, TransactionOptions,
 };
 use crate::{Connection, Error, Response, Statement};
 
@@ -85,6 +87,40 @@ impl<'buffer> PostgresConnection<'buffer> {
             buffer,
             parameter_buffer: Vec::new(),
         })
+    }
+
+    /// Return whether the local connection has closed.
+    pub fn is_closed(&self) -> bool {
+        self.database.stream.is_none()
+    }
+
+    /// Return the last transaction status reported by PostgreSQL.
+    /// Returns `None` if the local connection is closed.
+    pub fn transaction_status(&self) -> Option<PostgresTransactionStatus> {
+        self.database
+            .stream
+            .as_ref()
+            .map(|_| self.database.transaction_status)
+    }
+
+    /// Begin a transaction that exclusively borrows this connection.
+    pub fn begin(&mut self) -> Result<BlockingTransaction<'_, 'buffer>, Error> {
+        BlockingTransaction::start(self, "BEGIN")
+    }
+
+    /// Begin a transaction with explicit isolation or access settings.
+    pub fn begin_with(
+        &mut self,
+        options: TransactionOptions,
+    ) -> Result<BlockingTransaction<'_, 'buffer>, Error> {
+        let mut buffer = [0; BEGIN_COMMAND_LEN];
+        BlockingTransaction::start(self, options.begin_sql(&mut buffer))
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.database.stream = None;
+        self.database.unread = 0..0;
+        self.database.has_prepared = false;
     }
 
     /// Execute a query with the field count read from each wire row.
@@ -310,6 +346,7 @@ struct Database {
     stream: Option<Transport>,
     unread: Range<usize>,
     has_prepared: bool,
+    transaction_status: PostgresTransactionStatus,
 }
 
 impl Database {
@@ -386,11 +423,12 @@ impl Database {
             let frame = read_frame(&mut stream, &mut reader, false)?;
             match startup.accept(frame)? {
                 StartupAction::Continue => {}
-                StartupAction::Ready(_status) => {
+                StartupAction::Ready(transaction_status) => {
                     return Ok(Self {
                         stream: Some(stream),
                         unread: reader.unread(),
                         has_prepared: false,
+                        transaction_status,
                     });
                 }
                 StartupAction::Password {
@@ -438,12 +476,9 @@ impl Database {
                 matches!(mode, ResultMode::Discard),
             )
             .map_err(|error| exchange.read_error(error))?;
-            if let Some(CompletedExchange {
-                status: _status,
-                result,
-            }) = exchange.accept(frame)?
-            {
+            if let Some(CompletedExchange { status, result }) = exchange.accept(frame)? {
                 self.unread = reader.unread();
+                self.transaction_status = status;
                 self.stream = Some(stream);
                 return result;
             }
@@ -517,6 +552,56 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn blocking_commit_reports_an_unknown_outcome_when_the_server_disconnects() {
+        let (socket, mut server) = UnixStream::pair().unwrap();
+        for stream in [&socket, &server] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        let server = std::thread::spawn(move || {
+            for sql in [b"BEGIN".as_slice(), b"COMMIT"] {
+                for tag in b"PBES" {
+                    let mut header = [0; 5];
+                    server.read_exact(&mut header).unwrap();
+                    assert_eq!(header[0], *tag);
+                    let size = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4;
+                    let mut body = [0; 32];
+                    server.read_exact(&mut body[..size]).unwrap();
+                    if *tag == b'P' {
+                        assert_eq!(&body[..size], [b"\0", sql, b"\0\0\0"].concat());
+                    }
+                }
+                if sql == b"BEGIN" {
+                    server
+                        .write_all(b"1\0\0\0\x042\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")
+                        .unwrap();
+                }
+            }
+        });
+
+        let mut buffer = Vec::new();
+        let mut connection = PostgresConnection {
+            database: Database {
+                stream: Some(Transport::Unix(socket)),
+                unread: 0..0,
+                has_prepared: false,
+                transaction_status: PostgresTransactionStatus::Idle,
+            },
+            buffer: &mut buffer,
+            parameter_buffer: Vec::new(),
+        };
+
+        let transaction = connection.begin().unwrap();
+        assert!(matches!(
+            transaction.commit(),
+            Err(Error::Postgres(PostgresError::CommitOutcomeUnknown(_)))
+        ));
+        assert!(connection.is_closed());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn one_off_queries_omit_describe_and_reuse_the_socket_after_a_server_error() {
         let (socket, mut server) = UnixStream::pair().unwrap();
         socket
@@ -532,6 +617,7 @@ mod tests {
                 stream: Some(Transport::Unix(socket)),
                 unread: 0..0,
                 has_prepared: false,
+                transaction_status: PostgresTransactionStatus::Idle,
             },
             buffer: &mut buffer,
             parameter_buffer: Vec::new(),
@@ -588,6 +674,7 @@ mod tests {
                 stream: Some(Transport::Unix(socket)),
                 unread: 0..0,
                 has_prepared: false,
+                transaction_status: PostgresTransactionStatus::Idle,
             },
             buffer: &mut buffer,
             parameter_buffer: Vec::new(),

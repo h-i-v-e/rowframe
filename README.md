@@ -233,7 +233,7 @@ a missing row from SQL NULL, use an optional scalar type. For example,
 `Some(None)` for a NULL value. Both methods report extra rows or columns as
 errors. Blocking connections call the methods without `.await`.
 
-## Command results and async transactions
+## Command results and transactions
 
 Use `execute` on a PostgreSQL connection or prepared statement to obtain
 `ExecuteResult::rows_affected()` from the server's command completion.
@@ -244,11 +244,28 @@ To count rows already in a raw, pooled, or typed response, use
 decoding their fields. Normal row iteration and Serde serialization need no
 counting pass.
 
-Async PostgreSQL connections provide `begin().await`, which borrows the
-connection until the guard commits or rolls back. The guard supports named
-savepoints. Dropping an unfinished guard closes the connection so a pool
-cannot hand an open transaction to the next caller. A lost commit
-acknowledgment is reported as `PostgresError::CommitOutcomeUnknown`.
+Blocking and async PostgreSQL connections provide `begin()` with the session
+defaults and `begin_with(options)` for explicit transaction settings. The guard
+borrows the connection until commit or rollback and supports named savepoints.
+Dropping an unfinished guard closes the connection so PostgreSQL rolls back the
+transaction. A lost commit acknowledgment returns
+`PostgresError::CommitOutcomeUnknown`.
+
+A blocking migration preview can hold a read-only snapshot for its catalog queries.
+
+```rust,ignore
+use rowframe::Connection;
+use rowframe::postgres::{IsolationLevel, TransactionOptions};
+
+let options = TransactionOptions::new()
+    .isolation_level(IsolationLevel::RepeatableRead)
+    .read_only(true);
+let mut tx = db.begin_with(options)?;
+let tables: i64 = tx.query_scalar("SELECT count(*) FROM pg_catalog.pg_class", &[])?;
+tx.rollback()?;
+```
+
+Async connections await `begin_with` and the guard's database operations.
 
 ### Execute PostgreSQL scripts
 

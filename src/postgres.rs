@@ -4,6 +4,7 @@
 mod array;
 mod auth;
 mod blocking;
+mod blocking_transaction;
 mod encode;
 mod error;
 #[cfg(feature = "postgres-interval")]
@@ -12,6 +13,7 @@ mod param;
 #[cfg(feature = "postgres-postgis")]
 mod postgis;
 mod receive;
+mod transaction_control;
 pub mod types;
 
 #[cfg(any(
@@ -51,6 +53,7 @@ pub use asynchronous::{AsyncPostgresConnection, AsyncPostgresStatement};
 #[cfg(feature = "postgres-async")]
 pub use batches::PostgresRowBatches;
 pub use blocking::{PostgresConnection, PostgresStatement};
+pub use blocking_transaction::BlockingTransaction;
 #[cfg(feature = "postgres-async")]
 pub use buffer_pool::{BufferPool, PooledResponse};
 pub use error::PostgresError;
@@ -63,13 +66,12 @@ pub use param::{EncodedParameter, Param, ParamType, ParameterBuffer, ToSql};
 pub use pooled::{PooledPostgresConnection, PooledPostgresStatement, PooledResponseRef};
 #[cfg(feature = "postgres-postgis")]
 pub use postgis::GeographyPoint;
-pub use receive::ExecuteResult;
-#[cfg(feature = "postgres-async")]
-pub use receive::PostgresTransactionStatus;
+pub use receive::{ExecuteResult, PostgresTransactionStatus};
 #[cfg(feature = "postgres-tls")]
 pub use tls::PostgresTlsConfig;
 #[cfg(feature = "postgres-async")]
 pub use transaction::{Transaction, TransactionConnection};
+pub use transaction_control::{IsolationLevel, TransactionOptions};
 #[cfg(feature = "postgres-async")]
 pub use type_cache::PostgresTypeOids;
 
@@ -116,12 +118,9 @@ fn prepare_message<'a>(
     ))
 }
 
-#[cfg(feature = "postgres-async")]
 const MAX_IDENTIFIER_BYTES: usize = 63;
-#[cfg(feature = "postgres-async")]
 const IDENTIFIER_COMMAND_LEN: usize = "ROLLBACK TO SAVEPOINT ".len() + 2 + 2 * MAX_IDENTIFIER_BYTES;
 
-#[cfg(feature = "postgres-async")]
 fn identifier_command<'a>(
     prefix: &str,
     name: &str,

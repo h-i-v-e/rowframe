@@ -10,8 +10,8 @@ use rowframe::postgres::PostgresTlsConfig;
 #[cfg(feature = "postgres-async")]
 use rowframe::postgres::{AsyncPostgresConnection, PostgresListener};
 use rowframe::postgres::{
-    Param, ParamType, PostgresConnection, PostgresCredentials, PostgresError, PostgresFormat,
-    PostgresFormats, ToSql, types as pg_types,
+    IsolationLevel, Param, ParamType, PostgresConnection, PostgresCredentials, PostgresError,
+    PostgresFormat, PostgresFormats, ToSql, TransactionOptions, types as pg_types,
 };
 use rowframe::{Connection, Error, Field, Response, RowSource, Statement};
 #[cfg(feature = "postgres-async")]
@@ -367,6 +367,108 @@ fn postgres_tcp_batch_execute() {
     assert!(buffer.capacity() < 32 * 32768);
 }
 
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and the ROWFRAME_PG_* test settings"]
+fn postgres_tcp_blocking_transactions() {
+    use rowframe::postgres::PostgresTransactionStatus::{FailedTransaction, Idle, InTransaction};
+
+    let pg = LivePostgres::from_env();
+    let mut reader_buffer = Vec::new();
+    let mut writer_buffer = Vec::new();
+    let mut reader =
+        PostgresConnection::connect_tcp(pg.address.as_str(), pg.credentials(), &mut reader_buffer)
+            .unwrap();
+    let mut writer =
+        PostgresConnection::connect_tcp(pg.address.as_str(), pg.credentials(), &mut writer_buffer)
+            .unwrap();
+    let table = format!("rowframe_transaction_snapshot_{}", std::process::id());
+    let presence = "SELECT count(*) FROM pg_catalog.pg_class WHERE relname = $1";
+
+    let mut snapshot = reader
+        .begin_with(
+            TransactionOptions::new()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true),
+        )
+        .unwrap();
+    assert_eq!(snapshot.transaction_status(), Some(InTransaction));
+    assert_eq!(
+        snapshot.query_scalar::<i64>(presence, &[&table]).unwrap(),
+        0
+    );
+    writer
+        .batch_execute(&format!(
+            "CREATE TEMP TABLE {table} (id bigint PRIMARY KEY)"
+        ))
+        .unwrap();
+    assert_eq!(
+        snapshot.query_scalar::<i64>(presence, &[&table]).unwrap(),
+        0
+    );
+
+    let savepoint = "read-only \"check";
+    snapshot.savepoint(savepoint).unwrap();
+    let denied = snapshot.batch_execute("CREATE TABLE rowframe_read_only_check (id bigint)");
+    assert!(matches!(
+        denied,
+        Err(Error::Postgres(error)) if error.sqlstate() == Some("25006")
+    ));
+    assert_eq!(snapshot.transaction_status(), Some(FailedTransaction));
+    snapshot.rollback_to(savepoint).unwrap();
+    snapshot.release_savepoint(savepoint).unwrap();
+    snapshot.commit().unwrap();
+    assert_eq!(reader.transaction_status(), Some(Idle));
+    assert_eq!(reader.query_scalar::<i64>(presence, &[&table]).unwrap(), 1);
+
+    writer
+        .batch_execute("SET default_transaction_read_only = on")
+        .unwrap();
+    let mut transaction = writer
+        .begin_with(
+            TransactionOptions::new()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .read_only(false),
+        )
+        .unwrap();
+    assert!(
+        transaction
+            .query_scalar::<bool>(
+                "SELECT current_setting('transaction_isolation') = 'read committed'
+                     AND current_setting('transaction_read_only') = 'off'",
+                &[],
+            )
+            .unwrap()
+    );
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    transaction.batch_execute(&insert).unwrap();
+    assert!(matches!(
+        transaction.batch_execute(&insert),
+        Err(Error::Postgres(error)) if error.sqlstate() == Some("23505")
+    ));
+    assert!(matches!(
+        transaction.commit(),
+        Err(Error::Postgres(PostgresError::TransactionRolledBack))
+    ));
+    assert_eq!(writer.transaction_status(), Some(Idle));
+    assert_eq!(
+        writer
+            .query_scalar::<i64>(&format!("SELECT count(*) FROM {table}"), &[])
+            .unwrap(),
+        0
+    );
+
+    writer.batch_execute("BEGIN").unwrap();
+    assert!(matches!(
+        writer.begin(),
+        Err(Error::Postgres(PostgresError::TransactionAlreadyOpen))
+    ));
+    writer.batch_execute("ROLLBACK").unwrap();
+    assert_eq!(writer.transaction_status(), Some(Idle));
+    drop(writer.begin().unwrap());
+    assert!(writer.is_closed());
+    assert_eq!(writer.transaction_status(), None);
+}
+
 #[cfg(feature = "postgres-tls")]
 #[test]
 #[ignore = "requires a TLS PostgreSQL server and ROWFRAME_PG_TCP, ROWFRAME_PG_USER, ROWFRAME_PG_DATABASE, ROWFRAME_PG_PASSWORD, ROWFRAME_PG_TLS_NAME, ROWFRAME_PG_CA"]
@@ -422,7 +524,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[cfg(feature = "postgres-async")]
-async fn check_async<S: AsyncRead + AsyncWrite + Unpin>(
+async fn check_async<S: AsyncRead + AsyncWrite + Unpin + Send>(
     connection: &mut AsyncPostgresConnection<'_, S>,
     addresses: &Range<usize>,
     tls: bool,
@@ -491,6 +593,26 @@ async fn check_async<S: AsyncRead + AsyncWrite + Unpin>(
             .unwrap(),
         None
     );
+
+    let mut snapshot = connection
+        .begin_with(
+            TransactionOptions::new()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    assert!(
+        snapshot
+            .query_scalar::<bool>(
+                "SELECT current_setting('transaction_isolation') = 'repeatable read'
+                     AND current_setting('transaction_read_only') = 'on'",
+                &[],
+            )
+            .await
+            .unwrap()
+    );
+    snapshot.rollback().await.unwrap();
 }
 
 #[cfg(feature = "postgres-async")]
@@ -989,12 +1111,17 @@ fn postgres_async_tls_pooled_results() {
         )
         .await
         .unwrap();
-        db.batch_execute(
+        let mut tx = db
+            .begin_with(TransactionOptions::new().isolation_level(IsolationLevel::Serializable))
+            .await
+            .unwrap();
+        tx.batch_execute(
             "CREATE TEMP TABLE rowframe_batch_tls (id bigint NOT NULL);
              INSERT INTO rowframe_batch_tls VALUES (7) RETURNING id;",
         )
         .await
         .unwrap();
+        tx.commit().await.unwrap();
         assert_eq!(
             db.query_scalar_optional::<Option<i64>>("SELECT NULL::bigint", &[])
                 .await

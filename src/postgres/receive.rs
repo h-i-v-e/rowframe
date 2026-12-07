@@ -123,7 +123,6 @@ pub enum PostgresTransactionStatus {
 #[derive(Clone, Copy, Debug)]
 pub struct ExecuteResult {
     rows_affected: u64,
-    #[cfg(feature = "postgres-async")]
     transaction_command: TransactionCommand,
 }
 
@@ -132,7 +131,6 @@ impl ExecuteResult {
     pub const fn from_rows_affected(rows_affected: u64) -> Self {
         Self {
             rows_affected,
-            #[cfg(feature = "postgres-async")]
             transaction_command: TransactionCommand::Other,
         }
     }
@@ -142,13 +140,11 @@ impl ExecuteResult {
         self.rows_affected
     }
 
-    #[cfg(feature = "postgres-async")]
     pub(super) fn command_is(&self, expected: TransactionCommand) -> bool {
         self.transaction_command == expected
     }
 }
 
-#[cfg(feature = "postgres-async")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TransactionCommand {
     Begin,
@@ -433,7 +429,6 @@ fn read_command_tag(tag: &[u8]) -> Result<ExecuteResult, Error> {
         _ => {
             return Ok(ExecuteResult {
                 rows_affected: 0,
-                #[cfg(feature = "postgres-async")]
                 transaction_command: match tag {
                     b"BEGIN" => TransactionCommand::Begin,
                     b"COMMIT" => TransactionCommand::Commit,
