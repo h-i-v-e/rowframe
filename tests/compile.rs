@@ -72,6 +72,8 @@ sqlite-fixtures = ["rf/sqlite-test"]
     check_catalog_snapshot(root, &consumer);
     fs::write(&schema, SCHEMA).unwrap();
     check_sqlite_feature(root, &consumer);
+    check_concatenated_query_files(root, &consumer);
+    check_fragment_diagnostics(root, &consumer);
     fs::write(&consumer, CONSUMER).unwrap();
 
     fs::write(&named_by_id, NAMED_BY_ID.replace(":id", ":unknown")).unwrap();
@@ -145,6 +147,109 @@ sqlite-fixtures = ["rf/sqlite-test"]
             && diagnostic.contains("TypedResponse"),
         "expected the lookup to lose its optional result after removing the key: {diagnostic}"
     );
+}
+
+fn check_concatenated_query_files(root: &Path, consumer: &Path) {
+    fs::write(
+        consumer,
+        r#"
+use rf::{Error, QueryExecutor, SingleRow, TypedResponse, query_row};
+
+#[query_row(
+    queries(
+        by_id(id: i64) = concat!(ACCOUNT_SELECT, BY_ID),
+        by_email(email: &str) = concat!(ACCOUNT_SELECT, " WHERE email = $1"),
+    ),
+    fragments(
+        ACCOUNT_SELECT = file("db/account_select.sql"),
+        BY_ID = concat!(" ", file("db/account_filter.sql")),
+    ),
+)]
+pub struct Account;
+
+pub async fn lookup<C: QueryExecutor>(
+    db: &mut C,
+) -> Result<Option<SingleRow<C::Response<'_>, Account<'static>>>, Error> {
+    Account::by_id(db, 42).await
+}
+
+pub async fn lookup_by_email<'a, C: QueryExecutor>(
+    db: &'a mut C,
+    email: &str,
+) -> Result<TypedResponse<C::Response<'a>, Account<'static>>, Error> {
+    Account::by_email(db, email).await
+}
+"#,
+    )
+    .unwrap();
+    let select = root.join("db/account_select.sql");
+    let filter = root.join("db/account_filter.sql");
+    fs::write(&select, "SELECT id, email FROM account").unwrap();
+    fs::write(&filter, "WHERE id = $1").unwrap();
+    let composed = check(root, &[]);
+    assert!(
+        composed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&composed.stderr)
+    );
+
+    fs::write(&filter, "WHERE id >= $1").unwrap();
+    let wider = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&wider.stderr);
+    assert!(
+        !wider.status.success()
+            && diagnostic.contains("mismatched types")
+            && diagnostic.contains("TypedResponse"),
+        "expected a many-row result after changing the filter: {diagnostic}"
+    );
+
+    fs::write(&filter, "WHERE id = $1").unwrap();
+    let restored = check(root, &[]);
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+
+    fs::write(&select, "SELECT id, missing_email FROM account").unwrap();
+    let invalid = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        !invalid.status.success() && diagnostic.contains("missing_email"),
+        "expected a schema error after changing the projection: {diagnostic}"
+    );
+}
+
+fn check_fragment_diagnostics(root: &Path, consumer: &Path) {
+    fs::write(
+        consumer,
+        r#"
+use rf::query_row;
+
+#[query_row(queries(read = concat!(MISSING, " ORDER BY id")))]
+struct Unknown;
+
+#[query_row(fragments(BASE = "SELECT id", BASE = "SELECT email"), queries(read = BASE))]
+struct Duplicate;
+
+#[query_row(fragments(FIRST = concat!(SECOND, " "), SECOND = FIRST), queries(read = FIRST))]
+struct Cycle;
+"#,
+    )
+    .unwrap();
+    let invalid = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&invalid.stderr);
+    assert!(!invalid.status.success(), "{diagnostic}");
+    for expected in [
+        "unknown SQL fragment `MISSING`",
+        "duplicate SQL fragment `BASE`",
+        "cyclic SQL fragment reference to `FIRST`",
+    ] {
+        assert!(
+            diagnostic.contains(expected),
+            "expected {expected}: {diagnostic}"
+        );
+    }
 }
 
 fn check_sqlite_feature(root: &Path, consumer: &Path) {

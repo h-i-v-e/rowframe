@@ -38,6 +38,43 @@ The file `db/queries/account_by_id.sql` can contain:
 SELECT id, email FROM account WHERE id = $1
 ```
 
+Use `concat!` to assemble a statement from string literals and `file(...)`
+fragments. For example, if `db/queries/account_projection.sql` contains
+`SELECT id, email FROM account`, write:
+
+```ignore
+#[query_row(queries(
+    by_id(id: i64) = concat!(
+        file("db/queries/account_projection.sql"),
+        " WHERE id = $1",
+    ),
+))]
+pub struct Account;
+```
+
+The parts are joined verbatim. Include any spaces or newlines your SQL needs.
+Nested `concat!` calls work too. Each file is tracked relative to the declaring
+crate's manifest directory. The PostgreSQL schema checks and result inference
+use the assembled SQL. `sqlite_queries(...)` accepts the same composition syntax.
+
+Declare shared SQL constants in `fragments(...)` and use their names in
+several queries:
+
+```ignore
+#[query_row(
+    fragments(ACCOUNT_SELECT = "SELECT id, email FROM account"),
+    queries(
+        by_id(id: i64) = concat!(ACCOUNT_SELECT, " WHERE id = $1"),
+        by_email(email: &str) = concat!(ACCOUNT_SELECT, " WHERE email = $1"),
+    ),
+)]
+pub struct Account;
+```
+
+Fragment names are scoped to the `query_row` declaration. They can also be
+used in `sqlite_queries(...)` or as the entire query. A fragment can be a
+literal, a `file(...)`, or a `concat!` expression using other fragments.
+
 Declare Rust parameters in PostgreSQL placeholder order. Repeated uses of a
 placeholder bind the same argument. Query output names become fields. Give
 computed columns and ambiguous output names explicit aliases. Each query on

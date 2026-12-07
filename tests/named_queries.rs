@@ -9,22 +9,22 @@ struct MembershipArgs<'a> {
 
 #[query_row(
     schema = "tests/fixtures/named_schema.sql",
+    fragments(
+        FIND_MEMBERSHIP = file("tests/fixtures/named_membership.sql"),
+        FIND_SQLITE = "SELECT tenant_id, email, display_name FROM account_membership
+            WHERE email = :email AND tenant_id = :tenant_id",
+        MATCHING_NAME = " AND (:display_name IS NULL OR display_name = :display_name)",
+    ),
     queries(
         insert(args: &MembershipArgs<'_>) = "INSERT INTO account_membership (tenant_id, email, display_name)
             VALUES (:tenant_id, :email, :display_name)
             RETURNING tenant_id, email, display_name",
-        find(args: &MembershipArgs<'_>) = file("tests/fixtures/named_membership.sql"),
-        find_matching_name(args: &MembershipArgs<'_>) = "SELECT tenant_id, email, display_name
-            FROM account_membership
-            WHERE (:display_name IS NULL OR display_name = :display_name)
-              AND tenant_id = :tenant_id AND email = :email",
+        find(args: &MembershipArgs<'_>) = FIND_MEMBERSHIP,
+        find_matching_name(args: &MembershipArgs<'_>) = concat!(FIND_MEMBERSHIP, MATCHING_NAME),
     ),
     sqlite_queries(
-        find = "SELECT tenant_id, email, display_name FROM account_membership
-            WHERE email = :email AND tenant_id = :tenant_id AND tenant_id = :tenant_id",
-        find_matching_name = "SELECT tenant_id, email, display_name FROM account_membership
-            WHERE email = :email AND tenant_id = :tenant_id
-              AND (:display_name IS NULL OR display_name = :display_name)",
+        find = concat!(FIND_SQLITE, " AND tenant_id = :tenant_id"),
+        find_matching_name = concat!(FIND_SQLITE, MATCHING_NAME),
     ),
 )]
 #[derive(Debug, PartialEq, Eq)]

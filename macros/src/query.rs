@@ -89,11 +89,11 @@ pub(crate) fn expand(
     let mut methods = Vec::with_capacity(options.queries.len());
     for query in &options.queries {
         let name = query.name.unraw().to_string();
-        let sql = query.sql.load(&manifest_dir)?;
+        let sql = query.sql.load(&manifest_dir, &options.fragments)?;
         #[cfg(feature = "sqlite-test")]
         let sqlite = sqlite_queries
             .get(&name)
-            .map(|sql| sql.load(&manifest_dir))
+            .map(|sql| sql.load(&manifest_dir, &options.fragments))
             .transpose()?;
         let (description, execution) = prepare_query(
             query,
