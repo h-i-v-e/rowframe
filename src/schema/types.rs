@@ -51,7 +51,7 @@ pub enum ColumnType {
     Json { binary: bool },
     /// Array with a declared element type.
     Array(Box<ColumnType>),
-    /// A supported PostgreSQL type whose definition is engine-specific.
+    /// A PostgreSQL-native type or a schema-qualified custom type.
     PostgresSpecific(String),
 }
 
@@ -75,6 +75,11 @@ pub enum DefaultValue {
 }
 
 impl ColumnType {
+    /// Parse a built-in PostgreSQL column type and normalize its aliases.
+    pub fn parse_postgres_builtin(sql: &str) -> Option<Self> {
+        crate::postgres::sql::canonical_type(sql).map(Self::from_postgres)
+    }
+
     pub(crate) fn from_postgres(spelling: String) -> Self {
         if let Some(element) = spelling.strip_suffix("[]") {
             return Self::Array(Box::new(Self::from_postgres(element.to_owned())));

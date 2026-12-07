@@ -3,8 +3,8 @@ use sqlparser::ast::{Cte, SetExpr, SetOperator, TableAlias, With};
 use crate::query::dialect::QueryDialect;
 
 use super::{
-    Analyzer, Projection, QueryTypeError, Scope, close_columns, error_unsupported, query, set_expr,
-    type_mismatch,
+    Analyzer, Projection, QueryTypeError, Scope, close_columns, error_unsupported, query,
+    returning, set_expr, type_mismatch,
 };
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ pub(in crate::query) struct Ctes<'a> {
 struct CteEntry {
     name: String,
     columns: Option<Vec<Projection>>,
+    returns_rows: bool,
 }
 
 impl Ctes<'_> {
@@ -29,6 +30,12 @@ impl Ctes<'_> {
             .iter()
             .find(|entry| analyzer.same_identifier(&entry.name, name))
         {
+            if !entry.returns_rows {
+                return Err(error_unsupported(format!(
+                    "common table expression {} without RETURNING as a relation",
+                    entry.name,
+                )));
+            }
             return entry.columns.as_deref().map(Some).ok_or_else(|| {
                 QueryTypeError::UnknownTable {
                     name: entry.name.clone(),
@@ -69,6 +76,7 @@ pub(in crate::query) fn with_ctes<T>(
             ctes.entries.push(CteEntry {
                 name,
                 columns: Some(columns),
+                returns_rows: !returning::query_is_command(&cte.query),
             });
         }
     }
@@ -86,6 +94,7 @@ fn declare_all(
         ctes.entries.push(CteEntry {
             name,
             columns: None,
+            returns_rows: !returning::query_is_command(&cte.query),
         });
     }
     Ok(())

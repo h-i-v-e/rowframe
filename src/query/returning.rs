@@ -8,6 +8,25 @@ use super::dialect::QueryDialect;
 use super::resolve::{Ctes, Relation, Scope, from, project, query, target, with_ctes};
 use super::{Analyzer, ExprType, Projection, QueryTypeError, error_unsupported, type_mismatch};
 
+pub(super) fn is_command(statement: &Statement) -> bool {
+    match statement {
+        Statement::Query(query) => query_is_command(query),
+        Statement::Insert(insert) => insert.returning.is_none(),
+        Statement::Update(update) => update.returning.is_none(),
+        Statement::Delete(delete) => delete.returning.is_none(),
+        _ => false,
+    }
+}
+
+pub(super) fn query_is_command(query: &Query) -> bool {
+    match query.body.as_ref() {
+        SetExpr::Insert(statement) | SetExpr::Update(statement) | SetExpr::Delete(statement) => {
+            is_command(statement)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn analyze(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     statement: &Statement,
@@ -62,11 +81,14 @@ impl<'a> Target<'a> {
     fn project(
         &self,
         analyzer: &Analyzer<'_, impl QueryDialect>,
-        items: &[SelectItem],
+        items: Option<&[SelectItem]>,
         target_relation: &Relation,
         statement_scope: &Scope<'_>,
         ctes: &Ctes<'_>,
     ) -> Result<Vec<Projection>, QueryTypeError> {
+        let Some(items) = items else {
+            return Ok(Vec::new());
+        };
         if !analyzer.dialect.rules().dml.returning_unaliased_target {
             return project(analyzer, items, statement_scope, ctes);
         }
@@ -92,7 +114,7 @@ fn analyze_insert(
     insert: &Insert,
     ctes: &Ctes<'_>,
 ) -> Result<Vec<Projection>, QueryTypeError> {
-    let items = returning_items(insert.returning.as_deref())?;
+    let items = returning_items(analyzer, insert.returning.as_deref())?;
     let TableObject::TableName(name) = &insert.table else {
         return Err(error_unsupported("INSERT target other than a named table"));
     };
@@ -215,7 +237,7 @@ fn analyze_update(
     update: &Update,
     ctes: &Ctes<'_>,
 ) -> Result<Vec<Projection>, QueryTypeError> {
-    let items = returning_items(update.returning.as_deref())?;
+    let items = returning_items(analyzer, update.returning.as_deref())?;
     let target = Target::from_table(&update.table)?;
     let relation = target.bind(analyzer)?;
     let auxiliary = match &update.from {
@@ -243,7 +265,7 @@ fn analyze_delete(
     delete: &Delete,
     ctes: &Ctes<'_>,
 ) -> Result<Vec<Projection>, QueryTypeError> {
-    let items = returning_items(delete.returning.as_deref())?;
+    let items = returning_items(analyzer, delete.returning.as_deref())?;
     let FromTable::WithFromKeyword(tables) = &delete.from else {
         return Err(error_unsupported("DELETE without FROM"));
     };
@@ -267,8 +289,14 @@ fn analyze_delete(
     target.project(analyzer, items, &relation, &scope, ctes)
 }
 
-fn returning_items(items: Option<&[SelectItem]>) -> Result<&[SelectItem], QueryTypeError> {
-    items.ok_or_else(|| error_unsupported("statement without RETURNING"))
+fn returning_items<'a>(
+    analyzer: &Analyzer<'_, impl QueryDialect>,
+    items: Option<&'a [SelectItem]>,
+) -> Result<Option<&'a [SelectItem]>, QueryTypeError> {
+    if items.is_none() && !analyzer.allow_commands {
+        return Err(error_unsupported("statement without RETURNING"));
+    }
+    Ok(items)
 }
 
 fn assign(
@@ -347,6 +375,7 @@ fn constrain_type(
     expected: &ExprType,
 ) -> Result<(), QueryTypeError> {
     if let ExprType::Known(expected) = expected {
+        analyzer.dialect.check_assignment(actual, expected)?;
         analyzer.constrain(actual, expected)?;
     }
     Ok(())

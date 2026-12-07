@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ::postgres::{Row, Transaction};
+use sqlparser::ast::{Expr, Ident};
 
 use crate::Error;
 use crate::model::{
@@ -8,7 +9,11 @@ use crate::model::{
     QualifiedName, Schema, Table,
 };
 
+use super::advanced_indexes::{ParsedIndexKey, PostgresIndex};
 use super::sql::{canonical_default, canonical_type};
+use super::type_migration::{self, CatalogTypes};
+use super::types::CustomTypes;
+use super::{checks, migration_plan::PostgresImplicitDrop};
 
 const RELATIONS: &str = r"
     WITH requested AS (
@@ -21,7 +26,16 @@ const RELATIONS: &str = r"
       FROM pg_catalog.pg_class AS c
       JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
       LEFT JOIN requested AS r ON r.schema_name = n.nspname AND r.table_name = c.relname
-     WHERE r.table_name IS NOT NULL OR (n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'f'))
+     WHERE r.table_name IS NOT NULL OR (
+               n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'f')
+               -- Extensions own their member relations even in managed namespaces.
+               AND NOT EXISTS (
+                   SELECT FROM pg_catalog.pg_depend AS d
+                    WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid
+                      AND d.objsubid = 0 AND d.refclassid = 'pg_catalog.pg_extension'::regclass
+                      AND d.deptype = 'e'
+               )
+           )
      ORDER BY n.nspname, c.relname
 ";
 
@@ -105,14 +119,21 @@ const COLUMNS: &str = r"
 ";
 
 const CONSTRAINTS: &str = r"
-    SELECT k.conname::text AS name, k.contype::text AS kind,
-           (k.convalidated AND NOT k.condeferrable AND NOT k.condeferred
+    SELECT k.conname::text AS name, k.contype::text AS kind, k.convalidated AS validated,
+           ((k.contype = 'c' OR k.convalidated) AND NOT k.condeferrable AND NOT k.condeferred
                AND k.conislocal AND k.coninhcount = 0 AND k.conparentid = 0
                AND COALESCE((pg_catalog.to_jsonb(k)->>'conenforced')::boolean, true)
                AND NOT COALESCE((pg_catalog.to_jsonb(k)->>'conperiod')::boolean, false)
                AND (k.contype <> 'f' OR (k.confmatchtype = 's' AND k.confdelsetcols IS NULL))
-               AND (k.contype <> 'n' OR NOT k.connoinherit)
+               AND (k.contype NOT IN ('c', 'n') OR NOT k.connoinherit)
+               AND (k.contype <> 'c' OR NOT EXISTS (
+                   SELECT FROM pg_catalog.pg_depend AS d
+                    WHERE d.classid = 'pg_catalog.pg_constraint'::regclass AND d.objid = k.oid
+                      AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
+               ))
            ) AS supported_options,
+           CASE WHEN k.contype = 'c' THEN pg_catalog.pg_get_expr(k.conbin, k.conrelid) END
+               AS check_expression,
            ARRAY(SELECT a.attname::text
                    FROM pg_catalog.unnest(k.conkey) WITH ORDINALITY AS names(attnum, position)
                    LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = k.conrelid
@@ -137,8 +158,7 @@ const INDEXES: &str = r"
            -- A foreign key's conindid points to its target, which can be a standalone unique index.
            EXISTS (SELECT FROM pg_catalog.pg_constraint AS k
                     WHERE k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')) AS constrained,
-           (am.amname = 'btree' AND i.indexprs IS NULL AND i.indpred IS NULL
-               AND i.indnatts = i.indnkeyatts AND NOT i.indnullsnotdistinct
+           (am.amname = 'btree' AND i.indnatts = i.indnkeyatts AND NOT i.indnullsnotdistinct
                AND i.indisvalid AND i.indisready AND i.indislive
                AND NOT i.indisclustered AND NOT i.indisreplident
                AND c.reloptions IS NULL AND c.reltablespace = 0
@@ -151,9 +171,16 @@ const INDEXES: &str = r"
                    SELECT FROM pg_catalog.generate_series(0, i.indnkeyatts - 1) AS key(position)
                     LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid
                        AND a.attnum = i.indkey[key.position] AND a.attnum > 0 AND NOT a.attisdropped
+                    LEFT JOIN pg_catalog.pg_attribute AS index_key ON index_key.attrelid = i.indexrelid
+                       AND index_key.attnum = key.position + 1
+                    LEFT JOIN pg_catalog.pg_type AS result_type ON result_type.oid = index_key.atttypid
                     LEFT JOIN pg_catalog.pg_opclass AS op ON op.oid = i.indclass[key.position]
-                    WHERE a.attnum IS NULL OR op.opcdefault IS DISTINCT FROM true
-                       OR a.attcollation IS DISTINCT FROM i.indcollation[key.position]
+                    WHERE (i.indkey[key.position] <> 0 AND a.attnum IS NULL)
+                       OR op.opcdefault IS DISTINCT FROM true
+                       OR index_key.attoptions IS NOT NULL
+                       -- Supported expressions derive their collation from default-collated inputs.
+                       OR (CASE WHEN i.indkey[key.position] = 0 THEN result_type.typcollation
+                                ELSE a.attcollation END) IS DISTINCT FROM i.indcollation[key.position]
                        OR i.indoption[key.position] NOT BETWEEN 0 AND 3
                )
            ) AS supported,
@@ -162,6 +189,13 @@ const INDEXES: &str = r"
                    LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid
                       AND a.attnum = i.indkey[key.position] AND a.attnum > 0 AND NOT a.attisdropped
                   ORDER BY key.position) AS columns,
+           (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) AS advanced,
+           pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           ARRAY(SELECT CASE WHEN i.indkey[key.position] = 0
+                             THEN pg_catalog.pg_get_indexdef(i.indexrelid, key.position + 1, false)
+                         END
+                   FROM pg_catalog.generate_series(0, i.indnkeyatts - 1) AS key(position)
+                  ORDER BY key.position) AS expressions,
            i.indoption::smallint[] AS options
       FROM pg_catalog.pg_index AS i
       JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
@@ -170,13 +204,132 @@ const INDEXES: &str = r"
      ORDER BY c.relname
 ";
 
+const DROP_DEPENDENCIES: &str = r"
+    WITH tables AS (
+        SELECT c.oid, n.nspname::text AS schema_name, c.relname::text AS table_name
+          FROM pg_catalog.pg_class AS c
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE c.oid = ANY($1::oid[])
+    )
+    SELECT t.schema_name, t.table_name, k.conname::text AS name, false AS is_index,
+           NULL::text AS owning_constraint, a.attname::text AS not_null_column
+      FROM tables AS t
+      JOIN pg_catalog.pg_constraint AS k ON k.conrelid = t.oid
+      LEFT JOIN pg_catalog.pg_attribute AS a ON k.contype = 'n' AND a.attrelid = t.oid
+                 AND a.attnum = k.conkey[1]
+    UNION ALL
+    SELECT t.schema_name, t.table_name, c.relname::text AS name, true AS is_index,
+           k.conname::text AS owning_constraint, NULL::text AS not_null_column
+      FROM tables AS t
+      JOIN pg_catalog.pg_index AS i ON i.indrelid = t.oid
+      JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
+      LEFT JOIN pg_catalog.pg_constraint AS k ON k.conrelid = t.oid
+                 AND k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')
+     ORDER BY schema_name, table_name, is_index, name
+";
+
+#[derive(Default)]
+pub(super) struct ImplicitDrops(BTreeMap<QualifiedName, Vec<DropDependency>>);
+
+struct DropDependency {
+    name: String,
+    is_index: bool,
+    owning_constraint: Option<String>,
+    not_null_column: Option<String>,
+}
+
+impl ImplicitDrops {
+    pub(super) fn for_table<'a>(
+        &'a self,
+        table: &'a QualifiedName,
+    ) -> impl Iterator<Item = PostgresImplicitDrop> + 'a {
+        self.matching(table, |_| true)
+    }
+
+    pub(super) fn for_constraint(
+        &self,
+        table: &QualifiedName,
+        constraint: &str,
+    ) -> Vec<PostgresImplicitDrop> {
+        self.matching(table, |item| {
+            item.owning_constraint.as_deref() == Some(constraint)
+        })
+        .collect()
+    }
+
+    pub(super) fn for_not_null(
+        &self,
+        table: &QualifiedName,
+        column: &str,
+    ) -> Vec<PostgresImplicitDrop> {
+        self.matching(table, |item| {
+            item.not_null_column.as_deref() == Some(column)
+        })
+        .collect()
+    }
+
+    fn matching<'a>(
+        &'a self,
+        table: &'a QualifiedName,
+        predicate: impl Fn(&DropDependency) -> bool + 'a,
+    ) -> impl Iterator<Item = PostgresImplicitDrop> + 'a {
+        self.0
+            .get(table)
+            .into_iter()
+            .flatten()
+            .filter_map(move |item| {
+                if !predicate(item) {
+                    return None;
+                }
+                Some(if item.is_index {
+                    PostgresImplicitDrop::Index {
+                        schema: table.schema.clone(),
+                        table: table.name.clone(),
+                        name: item.name.clone(),
+                    }
+                } else {
+                    PostgresImplicitDrop::Constraint {
+                        schema: table.schema.clone(),
+                        table: table.name.clone(),
+                        name: item.name.clone(),
+                    }
+                })
+            })
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct LiveSchema {
     pub schema: Schema,
+    pub(super) postgres_types: CatalogTypes,
     table_names_by_oid: BTreeMap<u32, String>,
 }
 
 impl LiveSchema {
+    pub(super) fn inspect_implicit_drops(
+        &self,
+        tx: &mut Transaction<'_>,
+    ) -> Result<ImplicitDrops, Error> {
+        let mut drops = ImplicitDrops::default();
+        let table_oids = self.table_names_by_oid.keys().copied().collect::<Vec<_>>();
+        if table_oids.is_empty() {
+            return Ok(drops);
+        }
+        for row in tx.query(DROP_DEPENDENCIES, &[&table_oids])? {
+            let table = QualifiedName {
+                schema: row.try_get("schema_name")?,
+                name: row.try_get("table_name")?,
+            };
+            drops.0.entry(table).or_default().push(DropDependency {
+                name: row.try_get("name")?,
+                is_index: row.try_get("is_index")?,
+                owning_constraint: row.try_get("owning_constraint")?,
+                not_null_column: row.try_get("not_null_column")?,
+            });
+        }
+        Ok(drops)
+    }
+
     pub(super) fn lock_tables(&self, tx: &mut Transaction<'_>) -> Result<(), Error> {
         for name in self.table_names_by_oid.values() {
             let statement = format!("LOCK TABLE ONLY {name} IN SHARE UPDATE EXCLUSIVE MODE");
@@ -231,7 +384,7 @@ pub(super) fn inspect(
             let kind: &str = relation.try_get("kind")?;
             if kind == "r" {
                 let oid: u32 = relation.try_get("oid")?;
-                inspect_table(tx, oid, &mut table)?;
+                inspect_table(tx, oid, &mut table, &desired.postgres_types)?;
                 table_names_by_oid.insert(oid, qualified.quoted());
             } else {
                 table.unsupported.push(format!(
@@ -253,16 +406,22 @@ pub(super) fn inspect(
     }
     Ok(LiveSchema {
         schema: existing,
+        postgres_types: type_migration::inspect(tx, &desired.postgres_types)?,
         table_names_by_oid,
     })
 }
 
-fn inspect_table(tx: &mut Transaction<'_>, oid: u32, table: &mut Table) -> Result<(), Error> {
+fn inspect_table(
+    tx: &mut Transaction<'_>,
+    oid: u32,
+    table: &mut Table,
+    types: &CustomTypes,
+) -> Result<(), Error> {
     for row in tx.query(TABLE_FEATURES, &[&oid])? {
         table.unsupported.push(row.try_get(0)?);
     }
     for row in tx.query(COLUMNS, &[&oid])? {
-        read_column(&row, table)?;
+        read_column(&row, table, types)?;
     }
     for row in tx.query(CONSTRAINTS, &[&oid])? {
         read_constraint(&row, table)?;
@@ -273,15 +432,21 @@ fn inspect_table(tx: &mut Transaction<'_>, oid: u32, table: &mut Table) -> Resul
     Ok(())
 }
 
-fn read_column(row: &Row, table: &mut Table) -> Result<(), Error> {
+fn read_column(row: &Row, table: &mut Table, types: &CustomTypes) -> Result<(), Error> {
     let name: String = row.try_get("name")?;
     let raw_type: String = row.try_get("data_type")?;
-    let data_type = canonical_type(&raw_type).unwrap_or_else(|| {
-        table
-            .unsupported
-            .push(format!("column {name:?} uses type {raw_type:?}"));
-        raw_type
-    });
+    let (logical, data_type) = match types.catalog_column_type(&raw_type) {
+        Some((logical, physical)) => (Some(logical), physical),
+        None => {
+            let physical = canonical_type(&raw_type).unwrap_or_else(|| {
+                table
+                    .unsupported
+                    .push(format!("column {name:?} uses type {raw_type:?}"));
+                raw_type
+            });
+            (None, physical)
+        }
+    };
     let serial = row.try_get("serial")?;
     let generation = match row.try_get::<_, &str>("identity")? {
         "" if serial => Generation::Serial,
@@ -314,12 +479,14 @@ fn read_column(row: &Row, table: &mut Table) -> Result<(), Error> {
     if generation == Generation::None
         && let Some(expression) = row.try_get::<_, Option<String>>("default_expr")?
     {
-        default = canonical_default(&expression, &data_type).unwrap_or_else(|| {
-            table
-                .unsupported
-                .push(format!("column {name:?} uses default {expression:?}"));
-            Some(expression)
-        });
+        default = canonical_default(&expression, &data_type)
+            .or_else(|| types.catalog_default(&expression, logical.as_deref()?))
+            .unwrap_or_else(|| {
+                table
+                    .unsupported
+                    .push(format!("column {name:?} uses default {expression:?}"));
+                Some(expression)
+            });
     }
     table.columns.push(Column {
         name,
@@ -343,6 +510,19 @@ fn read_constraint(row: &Row, table: &mut Table) -> Result<(), Error> {
         table
             .unsupported
             .push(format!("constraint {name:?} uses unsupported options"));
+        return Ok(());
+    }
+    if kind == "c" {
+        let Some(expression) = row.try_get::<_, Option<&str>>("check_expression")? else {
+            table
+                .unsupported
+                .push(format!("CHECK constraint {name:?} has no expression"));
+            return Ok(());
+        };
+        match checks::catalogued(name, expression, table, row.try_get("validated")?) {
+            Ok(check) => table.postgres_checks.push(check),
+            Err(error) => table.unsupported.push(error.to_string()),
+        }
         return Ok(());
     }
     let columns = key_columns(row, "columns")?;
@@ -404,14 +584,18 @@ fn read_index(row: &Row, table: &mut Table) -> Result<(), Error> {
     let name: String = row.try_get("name")?;
     let constrained = row.try_get("constrained")?;
     let supported: bool = row.try_get("supported")?;
+    let advanced: bool = row.try_get("advanced")?;
     let options: Vec<i16> = row.try_get("options")?;
-    if !supported || (constrained && options.iter().any(|&option| option != 0)) {
+    if !supported || (constrained && (advanced || options.iter().any(|&option| option != 0))) {
         table
             .unsupported
             .push(format!("index {name:?} has an unsupported definition"));
         return Ok(());
     }
     if !constrained {
+        if advanced {
+            return read_advanced_index(row, table, name, &options);
+        }
         let Some(columns) = key_columns(row, "columns")? else {
             table
                 .unsupported
@@ -431,6 +615,49 @@ fn read_index(row: &Row, table: &mut Table) -> Result<(), Error> {
                 .collect(),
             unique: row.try_get("is_unique")?,
         });
+    }
+    Ok(())
+}
+
+fn read_advanced_index(
+    row: &Row,
+    table: &mut Table,
+    name: String,
+    options: &[i16],
+) -> Result<(), Error> {
+    let columns: Vec<Option<String>> = row.try_get("columns")?;
+    let expressions: Vec<Option<String>> = row.try_get("expressions")?;
+    let predicate: Option<String> = row.try_get("predicate")?;
+    let unique = row.try_get("is_unique")?;
+    let keys = columns
+        .into_iter()
+        .zip(expressions)
+        .zip(options)
+        .map(|((column, expression), option)| {
+            let expression = match (column, expression) {
+                (Some(column), None) => Expr::Identifier(Ident::with_quote('"', column)),
+                (None, Some(expression)) => checks::parse_expression(&expression)?,
+                _ => return Err(Error::Unsupported("could not read index key".into())),
+            };
+            Ok(ParsedIndexKey::new(
+                expression,
+                option & 1 != 0,
+                option & 2 != 0,
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>();
+    let predicate = predicate
+        .as_deref()
+        .map(checks::parse_expression)
+        .transpose();
+    match keys.and_then(|keys| predicate.map(|predicate| (keys, predicate))) {
+        Ok((keys, predicate)) => match PostgresIndex::new(name, unique, keys, predicate, table) {
+            Ok(index) => table.postgres_indexes.push(index),
+            Err(error) => table.unsupported.push(error.to_string()),
+        },
+        Err(error) => table.unsupported.push(format!(
+            "index {name:?} has an unsupported definition: {error}"
+        )),
     }
     Ok(())
 }

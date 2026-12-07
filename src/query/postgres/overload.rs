@@ -242,34 +242,46 @@ pub(super) enum Overload {
     Operator,
 }
 
-pub(super) struct Resolved<'a> {
+pub(super) enum Resolved<'a> {
+    Catalog(CatalogResolution<'a>),
+    EnumComparison(ColumnType),
+}
+
+pub(super) struct CatalogResolution<'a> {
     selected: Candidate<'a>,
     polymorphic: Resolution,
 }
 
 impl Resolved<'_> {
     pub fn result(&self) -> Result<ExprType, QueryTypeError> {
-        if let Some(declared) = self.selected.registered_result {
+        let Self::Catalog(resolution) = self else {
+            return Ok(ExprType::Known(ColumnType::Boolean));
+        };
+        if let Some(declared) = resolution.selected.registered_result {
             return Ok(ExprType::Known(declared.clone()));
         }
-        let result = self
+        let result = resolution
             .polymorphic
-            .concrete(self.selected.result)
+            .concrete(resolution.selected.result)
             .ok_or_else(|| {
                 type_mismatch(format!(
                     "cannot determine result type {}",
-                    self.selected.result
+                    resolution.selected.result
                 ))
             })?;
         types::column(result).map(ExprType::Known)
     }
 
     pub fn argument(&self, position: usize) -> Result<Option<ColumnType>, QueryTypeError> {
-        let target = self.selected.args[position];
+        let resolution = match self {
+            Self::Catalog(resolution) => resolution,
+            Self::EnumComparison(argument) => return Ok(Some(argument.clone())),
+        };
+        let target = resolution.selected.args[position];
         if target == "any" {
             return Ok(None);
         }
-        let target = self
+        let target = resolution
             .polymorphic
             .concrete(target)
             .ok_or_else(|| type_mismatch(format!("cannot determine argument type {target}")))?;
@@ -294,10 +306,10 @@ pub(super) fn resolve<'a>(
             "cannot resolve polymorphic arguments to {name}: {inputs:?}"
         ))
     })?;
-    let resolved = Resolved {
+    let resolved = Resolved::Catalog(CatalogResolution {
         selected: candidate,
         polymorphic,
-    };
+    });
     for (position, input) in inputs.iter().enumerate() {
         if matches!(input, ExprType::Parameter(_))
             && let Some(target) = resolved.argument(position)?

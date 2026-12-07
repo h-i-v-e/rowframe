@@ -20,6 +20,8 @@ Each database feature enables its migration adapter and driver. PostgreSQL DDL p
 
 Enable `query-analysis` alongside `postgres` or `sqlite` to expose that dialect's query analyzer. For SQLite with analysis, set `default-features = false` and `features = ["sqlite", "query-analysis"]`.
 
+Enable `postgres-catalog` to export and import PostgreSQL query catalog snapshots. This feature also enables `postgres` and `query-analysis`.
+
 ### Reuse one schema across targets
 
 Parse a schema once with `Schema::parse`. `validate_for` checks each requested target's representation before you apply any changes. Each adapter's `migrate_schema` uses the same parsed schema and checks its live catalog, session, and existing data when applying changes.
@@ -109,6 +111,33 @@ PostgreSQL built-in metadata comes from the PostgreSQL 18 bootstrap catalog. SQL
 
 Use the same `SqliteOptions` as the migration when analyzing a translated SQLite schema. Direct SQLite references report types from the declaration or selected storage representation. SQLite values can vary by row in ordinary tables. When an expression can return different storage classes, or its result type depends on an untyped column, `infer_columns` returns a type error. Use an explicit cast to choose a representation. [SQLite typing rules](https://www.sqlite.org/datatype3.html)
 
+### Analyze queries against a PostgreSQL catalog snapshot
+
+Export metadata from an idle connection to a database with your migrations applied. Supply the exact names of the namespaces your queries use. The exporter reads the catalog in a read-only, repeatable-read transaction and produces deterministic, versioned JSON. Once saved, that JSON supplies the analyzer offline.
+
+```rust,no_run
+# #[cfg(feature = "postgres-catalog")]
+# {
+use postgres::{Client, NoTls};
+use schema_conform::{QueryTypeOptions, Schema, postgres as pg};
+
+let mut client = Client::connect("host=localhost user=app dbname=app", NoTls)?;
+let snapshot = pg::export_query_catalog(&mut client, &["public"])?;
+std::fs::write("query-catalog.json", snapshot)?;
+
+let schema = Schema::from_postgres_catalog(&std::fs::read_to_string("query-catalog.json")?)?;
+let query = pg::describe_query(
+    &schema,
+    "SELECT email FROM public.account WHERE id = $1",
+    &QueryTypeOptions::default(),
+)?;
+println!("{:?}", query.row_bound);
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The snapshot includes tables, partitioned tables, views, materialized views, column types and nullability, and enum labels. It keeps extension and user-defined types by qualified name. View columns are nullable for analysis. Row-bound inference uses immediately enforced primary and unique keys with simple columns and compatible equality semantics. Partial and expression indexes and keys on legacy inheritance parents are excluded from those proofs. Snapshot schemas can only be used for analysis.
+
 ### PostgreSQL target
 
 ```rust,no_run
@@ -130,19 +159,108 @@ println!("Applied {} statements", report.applied_statements);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+### Preview a PostgreSQL migration
+
+Call `postgres::plan(&mut client, schema_sql, allow_drops)` to inspect the SQL a migration would generate for schemas, enums, tables, columns, indexes, and constraints. For a parsed `Schema`, use `postgres::plan_schema(&mut client, &schema, &options)`. Both read the live catalog in a read-only transaction on an idle connection. They return operations in apply order, a conservative classification for each statement, and any skipped table or column drops. The plan includes obsolete index and constraint drops in either mode and lists dependent indexes or constraints that PostgreSQL drops as part of a listed statement.
+
+Routines and triggers appear in `deferred_native_objects`. PostgreSQL can require trial DDL during apply to decide whether to replace these objects or temporarily detach a trigger, so their reconciliation SQL is unavailable in the read-only preview. Check `is_complete()` to see whether the preview covers every declared object type. Each apply call reads the catalog again and computes its own plan. Locks, permissions, dependencies, and existing data can affect execution.
+
+### Versioned PostgreSQL exceptions
+
+Enable `postgres-exceptions` to accompany the current desired schema with
+occasional versioned data fixes, renames, and other explicit steps. Routine
+schema changes come from the declarative diff. Use a stable application name
+in `ExceptionOptions::new` to select its ledger.
+
+```rust,ignore
+use schema_conform::postgres::{
+    ExceptionAction, ExceptionOptions, ExceptionPhase, ExceptionScope,
+    MigrationException, migrate_with_exceptions,
+};
+
+let mut options = ExceptionOptions::new("inventory");
+options.expand = Some(&nullable_schema);
+let backfill = MigrationException {
+    version: 1,
+    phase: ExceptionPhase::AfterExpand,
+    scope: ExceptionScope::UpgradeOnly,
+    action: ExceptionAction::Sql(
+        "UPDATE public.item SET normalized_label = lower(label)
+         WHERE normalized_label IS NULL",
+    ),
+    check: "SELECT NOT EXISTS (
+        SELECT 1 FROM public.item WHERE normalized_label IS NULL
+    )",
+};
+migrate_with_exceptions(
+    &mut client, &desired_schema, &migration_options, &options, &[backfill],
+)?;
+```
+
+The intermediate schema in this example adds a nullable column. The
+exception fills it, then the final schema enforces `NOT NULL`. An intermediate
+schema can add objects. Changes to existing columns and removals belong in
+the final reconciliation or an explicit exception.
+
+- **Order.** Pass the manifest in ascending version order. The runner executes
+  `BeforeReconcile` before computing the schema diff. `AfterExpand` requires
+  an intermediate schema for pending work. `AfterReconcile` runs against the
+  final schema. Versions order work within each phase.
+- **History.** Each record stores the version, SHA-256 checksum, timestamp,
+  and applied or baselined disposition. A recorded definition is immutable,
+  including its SQL, check, scope, and phase. Keep the active history
+  contiguous. Once older upgrade paths are retired, omit an archived prefix
+  while retaining the database records. `postgres::exception_history` reads
+  an application's committed records.
+- **Fresh installs and baselines.** `FreshInstall` checks for existing managed
+  tables and enums, reconciles directly to the desired schema, and baselines upgrade-only
+  exceptions. Use `AllInstalls` for seeds. `BaselineThrough(version)` adopts an
+  existing installation only after each pending historical check succeeds.
+  Later versions run as normal upgrades.
+- **Atomicity.** The runner holds the PostgreSQL migration advisory lock.
+  Transactional SQL, declarative changes, and ledger records commit together.
+  Each check must return exactly one non-null boolean `true`. Write checks
+  as read-only SELECTs. For long backfills or operations requiring separate
+  transactions, run the resumable job separately and add a `VerifyOnly`
+  exception that checks its completion.
+
+Use trusted maintenance SQL with qualified object names. The runner owns the
+transaction and reserves `schema_conform_internal` for its ledger. For
+routine bodies with semicolons, use PostgreSQL dollar quoting.
+
 ### Supported PostgreSQL definitions
 
 - Ordinary tables and built-in column types, including sized text, numeric types, arrays, serial, and standard identity columns.
-- Nullability, simple literal defaults, `CURRENT_DATE` on dates, current clock defaults on times, and `CURRENT_TIMESTAMP` on timestamp columns.
-- Primary keys, unique constraints, and foreign keys with explicit referenced columns.
-- Named indexes over columns using the default B-tree operator classes and collations.
+- Nullability, simple literal defaults, `CURRENT_DATE` on dates, current clock defaults on times, and `CURRENT_TIMESTAMP` on timestamp columns. Native PostgreSQL also supports `TIME` literals without time zone, empty `JSONB` array and object literals, and `EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)::bigint` defaults.
+- Primary keys, unique constraints, foreign keys with explicit referenced columns, and `CHECK` constraints.
+- Named B-tree indexes using default operator classes and collations, including partial and expression indexes.
+- Ordered enums declared with `CREATE TYPE ... AS ENUM`, including additive updates to their labels.
+- References to externally installed types registered with `Schema::parse_postgres_with_external_types`, including column modifiers such as `geography(POINT, 4326)`.
 - Column type changes that PostgreSQL can apply without a custom conversion expression.
 
-The desired SQL uses `CREATE TABLE`, `CREATE INDEX`, and optional `CREATE SCHEMA` declarations. Native PostgreSQL schemas also accept `CREATE FUNCTION`, `CREATE PROCEDURE`, and `CREATE TRIGGER` on tables. Unqualified object names resolve to `public`. Use schema-qualified names for other namespaces. Developers handle data backfills, renames, and custom type conversions separately.
+Declare enum types before the tables that reference them. Reconciliation preserves existing enum label order and supports inserting new labels at a declared position. Use an explicit migration for label removal or reordering. When a change uses a new label of an existing enum in DDL or data, apply the label addition in a separate migration before applying the dependent change. PostgreSQL makes the added label usable after commit. [PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/current/sql-altertype.html)
 
-PostgreSQL matches each routine by schema, name, and input argument types and matches each trigger by table and name. A compatible routine change uses `CREATE OR REPLACE`. If PostgreSQL requires recreation, the migration drops the routine with `RESTRICT` and restores its owner, grants, and comment. Other dependencies can block the drop and roll back the transaction. Declare routines in dependency order. The adapter applies trigger definitions after routines, and restores a trigger's enabled state and comment when replacing it.
+Register external types by schema-qualified name and install them before reconciliation. The adapter checks their presence and leaves their definitions under external ownership. Extension-owned tables are excluded from reconciliation of omitted tables in managed namespaces. PostgreSQL-only types, defaults, checks, and advanced indexes require a PostgreSQL migration target.
+
+Declare an unvalidated check separately with `ALTER TABLE [ONLY] ... ADD CONSTRAINT ... CHECK (...) NOT VALID` after declaring the table. PostgreSQL enforces the check on new writes and skips scanning historical rows. The same check declared inline requests validation of existing rows and preserves the live constraint. An unvalidated declaration also accepts a matching validated check. [PostgreSQL `ALTER TABLE`](https://www.postgresql.org/docs/17/sql-altertable.html)
+
+The expression subset includes comparisons, `IN`, `BETWEEN`, boolean logic, arithmetic, and common functions such as `lower`, `upper`, and `length` on text or `bytea`. Unsupported live expressions stop reconciliation of the declared table. Include the checks and indexes you want to keep in its desired schema. Reconciliation drops obsolete supported checks and indexes even when `allow_drops` is false.
+
+Unqualified object names resolve to `public`. Use schema-qualified names for other namespaces. Native PostgreSQL schemas accept `CREATE FUNCTION`, `CREATE PROCEDURE`, and `CREATE TRIGGER` on tables. Developers handle data backfills, renames, and custom type conversions separately.
+
+PostgreSQL matches each routine by schema, name, and input argument types and matches each trigger by table and name. A compatible routine change uses `CREATE OR REPLACE`. If PostgreSQL requires recreation, the migration drops the routine with `RESTRICT` and restores its owner, grants, and comment. Other dependencies can block the drop and roll back the transaction. Declare routines in dependency order. The adapter applies trigger definitions after routines, preserves literal trigger arguments in order, and restores a trigger's enabled state and comment when replacing it.
 
 Migration calls on the same database serialize using a transaction-scoped advisory lock. Coordinate external schema changes with migration runs, especially operations that replace or rename entire schemas.
+
+### Parking-payment V60 reconciliation fixture
+
+Run the fixture with a parking-payment checkout containing migrations V1 through V60 and a PostgreSQL 17 image with PostGIS. The runner uses Bash, Python 3.10 or later, `shasum`, Docker, and Cargo.
+
+```sh
+tests/fixtures/parking_v60/run.sh /path/to/parking-payment POSTGIS_17_IMAGE
+```
+
+The runner hashes and replays the 60 migration files on disposable PostgreSQL, then generates the declarative schema from a schema-only dump. It previews and applies reconciliation to the replayed database and checks that rows, sequences, and schema definitions are preserved. It compares the fresh installation against a PostgreSQL restore of the same dump so both catalogs have been parsed as fresh definitions. The parking-payment checkout supplies the SQL at runtime. The runner removes its temporary files and databases when it exits.
 
 ### SQLite target
 
@@ -228,5 +346,8 @@ Passing `false` skips omitted tables and columns and reports them in `MigrationR
 Constraints and indexes belonging to declared tables are reconciled in either mode. Columns are identified by name. Editing a column name with drops enabled removes the old column and creates a new one.
 
 ### Tests
+
+Run the exception ledger integration suite against a disposable PostgreSQL
+database with `cargo test --features postgres-exceptions --test postgres_exceptions -- --ignored`.
 
 `cargo test` runs unit tests and the in-memory SQLite integration suite. Run `cargo test --features query-analysis` to include the offline query inference suite. To run the PostgreSQL migrations and query metadata comparisons, point `SCHEMA_CONFORM_TEST_DATABASE_URL` at a disposable PostgreSQL 15 or newer database and run `cargo test --features query-analysis --test postgres_migration --test query_inference -- --ignored`. To run the MariaDB integration suite, set `SCHEMA_CONFORM_TEST_MARIADB_URL` to a disposable MariaDB server with credentials that can create and drop test databases, then run `cargo test --test mariadb_migration -- --ignored`.

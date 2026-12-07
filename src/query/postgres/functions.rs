@@ -8,7 +8,7 @@ use crate::schema::{ColumnType, IntegerWidth};
 
 use super::catalog::{self, FunctionKind, Signature};
 use super::overload::{self, Candidate, Overload};
-use super::{ExpressionContext, Result, make_array, types};
+use super::{ExpressionContext, Result, types};
 
 impl ExpressionContext<'_, '_> {
     pub(super) fn function(&self, function: &Function) -> Result {
@@ -23,7 +23,7 @@ impl ExpressionContext<'_, '_> {
         }
         if let FunctionArguments::Subquery(query) = &function.args {
             if keyword && name == "array" {
-                return make_array(
+                return self.make_array(
                     self.analyzer
                         .scalar_subquery(query, self.scope, self.ctes)?,
                 );

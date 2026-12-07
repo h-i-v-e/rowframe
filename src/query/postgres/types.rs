@@ -140,6 +140,19 @@ pub(super) fn explicitly_casts(source: &str, target: &str) -> bool {
     casts(source, target, Coercion::Explicit)
 }
 
+pub(super) fn can_cast(source: &ColumnType, target: &ColumnType) -> bool {
+    if source == target {
+        return true;
+    }
+    match (id(source), id(target)) {
+        (Some(source), Some(target)) => explicitly_casts(source, target),
+        (Some(builtin), None) | (None, Some(builtin)) => {
+            catalog::pg_type(builtin).is_some_and(|ty| ty.category == b'S')
+        }
+        (None, None) => false,
+    }
+}
+
 fn casts(source: &str, target: &str, context: Coercion) -> bool {
     if source == target {
         return true;
@@ -189,10 +202,14 @@ pub(super) fn common_id<'a>(types: &[Option<&'a str>]) -> Option<&'a str> {
 }
 
 pub(in crate::query) fn common_type(types: &[ExprType]) -> Result<ExprType, QueryTypeError> {
-    if let Some(ExprType::Known(first)) = types.first()
-        && types
-            .iter()
-            .all(|other| matches!(other, ExprType::Known(ty) if ty == first))
+    if let Some(ExprType::Known(first)) = types.iter().find(|ty| matches!(ty, ExprType::Known(_)))
+        && types.iter().all(|other| match other {
+            ExprType::Known(ty) => ty == first,
+            ExprType::Null | ExprType::UnknownString | ExprType::Parameter(_) => {
+                id(first).is_none()
+            }
+            ExprType::Dynamic => false,
+        })
     {
         return Ok(ExprType::Known(first.clone()));
     }

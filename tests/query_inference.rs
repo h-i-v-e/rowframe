@@ -65,6 +65,133 @@ fn postgres_checks_parameters_used_only_by_predicates() {
 
 #[test]
 #[cfg(feature = "postgres")]
+fn postgres_describes_declared_enum_columns_casts_and_returning() {
+    let schema = Schema::parse_postgres_with_external_types(
+        "CREATE SCHEMA app;
+         CREATE TYPE app.booking_state AS ENUM ('held', 'confirmed');
+         CREATE TYPE app.other_state AS ENUM ('held');
+         CREATE TABLE app.bookings (
+             state app.booking_state NOT NULL DEFAULT 'held'::app.booking_state,
+             history app.booking_state[] DEFAULT '{}'::app.booking_state[]
+         );",
+        &["app.booking_state"],
+    )
+    .unwrap();
+    let state = ColumnType::PostgresSpecific("app.booking_state".into());
+    let history = ColumnType::Array(Box::new(state.clone()));
+
+    let options = QueryTypeOptions {
+        search_path: vec!["app".into()],
+        ..Default::default()
+    };
+    let selected = postgres::describe_query(
+        &schema,
+        "SELECT state, history, CAST($2 AS app.booking_state) AS cast_state
+         FROM bookings WHERE state = $1 AND history = CAST($3 AS booking_state[])",
+        &options,
+    )
+    .unwrap();
+    assert_eq!(selected.parameter_types["$1"], state);
+    assert_eq!(selected.parameter_types["$2"], state);
+    assert_eq!(selected.parameter_types["$3"], history);
+    assert_eq!(selected.columns[0].column_type, state);
+    assert!(!selected.columns[0].nullable);
+    assert_eq!(selected.columns[1].column_type, history);
+    assert_eq!(selected.columns[2].column_type, state);
+
+    let inserted = postgres::describe_query(
+        &schema,
+        "INSERT INTO app.bookings (state, history) VALUES ($1, ARRAY[CAST($2 AS app.booking_state)])
+         RETURNING state, history, coalesce(NULL, state) AS current_state",
+        &options,
+    )
+    .unwrap();
+    assert_eq!(inserted.parameter_types["$1"], state);
+    assert_eq!(inserted.parameter_types["$2"], state);
+    assert_eq!(inserted.columns[0].column_type, state);
+    assert_eq!(inserted.columns[1].column_type, history);
+    assert_eq!(inserted.columns[2].column_type, state);
+
+    assert!(
+        postgres::infer_columns(&schema, "SELECT CAST(NULL AS app.misspelled) AS state").is_err()
+    );
+    assert!(
+        postgres::infer_columns(
+            &schema,
+            "SELECT state FROM app.bookings WHERE state = 'held'::app.other_state"
+        )
+        .is_err()
+    );
+    assert!(
+        postgres::infer_columns(&schema, "SELECT state::integer AS state FROM app.bookings")
+            .is_err()
+    );
+    assert!(
+        postgres::infer_columns(
+            &schema,
+            "INSERT INTO app.bookings (state) VALUES ('held'::app.other_state) RETURNING state"
+        )
+        .is_err()
+    );
+    assert!(
+        Schema::parse(
+            "CREATE TABLE invalid (state app.booking_state)",
+            Dialect::Postgres
+        )
+        .is_err()
+    );
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_describes_explicit_external_types_and_discards_type_modifiers() {
+    let sql =
+        "CREATE TABLE location (geom public.geometry(Point, 4326), history public.geometry[])";
+    assert!(Schema::parse(sql, Dialect::Postgres).is_err());
+    let schema = Schema::parse_postgres_with_external_types(sql, &["geometry"]).unwrap();
+    let geom = ColumnType::PostgresSpecific("public.geometry".into());
+    let history = ColumnType::Array(Box::new(geom.clone()));
+    let description = postgres::describe_query(
+        &schema,
+        "INSERT INTO location VALUES ($1, CAST($2 AS public.geometry[]))
+         RETURNING geom, history, CAST($3 AS geometry(Point, 4326)) AS other",
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(description.columns[0].column_type, geom);
+    assert_eq!(description.columns[1].column_type, history);
+    assert_eq!(description.columns[2].column_type, geom);
+    assert_eq!(description.parameter_types["$1"], geom);
+    assert_eq!(description.parameter_types["$2"], history);
+    assert_eq!(description.parameter_types["$3"], geom);
+
+    assert_eq!(
+        Schema::canonical_postgres_custom_type_name("\"Booking.App\".STATE").unwrap(),
+        "\"Booking.App\".state"
+    );
+    assert_eq!(
+        ColumnType::parse_postgres_builtin("INT4[]"),
+        Some(ColumnType::Array(Box::new(INTEGER)))
+    );
+    let native = Schema::parse(
+        "CREATE TABLE identifier (value pg_catalog.name)",
+        Dialect::Postgres,
+    )
+    .unwrap();
+    let description = postgres::describe_query(
+        &native,
+        "SELECT value, CAST($1 AS pg_catalog.name) AS other FROM identifier WHERE value = $2",
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+    let name = ColumnType::PostgresSpecific("name".into());
+    assert_eq!(description.columns[0].column_type, name);
+    assert_eq!(description.parameter_types["$1"], name);
+    assert_eq!(description.parameter_types["$2"], name);
+}
+
+#[test]
+#[cfg(feature = "postgres")]
 fn postgres_description_preserves_types_nullability_and_used_parameters() {
     let mut options = QueryTypeOptions::default();
     options.parameter_types.insert("$1".into(), BIG);
@@ -150,6 +277,7 @@ fn postgres_description_resolves_slots_in_returning_statements() {
     ] {
         let description = postgres::describe_query(&schema, sql, &QueryTypeOptions::default())
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert!(description.returns_rows);
         assert_eq!(description.parameters, ["$1", "$2", "$3"]);
         assert_eq!(
             description.parameter_types,
@@ -162,6 +290,67 @@ fn postgres_description_resolves_slots_in_returning_statements() {
         );
         assert_eq!(description.row_bound, RowBound::Unknown);
     }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_describes_commands_and_checks_their_bindings() {
+    let schema = schema();
+    let options = QueryTypeOptions::default();
+    for (sql, expected) in [
+        (
+            "INSERT INTO query_event (id, detail) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+            [("$1".into(), BIG), ("$2".into(), ColumnType::Text)].into(),
+        ),
+        (
+            "WITH matching AS (SELECT id FROM query_account WHERE label = $2)
+             UPDATE query_event AS event SET score = $1 FROM matching WHERE matching.id = event.id",
+            [("$1".into(), SMALL), ("$2".into(), ColumnType::Text)].into(),
+        ),
+        (
+            "DELETE FROM query_event AS event USING query_account AS account
+             WHERE event.id = account.id AND event.id = $1",
+            [("$1".into(), BIG)].into(),
+        ),
+    ] {
+        let description = postgres::describe_query(&schema, sql, &options)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert!(!description.returns_rows);
+        assert!(description.columns.is_empty());
+        assert_eq!(description.parameter_types, expected);
+        assert!(matches!(
+            postgres::infer_columns(&schema, sql),
+            Err(QueryTypeError::Unsupported { feature }) if feature == "statement without RETURNING"
+        ));
+    }
+
+    let rows = postgres::describe_query(&schema, "SELECT FROM query_event", &options).unwrap();
+    assert!(rows.returns_rows);
+    assert!(rows.columns.is_empty());
+    let rows = postgres::describe_query(
+        &schema,
+        "WITH removed AS (DELETE FROM query_event WHERE id = $1) SELECT 1 AS confirmed",
+        &options,
+    )
+    .unwrap();
+    assert!(rows.returns_rows);
+    assert_eq!(rows.parameter_types, [("$1".into(), BIG)].into());
+    assert!(matches!(
+        postgres::describe_query(
+            &schema,
+            "WITH removed AS (DELETE FROM query_event) SELECT * FROM removed",
+            &options,
+        ),
+        Err(QueryTypeError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        postgres::describe_query(&schema, "UPDATE query_event SET missing = $1", &options),
+        Err(QueryTypeError::UnknownColumn { .. })
+    ));
+    assert!(matches!(
+        postgres::describe_query(&schema, "DELETE FROM query_event WHERE $1 IS NULL", &options),
+        Err(QueryTypeError::UnresolvedParameter { name }) if name == "$1"
+    ));
 }
 
 #[test]

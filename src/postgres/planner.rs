@@ -6,22 +6,52 @@ use crate::model::{
 };
 use crate::{Error, SkippedDrop};
 
-use super::sql::quote_identifier;
+use super::{
+    advanced_indexes::PostgresIndex,
+    catalog::ImplicitDrops,
+    checks::{self, CheckDiff},
+    migration_plan::{
+        PostgresMigrationOperation as Operation, PostgresMigrationOperationKind::*,
+        PostgresMigrationPlan as Plan,
+    },
+    sql::quote_identifier,
+    type_migration::{AddedEnumLabel, TypePlan},
+    types::quote_literal,
+};
 
-#[derive(Debug, Default)]
-pub(super) struct Plan {
-    pub statements: Vec<String>,
-    pub skipped_drops: Vec<SkippedDrop>,
+impl Operation {
+    fn ordinary(sql: String) -> Self {
+        Self {
+            sql,
+            kind: Ordinary,
+            implicit_drops: Vec::new(),
+        }
+    }
+
+    fn with_possible_scan(sql: String, may_scan: bool) -> Self {
+        let kind = if may_scan { MayScanOrRewrite } else { Ordinary };
+        Self {
+            sql,
+            kind,
+            implicit_drops: Vec::new(),
+        }
+    }
 }
 
-pub(super) fn plan(desired: &Schema, live: &Schema, allow_drops: bool) -> Result<Plan, Error> {
+pub(super) fn plan(
+    desired: &Schema,
+    live: &Schema,
+    types: TypePlan<'_>,
+    allow_drops: bool,
+    implicit_drops: &ImplicitDrops,
+) -> Result<Plan, Error> {
     let mut plan = Plan::default();
     let mut removed_tables = Vec::new();
     for (name, table) in &live.tables {
         if desired.schemas.contains(&name.schema) && !desired.tables.contains_key(name) {
             if allow_drops {
                 require_supported(name, table)?;
-                removed_tables.push(name.quoted());
+                removed_tables.push(name);
             } else {
                 plan.skipped_drops.push(SkippedDrop::Table {
                     schema: name.schema.clone(),
@@ -47,13 +77,13 @@ pub(super) fn plan(desired: &Schema, live: &Schema, allow_drops: bool) -> Result
         }
     }
 
-    let statements = &mut plan.statements;
-    statements.extend(
-        desired
-            .schemas
-            .difference(&live.schemas)
-            .map(|schema| format!("CREATE SCHEMA {}", quote_identifier(schema))),
+    let operations = &mut plan.operations;
+    operations.extend(
+        desired.schemas.difference(&live.schemas).map(|schema| {
+            Operation::ordinary(format!("CREATE SCHEMA {}", quote_identifier(schema)))
+        }),
     );
+    operations.extend(types.operations);
     // Remove foreign keys before any table, referenced key, or column changes.
     for (name, table) in &changes {
         for constraint in table
@@ -61,15 +91,27 @@ pub(super) fn plan(desired: &Schema, live: &Schema, allow_drops: bool) -> Result
             .iter()
             .filter(|c| is_foreign_key(c))
         {
-            statements.push(drop_constraint(name, constraint)?);
+            operations.push(drop_constraint(name, constraint, implicit_drops)?);
         }
     }
     for &(name, existing, _) in &rebuild_foreign_keys {
-        statements.push(drop_constraint(name, existing)?);
+        operations.push(drop_constraint(name, existing, implicit_drops)?);
     }
     if !removed_tables.is_empty() {
         // A single DROP lets PostgreSQL remove dependencies between these tables.
-        statements.push(format!("DROP TABLE {} RESTRICT", removed_tables.join(", ")));
+        let table_list = removed_tables
+            .iter()
+            .map(|table| table.quoted())
+            .collect::<Vec<_>>()
+            .join(", ");
+        operations.push(Operation {
+            sql: format!("DROP TABLE {table_list} RESTRICT"),
+            kind: DropsObject,
+            implicit_drops: removed_tables
+                .into_iter()
+                .flat_map(|name| implicit_drops.for_table(name))
+                .collect(),
+        });
     }
     for (name, table) in &changes {
         for constraint in table
@@ -77,51 +119,118 @@ pub(super) fn plan(desired: &Schema, live: &Schema, allow_drops: bool) -> Result
             .iter()
             .filter(|c| !is_foreign_key(c))
         {
-            statements.push(drop_constraint(name, constraint)?);
+            operations.push(drop_constraint(name, constraint, implicit_drops)?);
+        }
+        for check in &table.checks.removed {
+            operations.push(drop_named_constraint(
+                name,
+                check.name.as_deref(),
+                implicit_drops,
+            )?);
         }
         for index in &table.removed_indexes {
-            statements.push(format!(
-                "DROP INDEX {}.{} RESTRICT",
-                quote_identifier(&name.schema),
-                quote_identifier(&index.name)
-            ));
+            operations.push(drop_index(name, &index.name));
+        }
+        for index in &table.removed_postgres_indexes {
+            operations.push(drop_index(name, &index.name));
         }
     }
 
     for (name, table) in &changes {
-        table.plan_columns(name, allow_drops, &mut plan)?;
+        table.plan_columns(name, allow_drops, &mut plan, implicit_drops)?;
     }
 
-    let statements = &mut plan.statements;
+    let operations = &mut plan.operations;
     for (name, table) in &changes {
-        statements.extend(
+        operations.extend(
             table
                 .added_constraints
                 .iter()
                 .filter(|c| !is_foreign_key(c))
-                .map(|c| add_constraint(name, c, None)),
+                .map(|c| {
+                    Operation::with_possible_scan(
+                        add_constraint(name, c, None),
+                        table.live.is_some(),
+                    )
+                }),
         );
-        statements.extend(
-            table
-                .added_indexes
-                .iter()
-                .map(|index| create_index(name, index)),
-        );
+        operations.extend(table.added_indexes.iter().map(|index| {
+            Operation::with_possible_scan(create_index(name, index), table.live.is_some())
+        }));
+        for check in &table.checks.added {
+            validate_enum_usage(
+                name,
+                "CHECK constraint",
+                &types.added_labels,
+                |ty, label| check.uses_enum_label(ty, label),
+            )?;
+            operations.push(Operation::with_possible_scan(
+                checks::add_sql(name, check),
+                table.live.is_some() && check.validated,
+            ));
+        }
+        operations.extend(table.checks.validate.iter().map(|constraint| {
+            Operation::with_possible_scan(
+                format!(
+                    "ALTER TABLE {} VALIDATE CONSTRAINT {}",
+                    name.quoted(),
+                    quote_identifier(constraint)
+                ),
+                true,
+            )
+        }));
+        for index in &table.added_postgres_indexes {
+            validate_enum_usage(name, "index", &types.added_labels, |ty, label| {
+                index.uses_enum_label(ty, label)
+            })?;
+            operations.push(Operation::with_possible_scan(
+                index.create_sql(name),
+                table.live.is_some(),
+            ));
+        }
     }
     for (name, table) in &changes {
-        statements.extend(
+        operations.extend(
             table
                 .added_constraints
                 .iter()
                 .filter(|c| is_foreign_key(c))
-                .map(|c| add_constraint(name, c, None)),
+                .map(|c| {
+                    Operation::with_possible_scan(
+                        add_constraint(name, c, None),
+                        table.live.is_some(),
+                    )
+                }),
         );
     }
     for (name, existing, wanted) in rebuild_foreign_keys {
-        statements.push(add_constraint(name, wanted, existing.name.as_deref()));
+        operations.push(Operation::with_possible_scan(
+            add_constraint(name, wanted, existing.name.as_deref()),
+            true,
+        ));
     }
 
     Ok(plan)
+}
+
+fn validate_enum_usage(
+    table: &QualifiedName,
+    object: &str,
+    additions: &[AddedEnumLabel<'_>],
+    uses_label: impl Fn(&str, &str) -> bool,
+) -> Result<(), Error> {
+    if let Some(addition) = additions
+        .iter()
+        .find(|addition| uses_label(addition.identity, addition.label))
+    {
+        return Err(Error::Unsupported(format!(
+            "{object} on {} uses new label {} of existing PostgreSQL enum {}; add and commit the label before using it",
+            table.quoted(),
+            quote_literal(addition.label),
+            addition.identity,
+        )));
+    }
+    Ok(())
 }
 
 struct TableChanges<'a> {
@@ -133,6 +242,9 @@ struct TableChanges<'a> {
     matched_foreign_keys: Vec<(&'a Constraint, &'a Constraint)>,
     removed_indexes: Vec<&'a Index>,
     added_indexes: Vec<&'a Index>,
+    checks: CheckDiff<'a>,
+    removed_postgres_indexes: Vec<&'a PostgresIndex>,
+    added_postgres_indexes: Vec<&'a PostgresIndex>,
 }
 
 impl<'a> TableChanges<'a> {
@@ -164,6 +276,9 @@ impl<'a> TableChanges<'a> {
                 .iter()
                 .filter(|index| !existing_indexes.contains(index))
                 .collect(),
+            checks: CheckDiff::default(),
+            removed_postgres_indexes: Vec::new(),
+            added_postgres_indexes: Vec::new(),
         };
         change.diff_constraints(existing_constraints);
 
@@ -191,6 +306,28 @@ impl<'a> TableChanges<'a> {
                 }
             }
         }
+        let existing_checks = live.map_or(&[][..], |table| table.postgres_checks.as_slice());
+        change.checks = checks::diff(
+            &desired.postgres_checks,
+            existing_checks,
+            &change.changed_types,
+        );
+        let existing_indexes = live.map_or(&[][..], |table| table.postgres_indexes.as_slice());
+        let matches = |index: &PostgresIndex, candidates: &[PostgresIndex]| {
+            !index.references_any(&change.changed_types)
+                && candidates
+                    .iter()
+                    .any(|candidate| index.equivalent(candidate))
+        };
+        change.removed_postgres_indexes = existing_indexes
+            .iter()
+            .filter(|index| !matches(index, &desired.postgres_indexes))
+            .collect();
+        change.added_postgres_indexes = desired
+            .postgres_indexes
+            .iter()
+            .filter(|index| !matches(index, existing_indexes))
+            .collect();
         Ok(change)
     }
 
@@ -281,6 +418,7 @@ impl<'a> TableChanges<'a> {
         name: &QualifiedName,
         allow_drops: bool,
         plan: &mut Plan,
+        implicit_drops: &ImplicitDrops,
     ) -> Result<(), Error> {
         let table = name.quoted();
         let Some(live) = self.live else {
@@ -291,8 +429,9 @@ impl<'a> TableChanges<'a> {
                 .map(column_definition)
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
-            plan.statements
-                .push(format!("CREATE TABLE {table} ({definitions})"));
+            plan.operations.push(Operation::ordinary(format!(
+                "CREATE TABLE {table} ({definitions})"
+            )));
             return Ok(());
         };
         for wanted in &self.desired.columns {
@@ -301,10 +440,22 @@ impl<'a> TableChanges<'a> {
                 .iter()
                 .find(|column| column.name == wanted.name)
             {
-                Some(existing) => alter_column(&table, existing, wanted, &mut plan.statements),
-                None => plan.statements.push(format!(
-                    "ALTER TABLE {table} ADD COLUMN {}",
-                    column_definition(wanted)?
+                Some(existing) => alter_column(
+                    name,
+                    &table,
+                    existing,
+                    wanted,
+                    &mut plan.operations,
+                    implicit_drops,
+                ),
+                None => plan.operations.push(Operation::with_possible_scan(
+                    format!(
+                        "ALTER TABLE {table} ADD COLUMN {}",
+                        column_definition(wanted)?
+                    ),
+                    !wanted.nullable
+                        || wanted.default.is_some()
+                        || wanted.generation != Generation::None,
                 )),
             }
         }
@@ -318,10 +469,14 @@ impl<'a> TableChanges<'a> {
                 continue;
             }
             if allow_drops {
-                plan.statements.push(format!(
-                    "ALTER TABLE {table} DROP COLUMN {} RESTRICT",
-                    quote_identifier(&existing.name)
-                ));
+                plan.operations.push(Operation {
+                    sql: format!(
+                        "ALTER TABLE {table} DROP COLUMN {} RESTRICT",
+                        quote_identifier(&existing.name)
+                    ),
+                    kind: DropsObject,
+                    implicit_drops: implicit_drops.for_not_null(name, &existing.name),
+                });
             } else {
                 plan.skipped_drops.push(SkippedDrop::Column {
                     schema: name.schema.clone(),
@@ -383,7 +538,14 @@ fn column_definition(column: &Column) -> Result<String, Error> {
     Ok(definition)
 }
 
-fn alter_column(table: &str, existing: &Column, wanted: &Column, statements: &mut Vec<String>) {
+fn alter_column(
+    name: &QualifiedName,
+    table: &str,
+    existing: &Column,
+    wanted: &Column,
+    operations: &mut Vec<Operation>,
+    implicit_drops: &ImplicitDrops,
+) {
     if existing == wanted {
         return;
     }
@@ -393,23 +555,36 @@ fn alter_column(table: &str, existing: &Column, wanted: &Column, statements: &mu
     );
     let type_changed = existing.data_type != wanted.data_type;
     if type_changed && existing.default.is_some() {
-        statements.push(format!("{head} DROP DEFAULT"));
+        operations.push(Operation::ordinary(format!("{head} DROP DEFAULT")));
     }
     if type_changed {
-        statements.push(format!("{head} TYPE {}", wanted.data_type));
+        operations.push(Operation::with_possible_scan(
+            format!("{head} TYPE {}", wanted.data_type),
+            true,
+        ));
     }
     match &wanted.default {
         Some(default) if type_changed || existing.default != wanted.default => {
-            statements.push(format!("{head} SET DEFAULT {default}"));
+            operations.push(Operation::ordinary(format!("{head} SET DEFAULT {default}")));
         }
         None if !type_changed && existing.default.is_some() => {
-            statements.push(format!("{head} DROP DEFAULT"));
+            operations.push(Operation::ordinary(format!("{head} DROP DEFAULT")));
         }
         _ => {}
     }
     if existing.nullable != wanted.nullable {
-        let action = if wanted.nullable { "DROP" } else { "SET" };
-        statements.push(format!("{head} {action} NOT NULL"));
+        if wanted.nullable {
+            operations.push(Operation {
+                sql: format!("{head} DROP NOT NULL"),
+                kind: DropsObject,
+                implicit_drops: implicit_drops.for_not_null(name, &existing.name),
+            });
+        } else {
+            operations.push(Operation::with_possible_scan(
+                format!("{head} SET NOT NULL"),
+                true,
+            ));
+        }
     }
 }
 
@@ -417,18 +592,46 @@ fn is_foreign_key(constraint: &Constraint) -> bool {
     matches!(constraint.kind, ConstraintKind::ForeignKey { .. })
 }
 
-fn drop_constraint(table: &QualifiedName, constraint: &Constraint) -> Result<String, Error> {
-    let name = constraint.name.as_deref().ok_or_else(|| {
+fn drop_constraint(
+    table: &QualifiedName,
+    constraint: &Constraint,
+    implicit_drops: &ImplicitDrops,
+) -> Result<Operation, Error> {
+    drop_named_constraint(table, constraint.name.as_deref(), implicit_drops)
+}
+
+fn drop_named_constraint(
+    table: &QualifiedName,
+    name: Option<&str>,
+    implicit_drops: &ImplicitDrops,
+) -> Result<Operation, Error> {
+    let name = name.ok_or_else(|| {
         Error::Unsupported(format!(
             "table {} has an unnamed live constraint",
             table.quoted()
         ))
     })?;
-    Ok(format!(
-        "ALTER TABLE {} DROP CONSTRAINT {} RESTRICT",
-        table.quoted(),
-        quote_identifier(name)
-    ))
+    Ok(Operation {
+        sql: format!(
+            "ALTER TABLE {} DROP CONSTRAINT {} RESTRICT",
+            table.quoted(),
+            quote_identifier(name)
+        ),
+        kind: DropsObject,
+        implicit_drops: implicit_drops.for_constraint(table, name),
+    })
+}
+
+fn drop_index(table: &QualifiedName, name: &str) -> Operation {
+    Operation {
+        sql: format!(
+            "DROP INDEX {}.{} RESTRICT",
+            quote_identifier(&table.schema),
+            quote_identifier(name)
+        ),
+        kind: DropsObject,
+        implicit_drops: Vec::new(),
+    }
 }
 
 fn add_constraint(
@@ -513,6 +716,21 @@ fn create_index(table: &QualifiedName, index: &Index) -> String {
 mod tests {
     use super::*;
 
+    fn planned_sql(desired: &Schema, live: &Schema) -> Vec<String> {
+        plan(
+            desired,
+            live,
+            TypePlan::default(),
+            false,
+            &ImplicitDrops::default(),
+        )
+        .unwrap()
+        .operations
+        .into_iter()
+        .map(|operation| operation.sql)
+        .collect()
+    }
+
     fn linked_schema(
         primary_key: &str,
         foreign_key: Option<&str>,
@@ -556,6 +774,7 @@ mod tests {
         Schema {
             schemas: ["app".into()].into(),
             tables: [(parent, parent_table), (qualified("child"), child_table)].into(),
+            ..Schema::default()
         }
     }
 
@@ -565,7 +784,7 @@ mod tests {
         let desired = linked_schema("new_key", None, "integer", None);
 
         assert_eq!(
-            plan(&desired, &live, false).unwrap().statements,
+            planned_sql(&desired, &live),
             [
                 r#"ALTER TABLE "app"."child" DROP CONSTRAINT "child_parent" RESTRICT"#,
                 r#"ALTER TABLE "app"."parent" DROP CONSTRAINT "old_key" RESTRICT"#,
@@ -581,7 +800,7 @@ mod tests {
         let desired = linked_schema("pkey", None, "bigint", Some("2"));
 
         assert_eq!(
-            plan(&desired, &live, false).unwrap().statements,
+            planned_sql(&desired, &live),
             [
                 r#"ALTER TABLE "app"."child" DROP CONSTRAINT "child_parent" RESTRICT"#,
                 r#"ALTER TABLE "app"."child" ALTER COLUMN "parent_id" TYPE bigint"#,

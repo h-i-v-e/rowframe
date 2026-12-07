@@ -10,7 +10,7 @@ use sqlparser::{
     tokenizer::Token,
 };
 
-use super::{Objects, object_name, table_name};
+use super::{ParsedTrigger, object_name, table_name};
 use crate::postgres::sql::canonical_type;
 
 pub(super) fn same_routine(left: &str, right: &str) -> bool {
@@ -83,32 +83,28 @@ fn routine(sql: &str) -> Option<Statement> {
     Some(Statement::CreateFunction(function))
 }
 
-fn trigger(sql: &str) -> Option<Statement> {
+fn trigger(sql: &str) -> Option<(Statement, Vec<&str>)> {
     let dialect = PostgreSqlDialect {};
     let mut parser = Parser::new(&dialect).try_with_sql(sql).ok()?;
     parser.expect_keyword_is(Keyword::CREATE).ok()?;
-    let mut objects = Objects::default();
-    objects.parse(sql, &mut parser).ok()?.then_some(())?;
+    let _ = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
+    let constraint = parser.parse_keyword(Keyword::CONSTRAINT);
+    parser.expect_keyword_is(Keyword::TRIGGER).ok()?;
+    let ParsedTrigger {
+        mut definition,
+        arguments,
+        ..
+    } = ParsedTrigger::parse(sql, &mut parser, constraint).ok()?;
     if !ended(&mut parser) {
         return None;
     }
-    let [trigger] = objects.triggers.as_slice() else {
-        return None;
-    };
-    let mut parser = Parser::new(&dialect).try_with_sql(&trigger.create).ok()?;
-    parser.expect_keyword_is(Keyword::CREATE).ok()?;
-    let constraint = parser.parse_keyword(Keyword::CONSTRAINT);
-    parser.expect_keyword_is(Keyword::TRIGGER).ok()?;
-    let mut definition = parser
-        .parse_create_trigger(false, false, false, constraint)
-        .ok()?;
     definition.events.sort();
     let level = match definition.trigger_object {
         Some(TriggerObjectKind::ForEach(level) | TriggerObjectKind::For(level)) => level,
         None => TriggerObject::Statement,
     };
     definition.trigger_object = Some(TriggerObjectKind::ForEach(level));
-    Some(Statement::CreateTrigger(definition))
+    Some((Statement::CreateTrigger(definition), arguments))
 }
 
 fn normalize_type(ty: &mut DataType) {
@@ -132,4 +128,34 @@ fn normalize_ident(ident: &mut Ident) {
 fn ended(parser: &mut Parser<'_>) -> bool {
     let _ = parser.consume_token(&Token::SemiColon);
     parser.peek_token_ref().token == Token::EOF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{same_trigger, trigger};
+
+    #[test]
+    fn normalizes_trigger_headers_and_keeps_literal_arguments_in_order() {
+        let sql = |arguments: &str| {
+            format!(
+                "CREATE TRIGGER observe BEFORE INSERT ON public.items \
+                 FOR EACH ROW EXECUTE FUNCTION public.capture({arguments})"
+            )
+        };
+        let legacy = r#"CREATE OR REPLACE TRIGGER "observe" BEFORE INSERT ON "public"."items"
+            FOR ROW EXECUTE PROCEDURE "public"."capture" ( 'a''b' , 'c\d' );"#;
+        assert!(same_trigger(&sql(r"'a''b','c\d'"), legacy));
+        assert!(!same_trigger(&sql(r"'c\d','a''b'"), legacy));
+        assert!(!same_trigger(&sql(""), &sql("''")));
+        assert!(!same_trigger(&sql(r"'a''b','c\D'"), legacy));
+        for arguments in [
+            "lower('a')",
+            "1 + 1",
+            "'a'::text",
+            "'a',",
+            "'a') SELECT 1; --",
+        ] {
+            assert!(trigger(&sql(arguments)).is_none(), "{arguments}");
+        }
+    }
 }

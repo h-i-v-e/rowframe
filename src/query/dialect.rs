@@ -30,6 +30,13 @@ pub(super) trait QueryDialect: Sized {
         analyzer: &Analyzer<'_, Self>,
         ty: &ExprType,
     ) -> Result<(), QueryTypeError>;
+    fn check_assignment(
+        &self,
+        _actual: &ExprType,
+        _expected: &ColumnType,
+    ) -> Result<(), QueryTypeError> {
+        Ok(())
+    }
     fn boolean_type(&self) -> ColumnType;
     fn identifier(&self, ident: &Ident) -> String;
     fn same_identifier(&self, left: &str, right: &str) -> bool;

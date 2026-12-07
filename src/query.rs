@@ -40,6 +40,8 @@ pub struct ResultColumn {
 pub struct QueryDescription {
     /// Projected columns in statement output order.
     pub columns: Vec<DescribedColumn>,
+    /// Whether the statement returns rows. A command without RETURNING has no output.
+    pub returns_rows: bool,
     /// Distinct placeholders used by the statement, such as `$1`.
     pub parameters: Vec<String>,
     /// Inferred or hinted types, keyed by the placeholder spelling.
@@ -82,7 +84,7 @@ pub struct QuerySpan {
 /// Additional information available to schema-only query analysis.
 #[derive(Clone, Debug, Default)]
 pub struct QueryTypeOptions {
-    /// PostgreSQL namespace lookup order. An empty list uses `public` for tables.
+    /// PostgreSQL namespace lookup order. An empty list uses `public` for tables and custom types.
     pub search_path: Vec<String>,
     /// Hints keyed by SQL placeholder spelling, such as `$1`, `?1`, or `:name`.
     /// A hint keyed by `?` supplies the type for bare SQLite placeholders.
@@ -160,6 +162,7 @@ struct Analyzer<'a, D: QueryDialect> {
     options: &'a QueryTypeOptions,
     parameters: RefCell<BTreeMap<String, Option<ColumnType>>>,
     parameter_locations: Option<RefCell<BTreeSet<Location>>>,
+    allow_commands: bool,
 }
 
 #[cfg(feature = "postgres")]
@@ -168,7 +171,7 @@ pub(crate) fn infer_postgres(
     sql: &str,
     options: &QueryTypeOptions,
 ) -> Result<Vec<ResultColumn>, QueryTypeError> {
-    Analyzer::new(postgres::Postgres(schema.tables()?), options).infer(sql)
+    Analyzer::new(postgres::Postgres::new(schema)?, options).infer(sql)
 }
 
 #[cfg(feature = "postgres")]
@@ -177,10 +180,12 @@ pub(crate) fn describe_postgres(
     sql: &str,
     options: &QueryTypeOptions,
 ) -> Result<QueryDescription, QueryTypeError> {
-    let mut analyzer = Analyzer::new(postgres::Postgres(schema.tables()?), options);
+    let mut analyzer = Analyzer::new(postgres::Postgres::new(schema)?, options);
     analyzer.parameter_locations = Some(RefCell::default());
+    analyzer.allow_commands = true;
     let (statements, placeholders) = postgres::parse_with_parameters(sql)?;
     let columns = analyzer.analyze(&statements)?;
+    let returns_rows = !statements.first().is_some_and(returning::is_command);
     let row_bound = postgres::row_bound(
         &analyzer,
         schema.source_dialect(),
@@ -196,6 +201,7 @@ pub(crate) fn describe_postgres(
     }
     Ok(QueryDescription {
         columns,
+        returns_rows,
         parameters: parameters.into_iter().collect(),
         parameter_types: analyzed_parameters
             .into_iter()
@@ -222,6 +228,7 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
             options,
             parameters: RefCell::default(),
             parameter_locations: None,
+            allow_commands: false,
         }
     }
 

@@ -1,5 +1,7 @@
 use sqlparser::{
-    ast::{ArgMode, Ident, ObjectName, ObjectNamePart, Statement, TriggerExecBodyType},
+    ast::{
+        ArgMode, CreateTrigger, Ident, ObjectName, ObjectNamePart, Statement, TriggerExecBodyType,
+    },
     dialect::PostgreSqlDialect,
     keywords::Keyword,
     parser::Parser,
@@ -44,10 +46,43 @@ pub(crate) struct Trigger {
     pub create: String,
 }
 
+struct ParsedTrigger<'a> {
+    table: QualifiedName,
+    name: String,
+    definition: CreateTrigger,
+    arguments: Vec<&'a str>,
+}
+
 impl Objects {
     #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
     pub fn is_empty(&self) -> bool {
         self.routines.is_empty() && self.triggers.is_empty()
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(super) fn deferred_migration_objects(&self) -> Vec<super::DeferredPostgresObject> {
+        use super::DeferredPostgresObject;
+
+        self.routines
+            .iter()
+            .map(|routine| {
+                let signature = routine.identity();
+                if routine.keyword == "FUNCTION" {
+                    DeferredPostgresObject::Function { signature }
+                } else {
+                    DeferredPostgresObject::Procedure { signature }
+                }
+            })
+            .chain(
+                self.triggers
+                    .iter()
+                    .map(|trigger| DeferredPostgresObject::Trigger {
+                        schema: trigger.table.schema.clone(),
+                        table: trigger.table.name.clone(),
+                        name: trigger.name.clone(),
+                    }),
+            )
+            .collect()
     }
 
     pub(super) fn parse(&mut self, sql: &str, parser: &mut Parser<'_>) -> Result<bool, Error> {
@@ -79,18 +114,12 @@ impl Objects {
                 }
                 return Ok(false);
             }
-            let mut definition = parser
-                .parse_create_trigger(false, false, false, constraint)
-                .map_err(invalid_sql)?;
-            let table = table_name(definition.table_name)?;
-            let name = match definition.name.0.as_slice() {
-                [ObjectNamePart::Identifier(name)] => identifier(name.clone())?,
-                _ => {
-                    return Err(Error::InvalidSchema(
-                        "expected an unqualified PostgreSQL trigger name".into(),
-                    ));
-                }
-            };
+            let ParsedTrigger {
+                table,
+                name,
+                definition,
+                arguments,
+            } = ParsedTrigger::parse(sql, parser, constraint)?;
             if self
                 .triggers
                 .iter()
@@ -101,27 +130,145 @@ impl Objects {
                     qualified(&table)
                 )));
             }
-            definition.name = ObjectName::from(vec![Ident::with_quote('"', &name)]);
-            definition.table_name = object_name(&table);
-            if let Some(referenced) = definition.referenced_table_name.take() {
-                definition.referenced_table_name = Some(object_name(&table_name(referenced)?));
-            }
-            let execution = definition.exec_body.as_mut().ok_or_else(|| {
-                Error::InvalidSchema("expected EXECUTE FUNCTION in PostgreSQL trigger".into())
-            })?;
-            execution.exec_type = TriggerExecBodyType::Function;
-            execution.func_desc.name = object_name(&table_name(ObjectName(std::mem::take(
-                &mut execution.func_desc.name.0,
-            )))?);
             self.triggers.push(Trigger {
                 table,
                 name,
                 #[cfg(feature = "postgres")]
-                create: definition.to_string(),
+                create: trigger_sql(&definition, &arguments),
             });
+            #[cfg(not(feature = "postgres"))]
+            let _ = (definition, arguments);
         }
         Ok(true)
     }
+}
+
+impl<'a> ParsedTrigger<'a> {
+    fn parse(sql: &'a str, parser: &mut Parser<'_>, constraint: bool) -> Result<Self, Error> {
+        let start = token_start(sql, parser);
+        read_trigger_header(parser)?;
+        let arguments_start = token_start(sql, parser);
+        parser.expect_token(&Token::LParen).map_err(invalid_sql)?;
+        let arguments = trigger_arguments(sql, parser)?;
+        if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
+            return Err(Error::InvalidSchema(
+                "unexpected clause after PostgreSQL trigger arguments".into(),
+            ));
+        }
+
+        // sqlparser interprets trigger arguments as function parameter declarations.
+        // Parse the grammar with an empty list and keep the original literal tokens for PostgreSQL.
+        let header = format!("{}()", &sql[start..arguments_start]);
+        let mut parser = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&header)
+            .map_err(invalid_sql)?;
+        let mut definition = parser
+            .parse_create_trigger(false, false, false, constraint)
+            .map_err(invalid_sql)?;
+        if parser.peek_token_ref().token != Token::EOF {
+            return Err(Error::InvalidSchema(
+                "unexpected clause in PostgreSQL trigger declaration".into(),
+            ));
+        }
+        let table = table_name(definition.table_name)?;
+        let mut name_parts = definition.name.0.into_iter();
+        let name = match (name_parts.next(), name_parts.next()) {
+            (Some(ObjectNamePart::Identifier(name)), None) => identifier(name)?,
+            _ => {
+                return Err(Error::InvalidSchema(
+                    "expected an unqualified PostgreSQL trigger name".into(),
+                ));
+            }
+        };
+        definition.name = ObjectName::from(vec![Ident::with_quote('"', &name)]);
+        definition.table_name = object_name(&table);
+        if let Some(referenced) = definition.referenced_table_name.take() {
+            definition.referenced_table_name = Some(object_name(&table_name(referenced)?));
+        }
+        let execution = definition.exec_body.as_mut().ok_or_else(|| {
+            Error::InvalidSchema("expected EXECUTE FUNCTION in PostgreSQL trigger".into())
+        })?;
+        execution.exec_type = TriggerExecBodyType::Function;
+        execution.func_desc.name = object_name(&table_name(ObjectName(std::mem::take(
+            &mut execution.func_desc.name.0,
+        )))?);
+        Ok(Self {
+            table,
+            name,
+            definition,
+            arguments,
+        })
+    }
+}
+
+fn read_trigger_header(parser: &mut Parser<'_>) -> Result<(), Error> {
+    let mut depth = 0usize;
+    loop {
+        parser.advance_token();
+        match &parser.get_current_token().token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth > 0 => depth -= 1,
+            Token::Word(word)
+                if depth == 0
+                    && word.keyword == Keyword::EXECUTE
+                    && matches!(&parser.peek_token_ref().token, Token::Word(next)
+                        if matches!(next.keyword, Keyword::FUNCTION | Keyword::PROCEDURE)) =>
+            {
+                parser.advance_token();
+                parser.parse_object_name(false).map_err(invalid_sql)?;
+                return Ok(());
+            }
+            Token::EOF | Token::SemiColon => {
+                return Err(Error::InvalidSchema(
+                    "expected EXECUTE FUNCTION in PostgreSQL trigger".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn trigger_arguments<'a>(sql: &'a str, parser: &mut Parser<'_>) -> Result<Vec<&'a str>, Error> {
+    let mut arguments = Vec::new();
+    if parser.consume_token(&Token::RParen) {
+        return Ok(arguments);
+    }
+    loop {
+        parser.advance_token();
+        let token = parser.get_current_token();
+        if !matches!(
+            token.token,
+            Token::SingleQuotedString(_)
+                | Token::EscapedStringLiteral(_)
+                | Token::UnicodeStringLiteral(_)
+                | Token::DollarQuotedString(_)
+                | Token::Word(_)
+                | Token::Number(_, false)
+        ) {
+            return Err(Error::Unsupported(
+                "PostgreSQL trigger arguments must be literal values or bare names".into(),
+            ));
+        }
+        let start = offset(sql, token.span.start);
+        let end = offset(sql, token.span.end);
+        arguments.push(&sql[start..end]);
+        if parser.consume_token(&Token::RParen) {
+            return Ok(arguments);
+        }
+        parser.expect_token(&Token::Comma).map_err(invalid_sql)?;
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn trigger_sql(definition: &CreateTrigger, arguments: &[&str]) -> String {
+    let empty = definition.to_string();
+    if arguments.is_empty() {
+        return empty;
+    }
+    let prefix = empty
+        .strip_suffix("()")
+        .expect("parsed trigger function has an empty argument list");
+    format!("{prefix}({})", arguments.join(", "))
 }
 
 impl Routine {

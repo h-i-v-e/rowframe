@@ -7,10 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postgres::error::SqlState;
 use postgres::{Client, NoTls};
-use schema_conform::postgres::migrate;
+use schema_conform::postgres::{
+    DeferredPostgresObject, PostgresImplicitDrop, PostgresMigrationOperationKind, migrate, plan,
+    plan_schema,
+};
+use schema_conform::{Dialect, Error, MigrationOptions, MigrationReport, Schema, SkippedDrop};
 #[cfg(any(feature = "sqlite", feature = "mariadb"))]
-use schema_conform::{Dialect, MigrationOptions, Schema, Target, postgres::migrate_schema};
-use schema_conform::{Error, MigrationReport, SkippedDrop};
+use schema_conform::{Target, postgres::migrate_schema};
 
 const TEST_DATABASE_URL: &str = "SCHEMA_CONFORM_TEST_DATABASE_URL";
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -70,6 +73,227 @@ fn assert_database_error(error: Error, expected: &SqlState) {
         Error::Database { source, .. } => assert_eq!(source.code(), Some(expected)),
         other => panic!("expected PostgreSQL SQLSTATE {expected:?}, got {other:?}"),
     }
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn preserves_extension_members_in_managed_namespaces() {
+    TestDatabase::run(|client, schema, _| {
+        let member = format!("{schema}.extension_member");
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+                 CREATE TABLE {member} (id integer);
+                 ALTER EXTENSION plpgsql ADD TABLE {member};
+                 INSERT INTO {member} VALUES (5);"
+            ))
+            .unwrap();
+
+        let desired = format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.records (id integer)");
+        let preview = plan(client, &desired, true);
+        let applied = migrate(client, &desired, true);
+        let repeating = plan(client, &desired, true);
+        let explicit = plan(client, &format!("CREATE TABLE {member} (id bigint)"), false);
+        let member_value = client.query_one(&format!("SELECT id FROM {member}"), &[]);
+
+        client
+            .batch_execute(&format!("ALTER EXTENSION plpgsql DROP TABLE {member}"))
+            .unwrap();
+        assert_eq!(preview.unwrap().operations.len(), 1);
+        assert_eq!(applied.unwrap().applied_statements, 1);
+        assert!(repeating.unwrap().operations.is_empty());
+        assert!(
+            matches!(explicit, Err(Error::Unsupported(message)) if message.contains("extension membership"))
+        );
+        assert_eq!(member_value.unwrap().get::<_, i32>(0), 5);
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn previews_the_apply_order_and_reports_drops_without_changing_the_catalog() {
+    use PostgresMigrationOperationKind::{DropsObject, MayScanOrRewrite, Ordinary};
+
+    TestDatabase::run(|client, schema, _| {
+        let original = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.records (id integer NOT NULL, token text, stale text,
+                 CONSTRAINT old_unique UNIQUE (token));
+             CREATE INDEX old_lookup ON {schema}.records (stale);
+             CREATE TABLE {schema}.retired (id integer, CONSTRAINT retired_pk PRIMARY KEY (id));
+             CREATE INDEX retired_lookup ON {schema}.retired (id);"
+        );
+        migrate(client, &original, false).unwrap();
+        client
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.records VALUES (1, 'a', 'kept');
+                 SET default_transaction_read_only = on;"
+            ))
+            .unwrap();
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.records (id bigint NOT NULL, token text NOT NULL, aux text);
+             CREATE INDEX current_lookup ON {schema}.records (token);"
+        );
+        let preview = plan(client, &desired, false).unwrap();
+        let parsed = Schema::parse(&desired, Dialect::Postgres).unwrap();
+        assert_eq!(
+            preview,
+            plan_schema(client, &parsed, &MigrationOptions::default()).unwrap()
+        );
+        assert!(preview.is_complete());
+        let records = format!("\"{schema}\".\"records\"");
+        let expected = [
+            (
+                format!("ALTER TABLE {records} DROP CONSTRAINT \"old_unique\" RESTRICT"),
+                DropsObject,
+            ),
+            (
+                format!("DROP INDEX \"{schema}\".\"old_lookup\" RESTRICT"),
+                DropsObject,
+            ),
+            (
+                format!("ALTER TABLE {records} ALTER COLUMN \"id\" TYPE bigint"),
+                MayScanOrRewrite,
+            ),
+            (
+                format!("ALTER TABLE {records} ALTER COLUMN \"token\" SET NOT NULL"),
+                MayScanOrRewrite,
+            ),
+            (
+                format!("ALTER TABLE {records} ADD COLUMN \"aux\" text"),
+                Ordinary,
+            ),
+            (
+                format!("CREATE INDEX \"current_lookup\" ON {records} (\"token\" ASC NULLS LAST)"),
+                MayScanOrRewrite,
+            ),
+        ];
+        assert!(
+            preview
+                .operations
+                .iter()
+                .map(|op| (&op.sql, op.kind))
+                .eq(expected.iter().map(|(sql, kind)| (sql, *kind)))
+        );
+        assert_eq!(
+            preview.operations[0].implicit_drops,
+            [PostgresImplicitDrop::Index {
+                schema: schema.to_owned(),
+                table: "records".to_owned(),
+                name: "old_unique".to_owned(),
+            }]
+        );
+        assert_eq!(
+            preview.skipped_drops,
+            [
+                SkippedDrop::Table {
+                    schema: schema.to_owned(),
+                    table: "retired".to_owned()
+                },
+                SkippedDrop::Column {
+                    schema: schema.to_owned(),
+                    table: "records".to_owned(),
+                    column: "stale".to_owned()
+                },
+            ]
+        );
+        let with_drops = plan(client, &desired, true).unwrap();
+        assert!(with_drops.skipped_drops.is_empty());
+        let drop_table = with_drops
+            .operations
+            .iter()
+            .find(|op| op.sql.starts_with("DROP TABLE"))
+            .unwrap();
+        assert!(
+            drop_table
+                .implicit_drops
+                .contains(&PostgresImplicitDrop::Constraint {
+                    schema: schema.to_owned(),
+                    table: "retired".to_owned(),
+                    name: "retired_pk".to_owned(),
+                })
+        );
+        for name in ["retired_pk", "retired_lookup"] {
+            assert!(
+                drop_table
+                    .implicit_drops
+                    .contains(&PostgresImplicitDrop::Index {
+                        schema: schema.to_owned(),
+                        table: "retired".to_owned(),
+                        name: name.to_owned(),
+                    })
+            );
+        }
+        assert!(
+            with_drops
+                .operations
+                .iter()
+                .any(|op| op.sql.contains("DROP COLUMN \"stale\""))
+        );
+
+        assert!(has_relation(client, &format!("{schema}.old_lookup")));
+        assert!(has_relation(client, &format!("{schema}.old_unique")));
+        assert!(has_relation(client, &format!("{schema}.retired")));
+        assert!(!has_relation(client, &format!("{schema}.current_lookup")));
+        let row = client
+            .query_one(&format!("SELECT id, stale FROM {schema}.records"), &[])
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+        assert_eq!(row.get::<_, &str>(1), "kept");
+
+        client
+            .batch_execute("SET default_transaction_read_only = off")
+            .unwrap();
+        let report = migrate(client, &desired, false).unwrap();
+        assert_eq!(report.applied_statements, preview.operations.len());
+        assert_eq!(report.skipped_drops, preview.skipped_drops);
+        assert!(plan(client, &desired, false).unwrap().operations.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn preview_exposes_native_objects_whose_reconciliation_is_deferred() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.records (id integer);
+             CREATE FUNCTION {schema}.check_new() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RETURN NEW; END $$;
+             CREATE PROCEDURE {schema}.reset_ids() LANGUAGE sql AS $$
+                 UPDATE {schema}.records SET id = 0 $$;
+             CREATE TRIGGER check_record BEFORE INSERT ON {schema}.records
+                 FOR EACH ROW EXECUTE FUNCTION {schema}.check_new();"
+        );
+        let preview = plan(client, &desired, false).unwrap();
+        assert!(!preview.is_complete());
+        assert_eq!(preview.operations.len(), 2);
+        assert_eq!(
+            preview.deferred_native_objects,
+            [
+                DeferredPostgresObject::Function {
+                    signature: format!("\"{schema}\".\"check_new\"()")
+                },
+                DeferredPostgresObject::Procedure {
+                    signature: format!("\"{schema}\".\"reset_ids\"()")
+                },
+                DeferredPostgresObject::Trigger {
+                    schema: schema.to_owned(),
+                    table: "records".to_owned(),
+                    name: "check_record".to_owned(),
+                },
+            ]
+        );
+        assert!(!has_relation(client, &format!("{schema}.records")));
+        migrate(client, &desired, false).unwrap();
+        let next = plan(client, &desired, false).unwrap();
+        assert!(next.operations.is_empty());
+        assert_eq!(
+            next.deferred_native_objects,
+            preview.deferred_native_objects
+        );
+    });
 }
 
 #[test]
@@ -154,6 +378,58 @@ fn reconciles_routines_and_triggers_with_overloads_and_transactional_replacement
             .unwrap()
             .get(0);
         assert_eq!(value, 9);
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn reconciles_trigger_arguments_without_changing_their_postgres_values() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = format!(
+            r"CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.items (id integer, label text);
+             CREATE FUNCTION {schema}.capture_args() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN NEW.label := array_to_string(TG_ARGV, '|'); RETURN NEW; END
+             $$;
+             CREATE TRIGGER capture BEFORE INSERT ON {schema}.items FOR EACH ROW
+                 WHEN (NEW.id IS NOT NULL) EXECUTE PROCEDURE {schema}.capture_args(
+                     'one''s', E'c:\\work', $argument$λ, ); --$argument$, E'caf\u00E9', 0012
+                 );"
+        );
+        migrate(client, &desired, false).unwrap();
+        let insert = format!("INSERT INTO {schema}.items (id) VALUES (1) RETURNING label");
+        let label: String = client.query_one(&insert, &[]).unwrap().get(0);
+        assert_eq!(label, r"one's|c:\work|λ, ); --|café|12");
+        assert_eq!(
+            migrate(client, &desired, false).unwrap(),
+            MigrationReport::default()
+        );
+        client
+            .batch_execute(&format!(
+                "COMMENT ON TRIGGER capture ON {schema}.items IS 'argument audit';"
+            ))
+            .unwrap();
+
+        let changed = desired.replace("'one''s'", "'two''s'");
+        assert_eq!(
+            migrate(client, &changed, false).unwrap().applied_statements,
+            3
+        );
+        let label: String = client.query_one(&insert, &[]).unwrap().get(0);
+        assert_eq!(label, r"two's|c:\work|λ, ); --|café|12");
+        let comment: String = client
+            .query_one(
+                "SELECT obj_description(oid, 'pg_trigger') FROM pg_trigger
+                  WHERE tgname = 'capture' AND tgrelid = to_regclass($1)",
+                &[&format!("{schema}.items")],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(comment, "argument audit");
+        assert_eq!(
+            migrate(client, &changed, false).unwrap(),
+            MigrationReport::default()
+        );
     });
 }
 
@@ -261,6 +537,10 @@ fn leaves_an_existing_caller_transaction_open() {
         let desired = format!("CREATE TABLE {schema}.records (id integer, label text);");
         assert!(matches!(
             migrate(client, &desired, false),
+            Err(Error::ActiveTransaction)
+        ));
+        assert!(matches!(
+            plan(client, &desired, false),
             Err(Error::ActiveTransaction)
         ));
         let digits: String = client

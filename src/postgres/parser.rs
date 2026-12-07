@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use sqlparser::{
     ast::{
-        ColumnOption, Expr, ForeignKeyConstraint, GeneratedAs, Ident,
+        CheckConstraint, ColumnOption, Expr, ForeignKeyConstraint, GeneratedAs, Ident,
         IndexColumn as AstIndexColumn, KeyOrIndexDisplay, NullsDistinctOption, ObjectName,
-        ObjectNamePart, OrderBySort, PrimaryKeyConstraint, ReferentialAction, TableConstraint,
-        UniqueConstraint,
+        ObjectNamePart, OrderBySort, PrimaryKeyConstraint, ReferentialAction, Statement,
+        TableConstraint, UniqueConstraint, UserDefinedTypeRepresentation,
     },
     dialect::PostgreSqlDialect,
     keywords::Keyword,
@@ -21,21 +21,33 @@ use crate::{
     },
 };
 
-use super::objects::Objects;
+use super::advanced_indexes::{ParsedIndexKey, PostgresIndex, canonical_predicate};
 use super::sql::{canonical_default, canonical_type, valid_identifier, valid_schema};
+use super::types::CustomTypes;
+use super::{checks, objects::Objects};
 
 #[cfg(any(feature = "sqlite", feature = "mariadb", test))]
 pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
     let (schema, objects) = parse_native(sql)?;
+    schema.postgres_types.require_portable()?;
     if !objects.is_empty() {
         return Err(Error::Unsupported(
             "PostgreSQL routines and triggers require a PostgreSQL target".into(),
         ));
     }
+    schema.check_postgres_table_portability()?;
     Ok(schema)
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
 pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
+    parse_analysis(sql, &[])
+}
+
+pub(crate) fn parse_analysis(
+    sql: &str,
+    external_types: &[&str],
+) -> Result<(Schema, Objects), Error> {
     if sql.contains('\0') {
         return Err(Error::InvalidSchema("SQL contains a NUL byte".into()));
     }
@@ -46,12 +58,19 @@ pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
         .map_err(invalid_sql)?;
     let mut desired = Schema::default();
     let mut objects = Objects::default();
-    let mut indexes = BTreeMap::<QualifiedName, Vec<Index>>::new();
+    let mut types = CustomTypes::from_external(external_types)?;
+    let mut indexes = BTreeMap::<QualifiedName, Vec<ParsedIndex>>::new();
+    let mut unvalidated_checks = Vec::new();
 
     loop {
         while parser.consume_token(&Token::SemiColon) {}
         if parser.peek_token_ref().token == Token::EOF {
             break;
+        }
+        if parser.parse_keyword(Keyword::ALTER) {
+            unvalidated_checks.push(parse_unvalidated_check(&mut parser)?);
+            expect_statement_end(&parser)?;
+            continue;
         }
         if !parser.parse_keyword(Keyword::CREATE) {
             return Err(unsupported_statement());
@@ -65,6 +84,7 @@ pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
 
         match parser.parse_one_of_keywords(&[
             Keyword::SCHEMA,
+            Keyword::TYPE,
             Keyword::TABLE,
             Keyword::INDEX,
             Keyword::UNIQUE,
@@ -76,10 +96,23 @@ pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
                     return Err(Error::InvalidSchema(format!("duplicate schema {name}")));
                 }
             }
+            Some(Keyword::TYPE) => {
+                let Statement::CreateType {
+                    name,
+                    representation: Some(UserDefinedTypeRepresentation::Enum { labels }),
+                } = parser.parse_create_type().map_err(invalid_sql)?
+                else {
+                    return Err(Error::Unsupported(
+                        "only CREATE TYPE AS ENUM is supported as a PostgreSQL type declaration"
+                            .into(),
+                    ));
+                };
+                types.declare_enum(&name, labels)?;
+            }
             Some(Keyword::TABLE) => {
                 optional_if_not_exists(&mut parser);
                 let name = parse_table_name(&mut parser)?;
-                let table = parse_table(&mut parser, &name)?;
+                let table = parse_table(&mut parser, &name, &types)?;
                 match desired.tables.entry(name) {
                     Entry::Vacant(entry) => {
                         entry.insert(table);
@@ -107,12 +140,18 @@ pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
             _ => return Err(unsupported_statement()),
         }
 
-        if !matches!(parser.peek_token_ref().token, Token::EOF | Token::SemiColon) {
-            return Err(Error::Unsupported(format!(
-                "unexpected clause at {}",
-                parser.peek_token_ref().span.start
-            )));
-        }
+        expect_statement_end(&parser)?;
+    }
+
+    for (name, check) in unvalidated_checks {
+        let table = desired.tables.get_mut(&name).ok_or_else(|| {
+            Error::InvalidSchema(format!(
+                "unvalidated CHECK targets undeclared table {}.{}",
+                name.schema, name.name
+            ))
+        })?;
+        let check = checks::declared(check, table, false)?;
+        table.postgres_checks.push(check);
     }
 
     for (name, indexes) in indexes {
@@ -122,24 +161,60 @@ pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
                 name.schema, name.name
             ))
         })?;
-        for index in &indexes {
-            validate_columns(
-                &name,
-                table,
-                index.columns.iter().map(|column| column.name.as_str()),
-            )?;
+        for index in indexes {
+            index.add_to(&name, table)?;
         }
-        table.indexes = indexes;
     }
     validate_relations(&desired)?;
+    desired.postgres_types = types;
     Ok((desired, objects))
+}
+
+fn expect_statement_end(parser: &Parser<'_>) -> Result<(), Error> {
+    let next = parser.peek_token_ref();
+    if !matches!(next.token, Token::EOF | Token::SemiColon) {
+        return Err(Error::Unsupported(format!(
+            "unexpected clause at {}",
+            next.span.start
+        )));
+    }
+    Ok(())
+}
+
+fn parse_unvalidated_check(
+    parser: &mut Parser<'_>,
+) -> Result<(QualifiedName, CheckConstraint), Error> {
+    let unsupported =
+        || Error::Unsupported("only ALTER TABLE ... ADD CHECK ... NOT VALID is declarative".into());
+    if !parser.parse_keyword(Keyword::TABLE) {
+        return Err(unsupported());
+    }
+    let _ = parser.parse_keyword(Keyword::ONLY);
+    let table = parse_table_name(parser)?;
+    if !parser.parse_keyword(Keyword::ADD) {
+        return Err(unsupported());
+    }
+    let Some(TableConstraint::Check(check)) = parser
+        .parse_optional_table_constraint()
+        .map_err(invalid_sql)?
+    else {
+        return Err(unsupported());
+    };
+    if !parser.parse_keywords(&[Keyword::NOT, Keyword::VALID]) {
+        return Err(unsupported());
+    }
+    Ok((table, check))
 }
 
 fn optional_if_not_exists(parser: &mut Parser<'_>) {
     let _ = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
 }
 
-fn parse_table(parser: &mut Parser<'_>, name: &QualifiedName) -> Result<Table, Error> {
+fn parse_table(
+    parser: &mut Parser<'_>,
+    name: &QualifiedName,
+    types: &CustomTypes,
+) -> Result<Table, Error> {
     if !parser.consume_token(&Token::LParen) {
         return Err(Error::Unsupported(format!(
             "table {}.{} must have an ordinary parenthesized column list",
@@ -148,6 +223,7 @@ fn parse_table(parser: &mut Parser<'_>, name: &QualifiedName) -> Result<Table, E
     }
 
     let mut table = Table::default();
+    let mut check_definitions = Vec::new();
     let mut explicitly_nullable = BTreeSet::new();
     loop {
         let before = parser.peek_token_ref().span;
@@ -155,12 +231,20 @@ fn parse_table(parser: &mut Parser<'_>, name: &QualifiedName) -> Result<Table, E
             .parse_optional_table_constraint()
             .map_err(invalid_sql)?
         {
-            table.constraints.push(table_constraint(constraint)?);
+            match constraint {
+                TableConstraint::Check(check) => check_definitions.push(check),
+                other => table.constraints.push(table_constraint(other)?),
+            }
         } else {
             if parser.peek_token_ref().span != before {
                 return Err(Error::Unsupported("unrecognized table constraint".into()));
             }
-            let (column, explicit_null) = parse_column(parser, &mut table.constraints)?;
+            let (column, explicit_null) = parse_column(
+                parser,
+                &mut table.constraints,
+                &mut check_definitions,
+                types,
+            )?;
             if table
                 .columns
                 .iter()
@@ -182,6 +266,10 @@ fn parse_table(parser: &mut Parser<'_>, name: &QualifiedName) -> Result<Table, E
         }
     }
 
+    table.postgres_checks = check_definitions
+        .into_iter()
+        .map(|check| checks::declared(check, &table, true))
+        .collect::<Result<_, _>>()?;
     validate_constraints(name, &mut table, &explicitly_nullable)?;
     if table.columns.is_empty() {
         return Err(Error::InvalidSchema(format!(
@@ -195,15 +283,24 @@ fn parse_table(parser: &mut Parser<'_>, name: &QualifiedName) -> Result<Table, E
 fn parse_column(
     parser: &mut Parser<'_>,
     constraints: &mut Vec<Constraint>,
+    checks: &mut Vec<CheckConstraint>,
+    types: &CustomTypes,
 ) -> Result<(Column, bool), Error> {
     let name = identifier(parser.parse_identifier().map_err(invalid_sql)?)?;
-    let sql_type = parser.parse_data_type().map_err(invalid_sql)?.to_string();
+    let declared = parser.parse_data_type().map_err(invalid_sql)?;
+    let sql_type = declared.to_string();
+    let (logical_type, physical_type) = types
+        .column_type(&declared)
+        .map_or((None, None), |(logical, physical)| {
+            (Some(logical), Some(physical))
+        });
     let (data_type, mut generation) = match sql_type.to_ascii_lowercase().as_str() {
         "smallserial" | "serial2" => ("smallint".to_owned(), Generation::Serial),
         "serial" | "serial4" => ("integer".to_owned(), Generation::Serial),
         "bigserial" | "serial8" => ("bigint".to_owned(), Generation::Serial),
         _ => (
-            canonical_type(&sql_type)
+            physical_type
+                .or_else(|| canonical_type(&sql_type))
                 .ok_or_else(|| Error::Unsupported(format!("type {sql_type} on column {name}")))?,
             Generation::None,
         ),
@@ -240,7 +337,9 @@ fn parse_column(
                 }
             }
             ColumnOption::Default(expr) if constraint_name.is_none() => {
-                let normalized = canonical_default(&expr.to_string(), &data_type).ok_or_else(|| {
+                let normalized = canonical_default(&expr.to_string(), &data_type)
+                    .or_else(|| types.default_value(&expr, logical_type.as_deref()?))
+                    .ok_or_else(|| {
                     Error::Unsupported(format!("default on column {name} must be a supported constant or temporal expression"))
                 })?;
                 if default.replace(normalized).is_some() {
@@ -281,6 +380,10 @@ fn parse_column(
             ColumnOption::ForeignKey(key) => {
                 constraints.push(foreign_key(key, Some((&name, constraint_name)))?);
             }
+            ColumnOption::Check(mut check) => {
+                check.name = constraint_name;
+                checks.push(check);
+            }
             _ => {
                 return Err(Error::Unsupported(format!(
                     "unsupported option on column {name}"
@@ -313,7 +416,7 @@ fn table_constraint(definition: TableConstraint) -> Result<Constraint, Error> {
         TableConstraint::Unique(key) => unique_key(key, None),
         TableConstraint::ForeignKey(key) => foreign_key(key, None),
         _ => Err(Error::Unsupported(
-            "only PRIMARY KEY, UNIQUE, and FOREIGN KEY constraints are supported".into(),
+            "only PRIMARY KEY, UNIQUE, FOREIGN KEY, and CHECK constraints are supported".into(),
         )),
     }
 }
@@ -467,7 +570,52 @@ fn foreign_key_action(action: Option<ReferentialAction>) -> ForeignKeyAction {
     }
 }
 
-fn parse_index(parser: &mut Parser<'_>, unique: bool) -> Result<(QualifiedName, Index), Error> {
+struct ParsedIndex {
+    name: String,
+    keys: Vec<ParsedIndexKey>,
+    unique: bool,
+    predicate: Option<Expr>,
+}
+
+impl ParsedIndex {
+    fn add_to(mut self, table_name: &QualifiedName, table: &mut Table) -> Result<(), Error> {
+        let predicate = canonical_predicate(self.predicate);
+        for key in &mut self.keys {
+            key.collapse_identity_cast(table);
+        }
+        if predicate.is_some()
+            || self
+                .keys
+                .iter()
+                .any(|key| !matches!(key.expression, Expr::Identifier(_)))
+        {
+            let index = PostgresIndex::new(self.name, self.unique, self.keys, predicate, table)?;
+            table.postgres_indexes.push(index);
+        } else {
+            let columns = self
+                .keys
+                .into_iter()
+                .map(plain_index_column)
+                .collect::<Result<Vec<_>, _>>()?;
+            validate_columns(
+                table_name,
+                table,
+                columns.iter().map(|column| column.name.as_str()),
+            )?;
+            table.indexes.push(Index {
+                name: self.name,
+                unique: self.unique,
+                columns,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn parse_index(
+    parser: &mut Parser<'_>,
+    unique: bool,
+) -> Result<(QualifiedName, ParsedIndex), Error> {
     if parser.parse_keyword(Keyword::CONCURRENTLY) || parser.parse_keyword(Keyword::ASYNC) {
         return Err(Error::Unsupported(
             "concurrent or asynchronous indexes".into(),
@@ -485,36 +633,59 @@ fn parse_index(parser: &mut Parser<'_>, unique: bool) -> Result<(QualifiedName, 
         ));
     }
     parser.expect_token(&Token::LParen).map_err(invalid_sql)?;
-    let mut columns = Vec::new();
+    let mut keys = Vec::new();
     loop {
-        columns.push(index_column(
-            parser.parse_create_index_expr().map_err(invalid_sql)?,
-        )?);
+        let key = parser.parse_create_index_expr().map_err(invalid_sql)?;
+        if !matches!(
+            key.column.expr,
+            Expr::Identifier(_)
+                | Expr::Function(_)
+                | Expr::Nested(_)
+                | Expr::Trim { .. }
+                | Expr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    ..
+                }
+        ) {
+            return Err(Error::Unsupported(
+                "index expressions require parentheses".into(),
+            ));
+        }
+        keys.push(parse_index_key(key)?);
         if !parser.consume_token(&Token::Comma) {
             parser.expect_token(&Token::RParen).map_err(invalid_sql)?;
             break;
         }
     }
+    let predicate = parser
+        .parse_keyword(Keyword::WHERE)
+        .then(|| parser.parse_expr().map_err(invalid_sql))
+        .transpose()?;
 
     Ok((
         table,
-        Index {
+        ParsedIndex {
             name,
-            columns,
+            keys,
             unique,
+            predicate,
         },
     ))
 }
 
 fn index_column(column: AstIndexColumn) -> Result<IndexColumn, Error> {
-    if column.operator_class.is_some() || column.column.with_fill.is_some() {
-        return Err(Error::Unsupported("index column options".into()));
-    }
-    let Expr::Identifier(name) = column.column.expr else {
+    if !matches!(column.column.expr, Expr::Identifier(_)) {
         return Err(Error::Unsupported(
             "indexes require plain column names".into(),
         ));
-    };
+    }
+    plain_index_column(parse_index_key(column)?)
+}
+
+fn parse_index_key(column: AstIndexColumn) -> Result<ParsedIndexKey, Error> {
+    if column.operator_class.is_some() || column.column.with_fill.is_some() {
+        return Err(Error::Unsupported("index column options".into()));
+    }
     let descending = match column.column.options.sort {
         Some(OrderBySort::Desc) => true,
         None | Some(OrderBySort::Asc) => false,
@@ -522,10 +693,23 @@ fn index_column(column: AstIndexColumn) -> Result<IndexColumn, Error> {
             return Err(Error::Unsupported("index ordering operator".into()));
         }
     };
+    Ok(ParsedIndexKey::new(
+        column.column.expr,
+        descending,
+        column.column.options.nulls_first.unwrap_or(descending),
+    ))
+}
+
+fn plain_index_column(column: ParsedIndexKey) -> Result<IndexColumn, Error> {
+    let Expr::Identifier(name) = column.expression else {
+        return Err(Error::Unsupported(
+            "indexes require plain column names".into(),
+        ));
+    };
     Ok(IndexColumn {
         name: identifier(name)?,
-        descending,
-        nulls_first: column.column.options.nulls_first.unwrap_or(descending),
+        descending: column.descending,
+        nulls_first: column.nulls_first,
     })
 }
 
@@ -534,17 +718,8 @@ fn validate_constraints(
     table: &mut Table,
     explicitly_nullable: &BTreeSet<String>,
 ) -> Result<(), Error> {
-    let mut names = BTreeSet::new();
     let mut primary_key = None;
     for (index, constraint) in table.constraints.iter().enumerate() {
-        if let Some(constraint_name) = &constraint.name
-            && !names.insert(constraint_name)
-        {
-            return Err(Error::InvalidSchema(format!(
-                "duplicate constraint {constraint_name} on {}.{}",
-                name.schema, name.name
-            )));
-        }
         if table.constraints[..index].iter().any(|previous| {
             previous.kind == constraint.kind
                 && (previous.name.is_none() || constraint.name.is_none())
@@ -593,6 +768,25 @@ pub(super) fn validate_relations(desired: &Schema) -> Result<(), Error> {
         .collect();
 
     for (name, table) in &desired.tables {
+        let mut constraint_names = BTreeSet::new();
+        for constraint_name in table
+            .constraints
+            .iter()
+            .filter_map(|constraint| constraint.name.as_deref())
+            .chain(
+                table
+                    .postgres_checks
+                    .iter()
+                    .filter_map(|check| check.name.as_deref()),
+            )
+        {
+            if !constraint_names.insert(constraint_name) {
+                return Err(Error::InvalidSchema(format!(
+                    "duplicate constraint {constraint_name} on {}.{}",
+                    name.schema, name.name
+                )));
+            }
+        }
         let backing_indexes =
             table
                 .constraints
@@ -607,6 +801,12 @@ pub(super) fn validate_relations(desired: &Schema) -> Result<(), Error> {
             .indexes
             .iter()
             .map(|index| index.name.as_str())
+            .chain(
+                table
+                    .postgres_indexes
+                    .iter()
+                    .map(|index| index.name.as_str()),
+            )
             .chain(backing_indexes)
         {
             if !relation_names.insert((name.schema.as_str(), index)) {
@@ -737,7 +937,9 @@ pub(super) fn invalid_sql(error: ParserError) -> Error {
 }
 
 fn unsupported_statement() -> Error {
-    Error::Unsupported("expected CREATE SCHEMA, CREATE TABLE, or CREATE [UNIQUE] INDEX".into())
+    Error::Unsupported(
+        "expected CREATE SCHEMA, CREATE TYPE AS ENUM, CREATE TABLE, CREATE [UNIQUE] INDEX, or ALTER TABLE ... ADD CHECK ... NOT VALID".into(),
+    )
 }
 
 #[cfg(test)]
@@ -847,14 +1049,99 @@ mod tests {
             "CREATE TABLE t (id integer REFERENCES other (id) NOT VALID)",
             "CREATE TABLE t (id integer, UNIQUE NULLS NOT DISTINCT (id))",
             "CREATE TABLE t (id integer); CREATE INDEX t_idx ON t USING hash (id)",
-            "CREATE TABLE t (id integer); CREATE INDEX t_idx ON t (id) WHERE id > 0",
-            "CREATE TABLE t (id integer); CREATE INDEX t_idx ON t ((id + 1))",
             "CREATE TABLE t (id integer); CREATE INDEX t_idx ON t (id int4_ops)",
             "CREATE TABLE t (id integer); CREATE INDEX CONCURRENTLY t_idx ON t (id)",
             "CREATE TABLE t (id integer); CREATE INDEX t_idx ON t (id) INCLUDE (id)",
         ];
         for statement in statements {
             assert!(parse(statement).is_err(), "accepted {statement}");
+        }
+    }
+
+    #[test]
+    fn declares_only_unvalidated_checks_with_alter_table() {
+        let (desired, _) = parse_native(
+            "CREATE TABLE t (id integer CHECK (id > 0));
+             ALTER TABLE ONLY t ADD CONSTRAINT max_id CHECK (id < 100) NOT VALID;",
+        )
+        .unwrap();
+        let checks = &desired.tables.values().next().unwrap().postgres_checks;
+        assert!(checks[0].validated);
+        assert!(!checks[1].validated);
+        assert_eq!(checks[1].name.as_deref(), Some("max_id"));
+
+        for declaration in [
+            "ALTER TABLE missing ADD CHECK (id > 0) NOT VALID",
+            "ALTER TABLE t ADD CHECK (id > 0)",
+            "ALTER TABLE t ADD CHECK (id > 0) NO INHERIT NOT VALID",
+            "ALTER TABLE t ADD CONSTRAINT reserved CHECK (id > 0) NOT VALID",
+            "ALTER TABLE t ADD CHECK (id > 0) NOT VALID, ADD COLUMN extra text",
+            "ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES t (id) NOT VALID",
+            "ALTER TABLE t VALIDATE CONSTRAINT reserved",
+        ] {
+            let sql = format!(
+                "CREATE TABLE t (id integer CONSTRAINT reserved PRIMARY KEY); {declaration}"
+            );
+            assert!(parse_native(&sql).is_err(), "accepted {declaration}");
+        }
+    }
+
+    #[test]
+    fn retains_partial_and_expression_indexes_in_the_postgres_model() {
+        let sql = "CREATE TABLE t (tenant bigint, value varchar(100), active boolean);
+            CREATE UNIQUE INDEX partial ON t (tenant) WHERE active IS TRUE;
+            CREATE UNIQUE INDEX expression ON t (tenant, UPPER(value) DESC NULLS LAST);
+            CREATE INDEX simple ON t ((tenant));";
+        let (schema, _) = parse_native(sql).unwrap();
+        let table = schema.tables.values().next().unwrap();
+        assert_eq!(table.postgres_indexes.len(), 2);
+        assert_eq!(table.indexes.len(), 1);
+        assert_eq!(table.indexes[0].name, "simple");
+        assert!(parse(sql).is_err());
+    }
+
+    #[test]
+    fn classifies_indexes_by_the_shape_postgres_stores() {
+        let sql = "CREATE TABLE t (id integer, value varchar(20));
+            CREATE INDEX same_integer ON t (CAST((id::int4) AS integer));
+            CREATE INDEX same_varchar ON t ((value::varchar(20)));
+            CREATE INDEX narrower_varchar ON t ((value::varchar(1)));
+            CREATE INDEX universal ON t (id) WHERE 'yes'::boolean;
+            CREATE INDEX empty ON t (id) WHERE 'false';
+            CREATE INDEX unknown ON t (id) WHERE NULL;";
+        let (schema, _) = parse_native(sql).unwrap();
+        let table = schema.tables.values().next().unwrap();
+        assert_eq!(
+            table
+                .indexes
+                .iter()
+                .map(|index| index.name.as_str())
+                .collect::<Vec<_>>(),
+            ["same_integer", "same_varchar", "universal"]
+        );
+        assert_eq!(
+            table
+                .postgres_indexes
+                .iter()
+                .map(|index| index.name.as_str())
+                .collect::<Vec<_>>(),
+            ["narrower_varchar", "empty", "unknown"]
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_postgres_index_definitions() {
+        for definition in [
+            "CREATE INDEX i ON t (value) INCLUDE (id)",
+            "CREATE INDEX i ON t (value COLLATE \"C\")",
+            "CREATE INDEX i ON t ((lower(value)) text_pattern_ops)",
+            "CREATE INDEX i ON t (id + 1)",
+            "CREATE INDEX i ON t (id) WHERE missing IS NULL",
+            "CREATE INDEX i ON t (id) WHERE id > 0; CREATE INDEX i ON t (id)",
+            "CREATE INDEX i ON t (id) WHERE id IN (SELECT 1)",
+        ] {
+            let sql = format!("CREATE TABLE t (id integer, value text); {definition}");
+            assert!(parse_native(&sql).is_err(), "accepted {definition}");
         }
     }
 

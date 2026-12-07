@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(all(feature = "postgres", feature = "query-analysis"))]
+use crate::postgres::types::CustomTypes;
 use crate::{Error, MigrationOptions, model};
 
 pub use crate::model::{
@@ -52,9 +54,12 @@ struct LogicalSchema {
     tables: BTreeMap<QualifiedName, Table>,
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
 #[derive(Debug)]
 enum NativeSchema {
-    Postgres(crate::postgres::objects::Objects),
+    Postgres(crate::postgres::objects::Objects, model::Schema),
+    #[cfg(feature = "postgres-catalog")]
+    PostgresCatalog(crate::postgres::types::CustomTypes),
     #[cfg(feature = "sqlite")]
     Sqlite(Vec<String>, bool),
     #[cfg(feature = "mariadb")]
@@ -96,40 +101,88 @@ impl Schema {
     /// Native declarations can be retained for their own engine even when
     /// an equivalent shared definition is unavailable.
     pub fn parse(sql: &str, dialect: Dialect) -> Result<Self, Error> {
-        let (native, logical) = match dialect {
-            Dialect::Postgres => {
-                let (logical, objects) = crate::postgres::parser::parse_native(sql)?;
-                (NativeSchema::Postgres(objects), Ok(logical))
-            }
+        match dialect {
+            Dialect::Postgres => Self::parse_postgres_with_external_types(sql, &[]),
             #[cfg(feature = "sqlite")]
             Dialect::Sqlite => {
                 let (definitions, has_triggers, logical) = sqlite::parse(sql)?;
-                (NativeSchema::Sqlite(definitions, has_triggers), logical)
+                Self::parse_native(
+                    dialect,
+                    NativeSchema::Sqlite(definitions, has_triggers),
+                    logical,
+                )
             }
             #[cfg(not(feature = "sqlite"))]
-            Dialect::Sqlite => return Err(Error::FeatureDisabled { feature: "sqlite" }),
+            Dialect::Sqlite => Err(Error::FeatureDisabled { feature: "sqlite" }),
             #[cfg(feature = "mariadb")]
             Dialect::MariaDb => {
                 let (physical, programs, logical) = mariadb::parse(sql)?;
-                (NativeSchema::MariaDb(physical, programs), logical)
+                Self::parse_native(dialect, NativeSchema::MariaDb(physical, programs), logical)
             }
             #[cfg(not(feature = "mariadb"))]
-            Dialect::MariaDb => return Err(Error::FeatureDisabled { feature: "mariadb" }),
-        };
+            Dialect::MariaDb => Err(Error::FeatureDisabled { feature: "mariadb" }),
+        }
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "mariadb"))]
+    fn parse_native(
+        dialect: Dialect,
+        native: NativeSchema,
+        logical: Result<model::Schema, Error>,
+    ) -> Result<Self, Error> {
         let logical = match logical {
-            Ok(logical) => Ok(LogicalSchema::from_model(logical)),
-            Err(error @ Error::Unsupported(_)) if dialect != Dialect::Postgres => Err(error),
+            Ok(logical) => Ok(LogicalSchema::from_model(&logical)),
+            Err(error @ Error::Unsupported(_)) => Err(error),
             Err(error) => return Err(error),
         };
-        #[cfg(not(any(feature = "postgres", feature = "sqlite", feature = "mariadb")))]
-        let NativeSchema::Postgres(_objects) = native;
-
         Ok(Self {
             dialect,
             logical,
-            #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
             native,
         })
+    }
+
+    /// Parse PostgreSQL DDL with additional externally provided types.
+    ///
+    /// List bare type names, such as `public.geometry`. Unqualified names use
+    /// `public`. Type modifiers on external columns and casts do not alter their
+    /// logical type. PostgreSQL migrations preserve physical column modifiers.
+    /// External types must exist on the target before reconciliation. Declare
+    /// managed enum types before their referencing tables in the DDL. An enum
+    /// declaration takes precedence over the same name in `types`.
+    pub fn parse_postgres_with_external_types(sql: &str, types: &[&str]) -> Result<Self, Error> {
+        let (physical, objects) = crate::postgres::parser::parse_analysis(sql, types)?;
+        #[cfg(not(any(feature = "postgres", feature = "sqlite", feature = "mariadb")))]
+        let _ = objects;
+        Ok(Self {
+            dialect: Dialect::Postgres,
+            logical: Ok(LogicalSchema::from_model(&physical)),
+            #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
+            native: NativeSchema::Postgres(objects, physical),
+        })
+    }
+
+    /// Load a versioned PostgreSQL catalog snapshot for offline query analysis.
+    ///
+    /// The file can be produced by [`crate::postgres::export_query_catalog`].
+    /// Snapshot schemas are analysis-only and cannot be reconciled.
+    #[cfg(feature = "postgres-catalog")]
+    pub fn from_postgres_catalog(snapshot: &str) -> Result<Self, Error> {
+        let logical = crate::postgres::query_catalog::import(snapshot)?;
+        let shared = LogicalSchema::from_model(&logical);
+        Ok(Self {
+            dialect: Dialect::Postgres,
+            logical: Ok(shared),
+            native: NativeSchema::PostgresCatalog(logical.postgres_types),
+        })
+    }
+
+    /// Return the canonical type identity used for a PostgreSQL enum or external type.
+    ///
+    /// The result uses a schema qualifier, preserves case-sensitive names, and is
+    /// suitable for matching a [`ColumnType::PostgresSpecific`] value from analysis.
+    pub fn canonical_postgres_custom_type_name(name: &str) -> Result<String, Error> {
+        crate::postgres::types::canonical_external_name(name)
     }
 
     /// Dialect in which this schema was declared.
@@ -191,18 +244,34 @@ impl Schema {
     #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     pub(crate) fn postgres_model(&self) -> Result<model::Schema, Error> {
         self.require_portable()?;
-        self.table_model()
-    }
-
-    #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
-    pub(crate) fn table_model(&self) -> Result<model::Schema, Error> {
+        #[cfg(feature = "postgres-catalog")]
+        if matches!(self.native, NativeSchema::PostgresCatalog(_)) {
+            return Err(Error::Unsupported(
+                "a PostgreSQL query catalog is available for analysis only and cannot be reconciled"
+                    .into(),
+            ));
+        }
         Ok(self.logical()?.to_model())
     }
 
-    #[cfg(feature = "postgres")]
-    pub(crate) fn native_postgres(&self) -> Option<&crate::postgres::objects::Objects> {
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    pub(crate) fn postgres_types(&self) -> &CustomTypes {
+        static EMPTY: CustomTypes = CustomTypes::EMPTY;
         match &self.native {
-            NativeSchema::Postgres(objects) => Some(objects),
+            NativeSchema::Postgres(_, model) => &model.postgres_types,
+            #[cfg(feature = "postgres-catalog")]
+            NativeSchema::PostgresCatalog(types) => types,
+            #[allow(unreachable_patterns)]
+            _ => &EMPTY,
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn native_postgres(
+        &self,
+    ) -> Option<(&model::Schema, &crate::postgres::objects::Objects)> {
+        match &self.native {
+            NativeSchema::Postgres(objects, model) => Some((model, objects)),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -211,7 +280,13 @@ impl Schema {
     #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     fn require_portable(&self) -> Result<(), Error> {
         let native_objects = match &self.native {
-            NativeSchema::Postgres(objects) => !objects.is_empty(),
+            NativeSchema::Postgres(objects, model) => {
+                model.postgres_types.require_portable()?;
+                model.check_postgres_table_portability()?;
+                !objects.is_empty()
+            }
+            #[cfg(feature = "postgres-catalog")]
+            NativeSchema::PostgresCatalog(_) => false,
             #[cfg(feature = "sqlite")]
             NativeSchema::Sqlite(_, has_triggers) => *has_triggers,
             #[cfg(feature = "mariadb")]
@@ -294,30 +369,35 @@ mod feature_tests {
 }
 
 impl LogicalSchema {
-    fn from_model(source: model::Schema) -> Self {
+    fn from_model(source: &model::Schema) -> Self {
         Self {
-            namespaces: source.schemas,
+            namespaces: source.schemas.clone(),
             tables: source
                 .tables
-                .into_iter()
+                .iter()
                 .map(|(name, table)| {
                     let columns = table
                         .columns
-                        .into_iter()
+                        .iter()
                         .map(|column| Column {
-                            name: column.name,
-                            data_type: ColumnType::from_postgres(column.data_type),
+                            name: column.name.clone(),
+                            data_type: ColumnType::from_postgres(
+                                source
+                                    .postgres_types
+                                    .logical_column_type(&column.data_type)
+                                    .unwrap_or_else(|| column.data_type.clone()),
+                            ),
                             nullable: column.nullable,
-                            default: column.default.map(DefaultValue::from_postgres),
+                            default: column.default.clone().map(DefaultValue::from_postgres),
                             generation: column.generation,
                         })
                         .collect();
                     let table = Table {
                         columns,
-                        constraints: table.constraints,
-                        indexes: table.indexes,
+                        constraints: table.constraints.clone(),
+                        indexes: table.indexes.clone(),
                     };
-                    (name, table)
+                    (name.clone(), table)
                 })
                 .collect(),
         }
@@ -346,11 +426,43 @@ impl LogicalSchema {
                         columns,
                         constraints: table.constraints.clone(),
                         indexes: table.indexes.clone(),
-                        unsupported: Vec::new(),
+                        ..model::Table::default()
                     };
                     (name.clone(), table)
                 })
                 .collect(),
+            ..model::Schema::default()
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "sqlite", feature = "mariadb")))]
+mod custom_type_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_postgres_types_for_other_targets() {
+        let sql = "CREATE SCHEMA app; CREATE TYPE app.booking_state AS ENUM ('held');";
+        let schema = Schema::parse(sql, Dialect::Postgres).unwrap();
+        let external = Schema::parse_postgres_with_external_types(
+            "CREATE TABLE booking (id bigint)",
+            &["app.booking_state"],
+        )
+        .unwrap();
+        let targets = [
+            #[cfg(feature = "sqlite")]
+            Target::Sqlite,
+            #[cfg(feature = "mariadb")]
+            Target::MariaDb { database: "app" },
+        ];
+        for schema in [schema, external] {
+            for target in targets {
+                assert!(
+                    matches!(schema.validate_for(&[target], &MigrationOptions::default()),
+                    Err(Error::TargetValidation { source, .. })
+                    if matches!(&*source, Error::Unsupported(message) if message.contains("app.booking_state")))
+                );
+            }
         }
     }
 }

@@ -1,14 +1,20 @@
-use ::postgres::{Client, IsolationLevel};
+use std::borrow::Cow;
+
+use ::postgres::{Client, IsolationLevel, Transaction};
 
 use crate::{Dialect, Error, MigrationOptions, MigrationReport, Schema, model};
 #[cfg(feature = "query-analysis")]
 use crate::{QueryDescription, QueryTypeError, QueryTypeOptions, ResultColumn, query};
 
+use super::catalog::ImplicitDrops;
+use super::migration_plan::PostgresMigrationPlan;
 use super::objects::{Objects, apply as objects};
-use super::{catalog, database_error, parser, planner, sql};
+use super::{catalog, database_error, parser, planner, sql, type_migration};
 
 // Fixed across schema_conform releases so overlapping scopes serialize on the same database.
 const MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"schcfrm\0");
+pub(super) const TRANSACTION_SETTINGS: &str =
+    "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL standard_conforming_strings = on";
 
 /// Infer a PostgreSQL statement's result column names and types in output order.
 ///
@@ -44,7 +50,7 @@ pub fn describe_query(
     query::describe_postgres(schema, sql, options)
 }
 
-/// Reconcile declared PostgreSQL tables, routines, and triggers with `schema_sql`.
+/// Reconcile declared PostgreSQL enums, tables, routines, and triggers with `schema_sql`.
 /// Pass an idle connection so the migration can own its transaction.
 ///
 /// Use `allow_drops` to permit dropping omitted columns from declared tables and
@@ -86,24 +92,58 @@ pub fn migrate_schema(
     apply(client, &desired, objects, options.allow_drops)
 }
 
+/// Preview a PostgreSQL migration in a read-only transaction on an idle connection.
+///
+/// Table operations use the same diff as [`migrate`]. Routines and triggers are
+/// listed as deferred native objects because their reconciliation can require
+/// executing trial DDL during apply. `allow_drops` governs omitted tables and
+/// columns. Obsolete supported constraints and indexes can be removed in either mode.
+pub fn plan(
+    client: &mut Client,
+    schema_sql: &str,
+    allow_drops: bool,
+) -> Result<PostgresMigrationPlan, Error> {
+    let (desired, objects) = parser::parse_native(schema_sql)?;
+    preview(client, &desired, &objects, allow_drops)
+}
+
+/// Preview a migration from a previously parsed schema on an idle PostgreSQL connection.
+/// See [`plan`] for the scope and behavior of the preview.
+pub fn plan_schema(
+    client: &mut Client,
+    schema: &Schema,
+    options: &MigrationOptions,
+) -> Result<PostgresMigrationPlan, Error> {
+    let (desired, objects) = prepared(schema)?;
+    validate_names(&desired)?;
+    preview(client, &desired, objects, options.allow_drops)
+}
+
 pub(crate) fn validate_schema(schema: &Schema) -> Result<(), Error> {
     let (desired, _) = prepared(schema)?;
     validate_names(&desired)?;
-    planner::plan(&desired, &model::Schema::default(), false).map(drop)
+    planner::plan(
+        &desired,
+        &model::Schema::default(),
+        type_migration::TypePlan::default(),
+        false,
+        &ImplicitDrops::default(),
+    )
+    .map(drop)
 }
 
-fn prepared(schema: &Schema) -> Result<(model::Schema, &Objects), Error> {
+pub(super) fn prepared(schema: &Schema) -> Result<(Cow<'_, model::Schema>, &Objects), Error> {
     static EMPTY: Objects = Objects {
         routines: Vec::new(),
         triggers: Vec::new(),
     };
-    if let Some(objects) = schema.native_postgres() {
-        return Ok((schema.table_model()?, objects));
+    if let Some((model, objects)) = schema.native_postgres() {
+        return Ok((Cow::Borrowed(model), objects));
     }
-    Ok((schema.postgres_model()?, &EMPTY))
+    Ok((Cow::Owned(schema.postgres_model()?), &EMPTY))
 }
 
-fn validate_names(desired: &model::Schema) -> Result<(), Error> {
+pub(super) fn validate_names(desired: &model::Schema) -> Result<(), Error> {
     for namespace in &desired.schemas {
         if !sql::valid_schema(namespace) {
             return Err(Error::InvalidSchema(format!(
@@ -140,68 +180,192 @@ fn validate_names(desired: &model::Schema) -> Result<(), Error> {
     parser::validate_relations(desired)
 }
 
+fn preview(
+    client: &mut Client,
+    desired: &model::Schema,
+    objects: &Objects,
+    allow_drops: bool,
+) -> Result<PostgresMigrationPlan, Error> {
+    require_idle_connection(client, "check migration plan connection")?;
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(|source| database_error("begin migration plan", source))?;
+    tx.batch_execute(TRANSACTION_SETTINGS)
+        .map_err(|source| database_error("configure migration plan transaction", source))?;
+
+    let live = catalog::inspect(&mut tx, desired, allow_drops)?;
+    let implicit_drops = live.inspect_implicit_drops(&mut tx)?;
+    let mut plan = plan_operations(&mut tx, desired, &live, allow_drops, &implicit_drops)?;
+    plan.deferred_native_objects = objects.deferred_migration_objects();
+
+    tx.commit()
+        .map_err(|source| database_error("finish migration plan", source))?;
+    Ok(plan)
+}
+
+fn plan_operations(
+    tx: &mut Transaction<'_>,
+    desired: &model::Schema,
+    live: &catalog::LiveSchema,
+    allow_drops: bool,
+    implicit_drops: &ImplicitDrops,
+) -> Result<PostgresMigrationPlan, Error> {
+    let types = type_migration::plan(desired, &live.postgres_types)?;
+    let desired = type_migration::normalize_external_types(tx, desired)?;
+    planner::plan(&desired, &live.schema, types, allow_drops, implicit_drops)
+}
+
 fn apply(
     client: &mut Client,
     desired: &model::Schema,
     objects: &Objects,
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
-    require_idle_connection(client)?;
+    let mut tx = begin_migration(client)?;
+    let report = reconcile(&mut tx, desired, objects, allow_drops, false)?;
+    tx.commit()
+        .map_err(|source| database_error("commit migration", source))?;
+    Ok(report)
+}
+
+pub(super) fn begin_migration(client: &mut Client) -> Result<Transaction<'_>, Error> {
+    require_idle_connection(client, "check migration connection")?;
     let mut tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()
         .map_err(|source| database_error("begin migration", source))?;
 
-    tx.batch_execute(
-        "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL standard_conforming_strings = on",
-    )
-    .map_err(|source| database_error("configure migration transaction", source))?;
+    tx.batch_execute(TRANSACTION_SETTINGS)
+        .map_err(|source| database_error("configure migration transaction", source))?;
     tx.query_one(
         "SELECT pg_catalog.pg_advisory_xact_lock($1)",
         &[&MIGRATION_LOCK],
     )
     .map_err(|source| database_error("acquire migration lock", source))?;
+    Ok(tx)
+}
 
-    let live = catalog::inspect(&mut tx, desired, allow_drops)?;
-    let plan = planner::plan(desired, &live.schema, allow_drops)?;
-    if !plan.statements.is_empty() || !objects.is_empty() {
-        live.lock_tables(&mut tx)?;
+pub(super) fn reconcile(
+    tx: &mut Transaction<'_>,
+    desired: &model::Schema,
+    objects: &Objects,
+    allow_drops: bool,
+    expansion: bool,
+) -> Result<MigrationReport, Error> {
+    let live = catalog::inspect(tx, desired, allow_drops)?;
+    let implicit_drops = ImplicitDrops::default();
+    let plan = plan_operations(tx, desired, &live, allow_drops, &implicit_drops)?;
+    if expansion {
+        check_expansion(&plan, objects)?;
+    }
+    if !plan.operations.is_empty() || !objects.is_empty() {
+        live.lock_tables(tx)?;
         // PostgreSQL can re-resolve names after waiting for a table lock. Recheck
         // relation identities and definitions before applying statements by name.
-        if catalog::inspect(&mut tx, desired, allow_drops)? != live {
+        if catalog::inspect(tx, desired, allow_drops)? != live {
             return Err(Error::ConcurrentSchemaChange);
         }
     }
     let mut native = objects::Reconciliation::new(objects);
     let mut applied_statements =
-        native.detach_for_table_changes(&mut tx, desired, &live.schema, allow_drops)?;
-    for statement in &plan.statements {
-        tx.batch_execute(statement)
-            .map_err(|source| database_error(statement.as_str(), source))?;
+        native.detach_for_table_changes(tx, desired, &live.schema, allow_drops)?;
+    for operation in &plan.operations {
+        tx.batch_execute(&operation.sql)
+            .map_err(|source| database_error(&operation.sql, source))?;
     }
-    applied_statements += plan.statements.len() + native.apply(&mut tx)?;
+    applied_statements += plan.operations.len() + native.apply(tx)?;
 
-    if !plan.statements.is_empty() {
-        let applied = catalog::inspect(&mut tx, desired, allow_drops)?;
-        let remaining = planner::plan(desired, &applied.schema, allow_drops)?;
-        if let Some(statement) = remaining.statements.first() {
-            return Err(Error::Unsupported(format!(
-                "schema did not converge after applying the plan; next operation would be {statement}"
-            )));
-        }
+    if !plan.operations.is_empty() {
+        check_convergence(tx, desired, allow_drops)?;
     }
 
-    tx.commit()
-        .map_err(|source| database_error("commit migration", source))?;
     Ok(MigrationReport {
         applied_statements,
         skipped_drops: plan.skipped_drops,
     })
 }
 
-fn require_idle_connection(client: &mut Client) -> Result<(), Error> {
-    let probe = |source| database_error("check migration connection", source);
+pub(super) fn check_convergence(
+    tx: &mut Transaction<'_>,
+    desired: &model::Schema,
+    allow_drops: bool,
+) -> Result<(), Error> {
+    let applied = catalog::inspect(tx, desired, allow_drops)?;
+    let remaining = plan_operations(
+        tx,
+        desired,
+        &applied,
+        allow_drops,
+        &ImplicitDrops::default(),
+    )?;
+    if let Some(operation) = remaining.operations.first() {
+        return Err(Error::Unsupported(format!(
+            "schema did not converge after applying the plan; next operation would be {}",
+            operation.sql
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "postgres-exceptions")]
+pub(super) fn check_after_exceptions(
+    tx: &mut Transaction<'_>,
+    desired: &model::Schema,
+    objects: &Objects,
+    allow_drops: bool,
+) -> Result<(), Error> {
+    check_convergence(tx, desired, allow_drops)?;
+    if !objects.is_empty() && objects::Reconciliation::new(objects).apply(tx)? != 0 {
+        return Err(Error::Unsupported(
+            "an after-reconcile exception changed a declared routine or trigger".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_expansion(plan: &PostgresMigrationPlan, objects: &Objects) -> Result<(), Error> {
+    use sqlparser::{dialect::PostgreSqlDialect, keywords::Keyword, parser::Parser};
+
+    if !objects.is_empty() {
+        return Err(Error::Unsupported(
+            "an exception expansion schema cannot add routines or triggers".into(),
+        ));
+    }
+    for operation in &plan.operations {
+        use super::migration_plan::PostgresMigrationOperationKind::DropsObject;
+
+        // Skip the quoted relation name before identifying the ALTER subcommand.
+        let alters_existing_column = if operation.sql.starts_with("ALTER TABLE ") {
+            let invalid = |error: sqlparser::parser::ParserError| {
+                Error::InvalidSchema(format!("could not inspect expansion operation: {error}"))
+            };
+            let mut parser = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(&operation.sql)
+                .map_err(invalid)?;
+            parser
+                .expect_keywords(&[Keyword::ALTER, Keyword::TABLE])
+                .map_err(invalid)?;
+            parser.parse_object_name(false).map_err(invalid)?;
+            parser.parse_keyword(Keyword::ALTER)
+        } else {
+            false
+        };
+        if operation.kind == DropsObject || alters_existing_column {
+            return Err(Error::Unsupported(format!(
+                "an exception expansion schema must be additive: {}",
+                operation.sql
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn require_idle_connection(client: &mut Client, operation: &str) -> Result<(), Error> {
+    let probe = |source| database_error(operation, source);
     // A transaction-local setting reverts after a standalone query. If it survives
     // into the next command, restore it and keep the caller's transaction open.
     let row = client

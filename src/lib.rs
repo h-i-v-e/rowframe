@@ -72,8 +72,8 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
-    /// The caller must finish its transaction before starting a migration.
-    #[error("migration requires an idle PostgreSQL connection")]
+    /// The caller must finish its transaction before a PostgreSQL operation that owns one.
+    #[error("operation requires an idle PostgreSQL connection")]
     ActiveTransaction,
     /// Finish the caller's transaction before starting a SQLite migration.
     #[error("migration requires an idle SQLite connection")]
@@ -84,6 +84,18 @@ pub enum Error {
     /// The live catalog changed while the migration acquired table locks.
     #[error("PostgreSQL schema changed while acquiring migration table locks")]
     ConcurrentSchemaChange,
+    /// An exception manifest or statement is invalid.
+    #[cfg(feature = "postgres-exceptions")]
+    #[error("invalid PostgreSQL migration exception {version}: {reason}")]
+    InvalidMigrationException { version: i64, reason: String },
+    /// An exception's check did not prove that it had completed.
+    #[cfg(feature = "postgres-exceptions")]
+    #[error("PostgreSQL migration exception {version} check failed: {reason}")]
+    MigrationExceptionCheckFailed { version: i64, reason: String },
+    /// An exception ledger or its recorded history is invalid for this deployment.
+    #[cfg(feature = "postgres-exceptions")]
+    #[error("invalid PostgreSQL exception ledger: {0}")]
+    InvalidExceptionLedger(String),
     /// PostgreSQL rejected an operation or the connection failed.
     #[cfg(feature = "postgres")]
     #[error("{operation}: {}", postgres_error_message(.source))]

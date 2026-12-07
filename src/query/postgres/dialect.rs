@@ -8,7 +8,8 @@ use sqlparser::{
 };
 
 use crate::{
-    QueryTypeError, QueryTypeOptions,
+    Error, QueryTypeError, QueryTypeOptions, Schema,
+    postgres::types::CustomTypes,
     schema::{ColumnType, QualifiedName, Table},
 };
 
@@ -19,16 +20,36 @@ use super::super::{
     type_mismatch,
 };
 
-pub(in crate::query) struct Postgres<'a>(pub &'a BTreeMap<QualifiedName, Table>);
+pub(in crate::query) struct Postgres<'a> {
+    tables: &'a BTreeMap<QualifiedName, Table>,
+    pub(super) custom_types: &'a CustomTypes,
+}
+
+impl<'a> Postgres<'a> {
+    pub(in crate::query) fn new(schema: &'a Schema) -> Result<Self, Error> {
+        Ok(Self {
+            tables: schema.tables()?,
+            custom_types: schema.postgres_types(),
+        })
+    }
+}
 
 impl Postgres<'_> {
+    pub(super) fn is_enum_type(&self, ty: &ColumnType) -> bool {
+        let element = match ty {
+            ColumnType::Array(element) => element,
+            other => other,
+        };
+        matches!(element, ColumnType::PostgresSpecific(name) if self.custom_types.is_enum(name))
+    }
+
     pub(super) fn table(
         &self,
         names: &[String],
         options: &QueryTypeOptions,
     ) -> Option<(&QualifiedName, &Table)> {
         let lookup = |schema: &str, name: &str| {
-            self.0.get_key_value(&QualifiedName {
+            self.tables.get_key_value(&QualifiedName {
                 schema: schema.into(),
                 name: name.into(),
             })
@@ -115,6 +136,22 @@ impl QueryDialect for Postgres<'_> {
                 "expected a boolean predicate, got {ty:?}"
             ))),
         }
+    }
+
+    fn check_assignment(
+        &self,
+        actual: &ExprType,
+        expected: &ColumnType,
+    ) -> Result<(), QueryTypeError> {
+        if let ExprType::Known(actual) = actual
+            && self.is_enum_type(expected)
+            && actual != expected
+        {
+            return Err(type_mismatch(format!(
+                "cannot assign {actual:?} to {expected:?}"
+            )));
+        }
+        Ok(())
     }
 
     fn boolean_type(&self) -> ColumnType {

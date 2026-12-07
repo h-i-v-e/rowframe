@@ -3,6 +3,11 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
+mod native_defaults;
+
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
+pub(crate) use native_defaults::requires_postgres;
+
 #[cfg(feature = "postgres")]
 use crate::model::QualifiedName;
 
@@ -28,7 +33,10 @@ pub(super) fn valid_identifier(identifier: &str) -> bool {
 
 pub(super) fn valid_schema(schema: &str) -> bool {
     let lower = schema.to_ascii_lowercase();
-    valid_identifier(schema) && !lower.starts_with("pg_") && lower != "information_schema"
+    valid_identifier(schema)
+        && !lower.starts_with("pg_")
+        && lower != "information_schema"
+        && schema != "schema_conform_internal"
 }
 
 // Match supported built-in types by spelling rather than carrying parser or catalog SQL into DDL.
@@ -84,7 +92,7 @@ pub(crate) fn canonical_type(sql: &str) -> Option<String> {
         (
             "text" | "bytea" | "uuid" | "date" | "interval" | "json" | "jsonb" | "inet" | "cidr"
             | "macaddr" | "macaddr8" | "money" | "xml" | "point" | "line" | "lseg" | "box" | "path"
-            | "polygon" | "circle" | "tsvector" | "tsquery",
+            | "polygon" | "circle" | "tsvector" | "tsquery" | "name",
             [],
         ) => base,
         _ => return None,
@@ -125,6 +133,12 @@ fn default_expression(expression: &Expr, data_type: &str) -> Option<Option<Strin
             format: None,
             ..
         } => default_cast(expr, &cast.to_string(), data_type),
+        Expr::TypedString(literal) if !literal.uses_odbc_syntax => native_defaults::typed_literal(
+            &literal.value.value,
+            &literal.data_type.to_string(),
+            data_type,
+        )
+        .map(Some),
         Expr::Value(value) => match &value.value {
             Value::Null => Some(None),
             Value::Boolean(value) if data_type == "boolean" => {
@@ -182,6 +196,13 @@ fn function_default(function: &str, data_type: &str) -> Option<String> {
 }
 
 fn default_cast(expr: &Expr, cast: &str, target: &str) -> Option<Option<String>> {
+    let native_cast = canonical_type(cast);
+    if let Some(normalized) = native_cast
+        .as_deref()
+        .and_then(|cast| native_defaults::cast(expr, cast, target))
+    {
+        return Some(normalized);
+    }
     // A cast to a sized type can truncate text or round numeric values. Treat it as
     // an expression outside the literal subset. The catalog also emits some plain
     // casts just to encode typed constants, such as `'-1'::integer`.
@@ -194,15 +215,15 @@ fn default_cast(expr: &Expr, cast: &str, target: &str) -> Option<Option<String>>
     {
         return default_expression(expr, target);
     }
-    let cast = canonical_type(cast)?;
-    match cast.as_str() {
+    let native_cast = native_cast?;
+    match native_cast.as_str() {
         "smallint" | "integer" | "bigint" | "numeric" if is_numeric(target) => {
-            match default_expression(expr, &cast)? {
+            match default_expression(expr, &native_cast)? {
                 Some(value) => Some(Some(normalize_number(&value, target)?)),
                 None => Some(None),
             }
         }
-        "text" | "boolean" | "character varying" if cast == target => {
+        "text" | "boolean" | "character varying" if native_cast == target => {
             default_expression(expr, target)
         }
         _ => None,
@@ -225,10 +246,10 @@ fn default_string(value: &str, data_type: &str) -> Option<String> {
     if is_text && !value.contains('\0') {
         return Some(format!("'{}'", value.replace('\'', "''")));
     }
-    None
+    native_defaults::string_literal(value, data_type, data_type)
 }
 
-fn normalize_number(number: &str, data_type: &str) -> Option<String> {
+pub(super) fn normalize_number(number: &str, data_type: &str) -> Option<String> {
     let (negative, number) = number
         .strip_prefix('-')
         .map_or((false, number), |rest| (true, rest));

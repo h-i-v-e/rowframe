@@ -1,6 +1,6 @@
 use sqlparser::ast::{
-    AccessExpr, Array, BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DateTimeField, Expr,
-    ExtractSyntax, InTarget, Subscript, TrimWhereField, UnaryOperator, Value,
+    AccessExpr, Array, BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType, DateTimeField,
+    Expr, ExtractSyntax, InTarget, Subscript, TrimWhereField, UnaryOperator, Value,
 };
 
 use crate::schema::{ColumnType, IntegerWidth};
@@ -50,7 +50,7 @@ impl ExpressionContext<'_, '_> {
         match expr {
             Expr::Value(value) => literal(&value.value),
             Expr::TypedString(literal) if !literal.uses_odbc_syntax => {
-                types::data_type(&literal.data_type).map(ExprType::Known)
+                self.data_type(&literal.data_type).map(ExprType::Known)
             }
             Expr::Cast {
                 kind: CastKind::Cast | CastKind::DoubleColon,
@@ -59,7 +59,7 @@ impl ExpressionContext<'_, '_> {
                 format: None,
                 ..
             } => {
-                let target = types::data_type(data_type)?;
+                let target = self.data_type(data_type)?;
                 self.cast(expr, &target)
             }
             Expr::UnaryOp { op, expr } => self.unary(*op, expr),
@@ -251,6 +251,18 @@ impl ExpressionContext<'_, '_> {
         self.analyzer.predicate(expr, self.scope, self.ctes)
     }
 
+    fn data_type(&self, data_type: &DataType) -> Result<ColumnType> {
+        if let Some(name) = self
+            .analyzer
+            .dialect
+            .custom_types
+            .resolve(data_type, &self.analyzer.options.search_path)
+        {
+            return Ok(ColumnType::from_postgres(name));
+        }
+        types::data_type(data_type)
+    }
+
     fn require(&self, ty: &ExprType, expected: &ColumnType) -> Result<()> {
         let expected_id = types::id(expected).expect("required PostgreSQL type");
         if let Some(source) = types::expr_id(ty)?
@@ -306,6 +318,27 @@ impl ExpressionContext<'_, '_> {
     }
 
     fn operator<'a>(&self, name: &str, inputs: &[ExprType]) -> Result<Resolved<'a>> {
+        if matches!(name, "=" | "<>" | "<" | ">" | "<=" | ">=")
+            && let Some(argument) = inputs.iter().find_map(|input| match input {
+                ExprType::Known(ty) if self.analyzer.dialect.is_enum_type(ty) => Some(ty),
+                _ => None,
+            })
+        {
+            for input in inputs {
+                match input {
+                    ExprType::Known(ty) if ty == argument => {}
+                    ExprType::Parameter(_) | ExprType::UnknownString | ExprType::Null => {
+                        self.analyzer.constrain(input, argument)?;
+                    }
+                    _ => {
+                        return Err(type_mismatch(format!(
+                            "no PostgreSQL overload for {name} with arguments {inputs:?}"
+                        )));
+                    }
+                }
+            }
+            return Ok(Resolved::EnumComparison(argument.clone()));
+        }
         let candidates = catalog::operators(name)
             .filter_map(|(args, result)| {
                 let args: Vec<_> = args.split_ascii_whitespace().collect();
@@ -352,7 +385,7 @@ impl ExpressionContext<'_, '_> {
             let element = resolved
                 .argument(1)?
                 .ok_or_else(|| type_mismatch("cannot determine ANY/ALL array element type"))?;
-            if let ExprType::Known(array) = make_array(ExprType::Known(element))? {
+            if let ExprType::Known(array) = self.make_array(ExprType::Known(element))? {
                 self.analyzer.constrain(&right_type, &array)?;
             }
         }
@@ -442,12 +475,15 @@ impl ExpressionContext<'_, '_> {
             return self.array(array, Some(element));
         }
         let source = self.infer(expr)?;
-        if let (Some(source_id), Some(target_id)) = (types::expr_id(&source)?, types::id(target))
-            && !types::explicitly_casts(source_id, target_id)
+        if let ExprType::Known(source) = &source
+            && !types::can_cast(source, target)
         {
             return Err(type_mismatch(format!(
-                "cannot cast {source_id} to {target_id}"
+                "cannot cast {source:?} to {target:?}"
             )));
+        }
+        if matches!(source, ExprType::Dynamic) {
+            return Err(error_unsupported("dynamic PostgreSQL expression"));
         }
         self.analyzer.constrain(&source, target)?;
         Ok(ExprType::Known(target.clone()))
@@ -476,7 +512,27 @@ impl ExpressionContext<'_, '_> {
                 .collect::<Result<Vec<_>>>()?;
             self.analyzer.common_type(&elements)?
         };
-        make_array(element_type)
+        self.make_array(element_type)
+    }
+
+    fn make_array(&self, element: ExprType) -> Result {
+        match element {
+            ExprType::Known(ty @ ColumnType::Array(_)) => Ok(ExprType::Known(ty)),
+            ExprType::Known(element) => {
+                let custom = matches!(&element, ColumnType::PostgresSpecific(name) if self.analyzer.dialect.custom_types.contains(name));
+                let array = ColumnType::Array(Box::new(element));
+                if types::id(&array).is_some() || custom {
+                    Ok(ExprType::Known(array))
+                } else {
+                    Err(type_mismatch(
+                        "PostgreSQL type has no corresponding array type",
+                    ))
+                }
+            }
+            _ => Err(type_mismatch(
+                "cannot resolve PostgreSQL array element type",
+            )),
+        }
     }
 
     fn subscript(&self, root: &Expr, chain: &[AccessExpr]) -> Result {
@@ -607,23 +663,4 @@ fn numeric_literal(number: &str, negative: bool) -> ExprType {
         },
     };
     ExprType::Known(ty)
-}
-
-fn make_array(element: ExprType) -> Result {
-    match element {
-        ExprType::Known(ty @ ColumnType::Array(_)) => Ok(ExprType::Known(ty)),
-        ExprType::Known(element) => {
-            let array = ColumnType::Array(Box::new(element));
-            if types::id(&array).is_some() {
-                Ok(ExprType::Known(array))
-            } else {
-                Err(type_mismatch(
-                    "PostgreSQL type has no corresponding array type",
-                ))
-            }
-        }
-        _ => Err(type_mismatch(
-            "cannot resolve PostgreSQL array element type",
-        )),
-    }
 }

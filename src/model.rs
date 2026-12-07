@@ -4,6 +4,40 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Schema {
     pub schemas: BTreeSet<String>,
     pub tables: BTreeMap<QualifiedName, Table>,
+    pub postgres_types: crate::postgres::types::CustomTypes,
+}
+
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
+impl Schema {
+    pub(crate) fn check_postgres_table_portability(&self) -> Result<(), crate::Error> {
+        for (name, table) in &self.tables {
+            if !table.postgres_checks.is_empty() {
+                return Err(crate::Error::Unsupported(format!(
+                    "CHECK constraints on {}.{} require a PostgreSQL target",
+                    name.schema, name.name
+                )));
+            }
+            if !table.postgres_indexes.is_empty() {
+                return Err(crate::Error::Unsupported(format!(
+                    "partial and expression indexes on {}.{} require a PostgreSQL target",
+                    name.schema, name.name
+                )));
+            }
+            for column in &table.columns {
+                if column
+                    .default
+                    .as_deref()
+                    .is_some_and(crate::postgres::sql::requires_postgres)
+                {
+                    return Err(crate::Error::Unsupported(format!(
+                        "the default on {}.{}.{} requires a PostgreSQL target",
+                        name.schema, name.name, column.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -17,6 +51,8 @@ pub(crate) struct Table {
     pub columns: Vec<Column>,
     pub constraints: Vec<Constraint>,
     pub indexes: Vec<Index>,
+    pub postgres_checks: Vec<crate::postgres::checks::PostgresCheck>,
+    pub postgres_indexes: Vec<crate::postgres::advanced_indexes::PostgresIndex>,
     pub unsupported: Vec<String>,
 }
 
