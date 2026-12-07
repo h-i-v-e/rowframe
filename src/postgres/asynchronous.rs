@@ -14,11 +14,14 @@ use super::auth::{Startup, StartupAction};
 use super::encode::{self, Part};
 use super::param::Parameters;
 use super::receive::{
-    Exchange, ExchangeOutput, Frame, Phase, PostgresTransactionStatus, Reader, ResultMode,
+    Exchange, ExchangeOutput, Frame, Phase, PostgresTransactionStatus, PreparedChange, Reader,
+    ResultMode,
 };
+use super::statement_cache::{CachedRequest, StatementCache};
 #[cfg(feature = "postgres-async-tls")]
 use super::tls::{self, PostgresTlsConfig};
 use super::transaction::private::Session;
+use super::type_cache::TypeCache;
 use super::{
     ExecuteResult, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, ToSql,
 };
@@ -162,12 +165,7 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
                 }
             }
         };
-        let database = Database {
-            stream: Some(stream),
-            unread: reader.unread(),
-            has_prepared: false,
-            transaction_status,
-        };
+        let database = Database::new(stream, reader.unread(), transaction_status);
         Ok(Self {
             database,
             buffer,
@@ -217,6 +215,60 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         )
         .await?
         .command()
+    }
+
+    /// Execute static SQL with binary results, reusing a prepared statement on this connection.
+    ///
+    /// The cache holds up to 32 statements, each identified by its SQL and parameter OIDs.
+    /// New entries are prepared outside transactions. Values with an unspecified OID
+    /// use an unnamed statement. The `rowframe_cache_` prefix is reserved for cache names.
+    /// PostgreSQL errors are returned without replaying the statement.
+    pub async fn query_cached(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Response<'_>, Error> {
+        let output = self.run_cached(sql, params, ResultMode::Rows(None)).await?;
+        Ok(Response::new(
+            &self.buffer[output.rows],
+            PostgresFormat::Binary.into(),
+        ))
+    }
+
+    /// Execute static SQL through the prepared statement cache and return the affected row count.
+    pub async fn execute_cached(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<ExecuteResult, Error> {
+        self.run_cached(sql, params, ResultMode::Command)
+            .await?
+            .command()
+    }
+
+    async fn run_cached(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+        mode: ResultMode,
+    ) -> Result<ExchangeOutput, Error> {
+        let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
+        let database = &mut self.database;
+        let CachedRequest {
+            pending,
+            phase,
+            message,
+        } = database.statement_cache.request(
+            sql,
+            params.as_slice(),
+            &self.parameter_buffer,
+            database.transaction_status,
+        )?;
+        let output = database.exchange(self.buffer, phase, mode, message).await?;
+        database
+            .statement_cache
+            .complete(pending, &output, database.transaction_status);
+        Ok(output)
     }
 
     async fn run(
@@ -354,9 +406,26 @@ pub(super) struct Database<S> {
     pub(super) unread: Range<usize>,
     pub(super) has_prepared: bool,
     pub(super) transaction_status: PostgresTransactionStatus,
+    pub(super) statement_cache: StatementCache,
+    pub(super) type_cache: TypeCache,
 }
 
 impl<S> Database<S> {
+    pub(super) fn new(
+        stream: S,
+        unread: Range<usize>,
+        transaction_status: PostgresTransactionStatus,
+    ) -> Self {
+        Self {
+            stream: Some(stream),
+            unread,
+            has_prepared: false,
+            transaction_status,
+            statement_cache: StatementCache::default(),
+            type_cache: TypeCache::default(),
+        }
+    }
+
     pub(super) fn status(&self) -> Option<PostgresTransactionStatus> {
         self.stream.as_ref().map(|_| self.transaction_status)
     }
@@ -364,6 +433,9 @@ impl<S> Database<S> {
     pub(super) fn discard(&mut self) {
         self.stream = None;
         self.unread = 0..0;
+        self.has_prepared = false;
+        self.statement_cache = StatementCache::default();
+        self.type_cache.clear();
     }
 }
 
@@ -388,16 +460,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
         mut on_notification: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<ExchangeOutput, Error> {
         let mut transport = ExchangeTransport {
-            stream: &mut self.stream,
+            database: self,
             ready: false,
         };
-        let stream = transport
+        let database = &mut *transport.database;
+        let stream = database
             .stream
             .as_mut()
             .ok_or(Error::Protocol("PostgreSQL connection is closed"))?;
         write_message(stream, message).await?;
 
-        let mut reader = Reader::new(buffer, std::mem::take(&mut self.unread));
+        let mut reader = Reader::new(buffer, std::mem::take(&mut database.unread));
         let mut exchange = Exchange::new(phase, mode);
         loop {
             let frame = read_frame(stream, &mut reader)
@@ -406,8 +479,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
             if let Some(response) =
                 exchange.accept_with_notifications(frame, &mut on_notification)?
             {
-                self.unread = reader.unread();
-                self.transaction_status = response.status;
+                database.unread = reader.unread();
+                database.transaction_status = response.status;
+                let session_effects = exchange.session_effects();
+                match session_effects.prepared {
+                    PreparedChange::DiscardAll => {
+                        database.has_prepared = false;
+                        database.statement_cache.reset();
+                    }
+                    PreparedChange::Invalidate => database.statement_cache.invalidate(),
+                    PreparedChange::None if response.result.is_err() => {
+                        database.statement_cache.invalidate();
+                    }
+                    PreparedChange::None => {}
+                }
+                if session_effects.types || response.result.is_err() {
+                    database.type_cache.clear();
+                }
                 transport.ready = true;
                 return response.result;
             }
@@ -416,7 +504,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
 }
 
 struct ExchangeTransport<'stream, S> {
-    stream: &'stream mut Option<S>,
+    database: &'stream mut Database<S>,
     ready: bool,
 }
 
@@ -424,7 +512,7 @@ impl<S> Drop for ExchangeTransport<'_, S> {
     fn drop(&mut self) {
         if !self.ready {
             // Errors and cancellation can leave the wire protocol out of sync.
-            *self.stream = None;
+            self.database.discard();
         }
     }
 }

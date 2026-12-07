@@ -14,6 +14,7 @@ use super::buffer_pool::BufferLease;
 use super::encode::{self, Part};
 use super::param::Parameters;
 use super::receive::{ExchangeOutput, Phase, PostgresTransactionStatus, ResultMode};
+use super::statement_cache::CachedRequest;
 #[cfg(feature = "postgres-async-tls")]
 use super::tls::PostgresTlsConfig;
 use super::transaction::private::Session;
@@ -33,7 +34,7 @@ use crate::{Error, Response, RowSource, Rows};
 /// and returns its lease.
 #[must_use]
 pub struct PooledPostgresConnection<S> {
-    database: Database<S>,
+    pub(super) database: Database<S>,
     receive: ReceiveBuffers,
     parameter_buffer: Vec<u8>,
 }
@@ -149,8 +150,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
 
     #[cfg(feature = "postgres-deadpool")]
     pub(crate) async fn reset_session(&mut self) -> Result<(), Error> {
-        let _ = self.query("DISCARD ALL", &[]).await?;
-        self.database.has_prepared = false;
+        self.execute("DISCARD ALL", &[]).await?;
         Ok(())
     }
 
@@ -196,6 +196,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         )
         .await?
         .command()
+    }
+
+    /// Execute static SQL with binary results, reusing a prepared statement on this connection.
+    ///
+    /// The cache holds up to 32 statements, each identified by its SQL and parameter OIDs.
+    /// New entries are prepared outside transactions. Values with an unspecified OID
+    /// use an unnamed statement. The `rowframe_cache_` prefix is reserved for cache names.
+    /// PostgreSQL errors are returned without replaying the statement.
+    pub async fn query_cached(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<PooledResponseRef<'_, 'static>, Error> {
+        let output = self.run_cached(sql, params, ResultMode::Rows(None)).await?;
+        Ok(self.response(output.rows, PostgresFormat::Binary.into()))
+    }
+
+    /// Execute static SQL through the prepared statement cache and return the affected row count.
+    pub async fn execute_cached(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<ExecuteResult, Error> {
+        self.run_cached(sql, params, ResultMode::Command)
+            .await?
+            .command()
+    }
+
+    async fn run_cached(
+        &mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+        mode: ResultMode,
+    ) -> Result<ExchangeOutput, Error> {
+        let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
+        let database = &mut self.database;
+        let CachedRequest {
+            pending,
+            phase,
+            message,
+        } = database.statement_cache.request(
+            sql,
+            params.as_slice(),
+            &self.parameter_buffer,
+            database.transaction_status,
+        )?;
+        let output = self
+            .receive
+            .exchange(database, phase, mode, message)
+            .await?;
+        database
+            .statement_cache
+            .complete(pending, &output, database.transaction_status);
+        Ok(output)
     }
 
     async fn run(
@@ -457,12 +511,7 @@ mod tests {
     ) -> PooledPostgresConnection<DuplexStream> {
         let lease = buffers.acquire().unwrap();
         PooledPostgresConnection::from_connected(
-            Database {
-                stream: Some(stream),
-                unread: 0..0,
-                has_prepared: false,
-                transaction_status: PostgresTransactionStatus::Idle,
-            },
+            Database::new(stream, 0..0, PostgresTransactionStatus::Idle),
             buffers,
             lease,
         )
@@ -531,6 +580,98 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn cached_queries_reuse_only_matching_parse_oids_and_recover_without_replay() {
+        const SQL: &str = "SELECT $1::bigint";
+        const FIRST: &[u8] = b"rowframe_cache_00\0";
+        const SECOND: &[u8] = b"rowframe_cache_01\0";
+        const CLOSED: &[u8] = b"3\0\0\0\x04";
+        const UNKNOWN: &[u8] = b"E\0\0\0\x0cC26000\0\0";
+        const DISCARDED: &[u8] = b"C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I";
+
+        async fn expect_parse(server: &mut DuplexStream, name: &[u8], oid: u32) {
+            let mut buffer = [0; 64];
+            assert_eq!(
+                read_request(server, b'P', &mut buffer).await,
+                [name, SQL.as_bytes(), b"\0\0\x01", &oid.to_be_bytes()].concat()
+            );
+        }
+
+        async fn expect_bind(server: &mut DuplexStream, name: &[u8]) {
+            let mut buffer = [0; 64];
+            let body = read_request(server, b'B', &mut buffer).await;
+            assert_eq!(body[0], 0); // unnamed portal
+            assert!(body[1..].starts_with(name));
+            expect_request(server, b"ES").await;
+        }
+
+        runtime().block_on(async {
+            let (client, mut server) = duplex(2048);
+            let mut database = connection(client, BufferPool::new(1, 256));
+            let server = tokio::spawn(async move {
+                let parsed_and_bound = [PARSED, BOUND].concat();
+
+                expect_parse(&mut server, FIRST, 20).await;
+                expect_bind(&mut server, FIRST).await;
+                send_row(&mut server, 10, &parsed_and_bound, &[]).await;
+
+                expect_parse(&mut server, SECOND, 23).await;
+                expect_bind(&mut server, SECOND).await;
+                send_row(&mut server, 11, &parsed_and_bound, &[]).await;
+
+                expect_parse(&mut server, b"rowframe\0", 20).await;
+                expect_request(&mut server, b"S").await;
+                server.write_all(&[PARSED, READY].concat()).await.unwrap();
+
+                expect_bind(&mut server, FIRST).await;
+                send_row(&mut server, 12, BOUND, &[]).await;
+
+                expect_bind(&mut server, FIRST).await;
+                server.write_all(&[UNKNOWN, READY].concat()).await.unwrap();
+
+                let mut buffer = [0; 64];
+                assert_eq!(
+                    read_request(&mut server, b'C', &mut buffer).await,
+                    [b"S".as_slice(), FIRST].concat(),
+                );
+                expect_parse(&mut server, FIRST, 20).await;
+                expect_bind(&mut server, FIRST).await;
+                send_row(&mut server, 13, &[CLOSED, &parsed_and_bound].concat(), &[]).await;
+
+                control_reply(&mut server, "DISCARD ALL", DISCARDED).await;
+
+                expect_parse(&mut server, FIRST, 20).await;
+                expect_bind(&mut server, FIRST).await;
+                send_row(&mut server, 14, &parsed_and_bound, &[]).await;
+            });
+
+            let result = database.query_cached(SQL, &[&10_i64]).await.unwrap();
+            assert_eq!(i64::try_from(field(result.rows())).unwrap(), 10);
+            let result = database.query_cached(SQL, &[&11_i32]).await.unwrap();
+            assert_eq!(i64::try_from(field(result.rows())).unwrap(), 11);
+
+            let _ = database
+                .prepare_typed(SQL, &[ParamType::BigInt])
+                .await
+                .unwrap();
+            let result = database.execute_cached(SQL, &[&12_i64]).await.unwrap();
+            assert_eq!(result.rows_affected(), 1);
+
+            assert!(matches!(
+                database.execute_cached(SQL, &[&13_i64]).await,
+                Err(Error::Postgres(error)) if error.sqlstate() == Some("26000")
+            ));
+            let result = database.query_cached(SQL, &[&13_i64]).await.unwrap();
+            assert_eq!(i64::try_from(field(result.rows())).unwrap(), 13);
+
+            let _ = database.query("DISCARD ALL", &[]).await.unwrap();
+            assert!(!database.database.has_prepared);
+            let result = database.query_cached(SQL, &[&14_i64]).await.unwrap();
+            assert_eq!(i64::try_from(field(result.rows())).unwrap(), 14);
+            server.await.unwrap();
+        });
     }
 
     #[test]

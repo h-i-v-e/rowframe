@@ -82,11 +82,7 @@ pub(super) fn prepare<'a>(
     parameter_types: &'a [ParamType],
     close_previous: bool,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
-    let close = close_previous.then_some([
-        Part::header(b'C', 4 + 1 + PREPARED_NAME.len() as i32),
-        Part::Borrowed(b"S"),
-        Part::Borrowed(PREPARED_NAME),
-    ]);
+    let close = close_previous.then(|| close_statement(PREPARED_NAME));
     let parse = parse(
         PREPARED_NAME,
         sql,
@@ -98,6 +94,36 @@ pub(super) fn prepare<'a>(
         .flatten()
         .chain(parse)
         .chain(once(Part::Borrowed(SYNC))))
+}
+
+#[cfg(feature = "postgres-async")]
+pub(super) fn cached_query<'a>(
+    name: &'static [u8],
+    sql: Option<&'a str>,
+    close_previous: bool,
+    params: &'a [EncodedParameter<'a>],
+    buffer: &'a [u8],
+    formats: PostgresFormats<'a>,
+) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
+    let close = close_previous.then(|| close_statement(name));
+    let parse = sql
+        .map(|sql| parse(name, sql, params.len(), params.iter().map(|param| param.ty)))
+        .transpose()?;
+    let bind = bind(name, params, buffer, formats)?;
+    Ok(close
+        .into_iter()
+        .flatten()
+        .chain(parse.into_iter().flatten())
+        .chain(bind)
+        .chain(once(Part::Borrowed(EXECUTE_AND_SYNC))))
+}
+
+fn close_statement(name: &'static [u8]) -> [Part<'static>; 3] {
+    [
+        Part::header(b'C', 4 + 1 + name.len() as i32),
+        Part::Borrowed(b"S"),
+        Part::Borrowed(name),
+    ]
 }
 
 pub(super) fn execute<'a>(

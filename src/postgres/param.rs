@@ -67,6 +67,8 @@ pub struct ParameterBuffer<'a> {
     parameter: Option<usize>,
     #[cfg(feature = "postgres-array")]
     array_types: Option<&'a (ParamType, ParamType)>,
+    #[cfg(feature = "postgres-array")]
+    element_start: Option<usize>,
 }
 
 impl<'a> ParameterBuffer<'a> {
@@ -76,11 +78,18 @@ impl<'a> ParameterBuffer<'a> {
             parameter: None,
             #[cfg(feature = "postgres-array")]
             array_types: None,
+            #[cfg(feature = "postgres-array")]
+            element_start: None,
         }
     }
 
     /// Append wire bytes to the current parameter.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(feature = "postgres-array")]
+        if self.element_start == Some(self.position()) {
+            // A generated element needs room to backfill its length after encoding.
+            return self.write_prefixed([0; 4], bytes);
+        }
         self.bytes.try_reserve(bytes.len())?;
         self.bytes.extend_from_slice(bytes);
         Ok(())
@@ -117,6 +126,7 @@ impl<'a> ParameterBuffer<'a> {
             bytes: self.bytes,
             parameter: self.parameter,
             array_types: Some(&(array_type, element_type)),
+            element_start: self.element_start,
         };
         let encoded = value
             .encode_for(array_type, &mut out)
@@ -146,44 +156,63 @@ impl<'a> ParameterBuffer<'a> {
     }
 
     #[cfg(feature = "postgres-array")]
+    fn write_prefixed(&mut self, prefix: [u8; 4], bytes: &[u8]) -> Result<(), Error> {
+        self.bytes.try_reserve(prefix.len() + bytes.len())?;
+        self.bytes.extend_from_slice(&prefix);
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-array")]
+    #[inline]
     pub(crate) fn write_element<P: ToSql + ?Sized>(
         &mut self,
         value: &P,
         ty: ParamType,
     ) -> Result<bool, Error> {
-        let prefix = self.position();
+        let start = self.position();
         let result = (|| {
-            self.write(&[0; 4])?;
-            let start = self.position();
-            let mut encoded = value
-                .encode_for(ty, &mut ParameterBuffer::new(self.bytes))?
-                .for_type(ty, None)?;
-            encoded.finish(start, self.bytes);
-            let length = match encoded.bytes(self.bytes) {
-                None => -1_i32,
-                Some(bytes) if encoded.format == PostgresFormat::Binary => {
-                    i32::try_from(bytes.len())
-                        .map_err(|_| Error::InvalidInput("PostgreSQL array element is too large"))?
+            let mut out = ParameterBuffer {
+                element_start: Some(start),
+                ..ParameterBuffer::new(self.bytes)
+            };
+            let encoded = value.encode_for(ty, &mut out)?.for_type(ty, None)?;
+            let bytes: &[u8] = match &encoded.value {
+                Payload::Null => {
+                    self.truncate(start);
+                    self.write_prefixed((-1_i32).to_be_bytes(), &[])?;
+                    return Ok(true);
                 }
-                Some(_) => {
+                _ if encoded.format != PostgresFormat::Binary => {
                     return Err(Error::InvalidInput(
                         "PostgreSQL array elements must use binary encoding",
                     ));
                 }
+                Payload::Written(..) if self.position() > start => {
+                    let len = self.position() - start - size_of::<i32>();
+                    self.overwrite(start, &element_length(len)?);
+                    return Ok(false);
+                }
+                Payload::Written(..) => &[],
+                Payload::Borrowed(bytes) => bytes,
+                Payload::Inline(bytes, len) => &bytes[..*len],
             };
-            if !matches!(encoded.value, Payload::Written(..))
-                && let Some(bytes) = encoded.bytes(&[])
-            {
-                self.write(bytes)?;
-            }
-            self.overwrite(prefix, &length.to_be_bytes());
-            Ok(length == -1)
+            self.truncate(start);
+            self.write_prefixed(element_length(bytes.len())?, bytes)?;
+            Ok(false)
         })();
         if result.is_err() {
-            self.truncate(prefix);
+            self.truncate(start);
         }
         result
     }
+}
+
+#[cfg(feature = "postgres-array")]
+fn element_length(len: usize) -> Result<[u8; 4], Error> {
+    i32::try_from(len)
+        .map(i32::to_be_bytes)
+        .map_err(|_| Error::InvalidInput("PostgreSQL array element is too large"))
 }
 
 /// The type, format, and payload of an encoded PostgreSQL parameter.
@@ -723,5 +752,73 @@ mod tests {
         let last = last.bytes(&buffer).unwrap();
         assert_eq!(&last[..512], &large);
         assert_eq!(&last[512..], b"!");
+    }
+
+    #[cfg(feature = "postgres-array")]
+    #[test]
+    fn array_elements_frame_generated_and_borrowed_payloads() {
+        struct Element<'a> {
+            writes: &'a [&'a [u8]],
+            encoded: EncodedParameter<'a>,
+        }
+
+        impl ToSql for Element<'_> {
+            fn encode<'a>(
+                &'a self,
+                out: &mut ParameterBuffer<'_>,
+            ) -> Result<EncodedParameter<'a>, Error> {
+                for bytes in self.writes {
+                    out.write(bytes)?;
+                }
+                Ok(self.encoded)
+            }
+        }
+
+        let ty = ParamType::Blob;
+        let written = EncodedParameter::written(ty, PostgresFormat::Binary);
+        for (writes, encoded, is_null, expected) in [
+            (
+                &[b"a".as_slice(), b"bc"][..],
+                written,
+                false,
+                b"\0\0\0\x03abc".as_slice(),
+            ),
+            (&[][..], written, false, b"\0\0\0\0".as_slice()),
+            (
+                &[b"unused".as_slice()][..],
+                EncodedParameter::binary(ty, Some(b"used")),
+                false,
+                b"\0\0\0\x04used".as_slice(),
+            ),
+            (
+                &[b"unused".as_slice()][..],
+                EncodedParameter::null(ty),
+                true,
+                b"\xff\xff\xff\xff".as_slice(),
+            ),
+        ] {
+            let mut buffer = vec![0xab];
+            let mut out = ParameterBuffer::new(&mut buffer);
+            assert_eq!(
+                out.write_element(&Element { writes, encoded }, ty).unwrap(),
+                is_null
+            );
+            assert_eq!(buffer[0], 0xab);
+            assert_eq!(&buffer[1..], expected);
+        }
+
+        let mut buffer = vec![0xab];
+        let mut out = ParameterBuffer::new(&mut buffer);
+        let text = Element {
+            writes: &[b"text"],
+            encoded: EncodedParameter::written(ty, PostgresFormat::Text),
+        };
+        assert!(matches!(
+            out.write_element(&text, ty),
+            Err(Error::InvalidInput(
+                "PostgreSQL array elements must use binary encoding"
+            ))
+        ));
+        assert_eq!(buffer, [0xab]);
     }
 }

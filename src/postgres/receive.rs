@@ -80,6 +80,8 @@ impl<'a> Reader<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Close,
+    #[cfg(feature = "postgres-async")]
+    CloseQuery,
     ParsePrepare,
     ParseQuery,
     Bind,
@@ -148,12 +150,50 @@ pub(super) enum ResultMode {
 pub(super) struct ExchangeOutput {
     pub(super) rows: Range<usize>,
     command: Option<ExecuteResult>,
+    #[cfg(feature = "postgres-async")]
+    invalidates_prepared: bool,
 }
 
 impl ExchangeOutput {
     pub(super) fn command(self) -> Result<ExecuteResult, Error> {
         self.command
             .ok_or(Error::Protocol("missing PostgreSQL command completion"))
+    }
+
+    #[cfg(feature = "postgres-async")]
+    pub(super) fn invalidates_prepared(&self) -> bool {
+        self.invalidates_prepared
+    }
+}
+
+#[cfg(feature = "postgres-async")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum PreparedChange {
+    #[default]
+    None,
+    Invalidate,
+    DiscardAll,
+}
+
+#[cfg(feature = "postgres-async")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SessionEffects {
+    pub(super) prepared: PreparedChange,
+    pub(super) types: bool,
+}
+
+#[cfg(feature = "postgres-async")]
+impl SessionEffects {
+    fn from_command_tag(tag: &[u8]) -> Self {
+        let types = super::type_cache::invalidates_type_cache(tag);
+        let prepared = match tag {
+            b"DEALLOCATE ALL" | b"DISCARD ALL" => PreparedChange::DiscardAll,
+            b"DEALLOCATE" | b"DISCARD PLANS" | b"DISCARD TEMP" | b"ROLLBACK" | b"SET"
+            | b"RESET" => PreparedChange::Invalidate,
+            _ if types => PreparedChange::Invalidate,
+            _ => PreparedChange::None,
+        };
+        Self { prepared, types }
     }
 }
 
@@ -168,6 +208,8 @@ pub(super) struct Exchange {
     command: Option<ExecuteResult>,
     server_error: Option<Error>,
     result_error: Option<Error>,
+    #[cfg(feature = "postgres-async")]
+    session_effects: SessionEffects,
 }
 
 impl Exchange {
@@ -178,11 +220,18 @@ impl Exchange {
             command: None,
             server_error: None,
             result_error: None,
+            #[cfg(feature = "postgres-async")]
+            session_effects: SessionEffects::default(),
         }
     }
 
     pub(super) fn accept(&mut self, frame: Frame<'_>) -> Result<Option<CompletedExchange>, Error> {
         self.accept_with_notifications(frame, |_| Ok(()))
+    }
+
+    #[cfg(feature = "postgres-async")]
+    pub(super) fn session_effects(&self) -> SessionEffects {
+        self.session_effects
     }
 
     // Only a complete exchange can return a reusable query or server error.
@@ -216,6 +265,9 @@ impl Exchange {
                             Ok(ExchangeOutput {
                                 rows: 0..frame.start,
                                 command: self.command,
+                                #[cfg(feature = "postgres-async")]
+                                invalidates_prepared: self.session_effects.prepared
+                                    != PreparedChange::None,
                             })
                         },
                         Err,
@@ -234,6 +286,8 @@ impl Exchange {
 
         self.phase = match (self.phase, frame.tag, frame.body) {
             (Phase::Close, b'3', []) => Phase::ParsePrepare,
+            #[cfg(feature = "postgres-async")]
+            (Phase::CloseQuery, b'3', []) => Phase::ParseQuery,
             (Phase::ParsePrepare, b'1', []) => Phase::Ready,
             (Phase::ParseQuery, b'1', []) => Phase::Bind,
             (Phase::Bind, b'2', []) => Phase::Execute,
@@ -255,6 +309,10 @@ impl Exchange {
                 };
                 if matches!(self.mode, ResultMode::Command) {
                     self.command = Some(read_command_tag(tag)?);
+                }
+                #[cfg(feature = "postgres-async")]
+                {
+                    self.session_effects = SessionEffects::from_command_tag(tag);
                 }
                 Phase::Ready
             }

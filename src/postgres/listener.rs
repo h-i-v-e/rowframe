@@ -265,12 +265,7 @@ mod tests {
 
     fn listener(stream: DuplexStream) -> PostgresListener<DuplexStream> {
         PostgresListener::from_connected(
-            Database {
-                stream: Some(stream),
-                unread: 0..0,
-                has_prepared: false,
-                transaction_status: PostgresTransactionStatus::Idle,
-            },
+            Database::new(stream, 0..0, PostgresTransactionStatus::Idle),
             Vec::new(),
         )
     }

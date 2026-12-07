@@ -93,22 +93,26 @@ impl<T: ToSql> PgArray<T> {
     ) -> Result<(), Error> {
         element_count(&self.dimensions).ok_or(INVALID_SHAPE)?;
 
-        let count = i32::try_from(self.dimensions.len()).map_err(|_| INVALID_SHAPE)?;
-        out.write(&count.to_be_bytes())?;
-        let flags = out.position();
-        out.write(&0_i32.to_be_bytes())?;
-        out.write(&types::oid(element_type).to_be_bytes())?;
-        for dim in &self.dimensions {
-            let len = i32::try_from(dim.len).map_err(|_| INVALID_SHAPE)?;
-            out.write(&len.to_be_bytes())?;
-            out.write(&dim.lower_bound.to_be_bytes())?;
+        let count = self.dimensions.len();
+        let mut header = [0; 12 + 8 * MAX_DIMENSIONS];
+        let header = &mut header[..12 + 8 * count];
+        header[..4].copy_from_slice(&(count as i32).to_be_bytes());
+        header[8..12].copy_from_slice(&types::oid(element_type).to_be_bytes());
+        for (dim, words) in self.dimensions.iter().zip(header[12..].chunks_exact_mut(8)) {
+            // The dimension lengths have already been checked by element_count.
+            words[..4].copy_from_slice(&(dim.len as i32).to_be_bytes());
+            words[4..].copy_from_slice(&dim.lower_bound.to_be_bytes());
         }
+        out.write(header)?;
+        let flags = out.position() - header.len() + 4;
 
         let mut has_nulls = false;
         for element in &self.elements {
             has_nulls |= out.write_element(element, element_type)?;
         }
-        out.overwrite(flags, &i32::from(has_nulls).to_be_bytes());
+        if has_nulls {
+            out.overwrite(flags, &1_i32.to_be_bytes());
+        }
         Ok(())
     }
 }
@@ -497,6 +501,26 @@ mod tests {
     }
 
     #[test]
+    fn generated_element_can_delegate_to_an_array_encoder() {
+        struct Delegating(PgArray<Option<i32>>);
+
+        impl ToSql for Delegating {
+            fn encode<'a>(
+                &'a self,
+                out: &mut ParameterBuffer<'_>,
+            ) -> Result<EncodedParameter<'a>, Error> {
+                out.encode_array(&self.0, types::IntegerArray, types::Integer)
+            }
+        }
+
+        let element = Delegating(PgArray::from(vec![None]));
+        let mut buffer = Vec::new();
+        let mut out = ParameterBuffer::new(&mut buffer);
+        assert!(!out.write_element(&element, types::IntegerArray).unwrap());
+        assert_eq!(buffer, encode_words(&[24, 1, 1, 23, 1, 1, -1]));
+    }
+
+    #[test]
     fn custom_elements_use_resolved_oids_and_borrow_with_qualified_metadata() {
         const ELEMENT: ParamType = types::from_oid(62_000);
         const ARRAY: ParamType = types::from_oid(62_001);
@@ -573,7 +597,10 @@ mod tests {
         assert_eq!(null_parameter.bytes(&buffer), None);
         assert_eq!(parameter.format, PostgresFormat::Binary);
         let bytes = parameter.bytes(&buffer).unwrap();
-        assert_eq!(bytes[8..12], types::oid(ELEMENT).to_be_bytes());
+        let mut expected = encode_words(&[1, 1, 62_000, 2, -7, 9]);
+        expected.extend_from_slice(b"confirmed");
+        expected.extend_from_slice(&(-1_i32).to_be_bytes());
+        assert_eq!(bytes, expected);
         let field = Field::new(Some(bytes), FieldFormat::Binary);
         let decoded = PgArray::<Option<Label<'_>>>::from_sql_typed(field, ARRAY_NAME).unwrap();
         assert_eq!(decoded, array);
@@ -728,54 +755,5 @@ mod tests {
 
     fn encode_words(words: &[i32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_be_bytes()).collect()
-    }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore]
-fn time_array_encoding() {
-    use std::{hint::black_box, time::Instant};
-
-    struct Label(&'static [u8]);
-
-    impl ToSql for Label {
-        fn encode<'a>(&'a self, _: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
-            Ok(EncodedParameter::binary(ParamType::Infer, Some(self.0)))
-        }
-    }
-
-    fn run<T: ToSql>(
-        name: &str,
-        array: &PgArray<T>,
-        resolved: Option<(ParamType, ParamType)>,
-    ) {
-        let elements = array.elements().len();
-        let rounds = 2_000_000 / elements.max(1);
-        let mut buffer = Vec::with_capacity(128 + elements * 32);
-        let start = Instant::now();
-        for _ in 0..rounds {
-            buffer.clear();
-            let mut out = ParameterBuffer::new(&mut buffer);
-            let array = black_box(array);
-            let encoded = if let Some((array_type, element_type)) = resolved {
-                out.encode_array(array, array_type, element_type).unwrap()
-            } else {
-                array.encode(&mut out).unwrap()
-            };
-            black_box(encoded);
-            black_box(buffer.as_slice());
-        }
-        println!("{name} {elements} {:.2}", start.elapsed().as_nanos() as f64 / rounds as f64);
-    }
-
-    for elements in [1, 8, 64, 256] {
-        let labels = [b"pending".as_slice(), b"confirmed", b"failed", b"on_hold"];
-        let enum_array = PgArray::from((0..elements).map(|index| Label(labels[index % 4])).collect::<Vec<_>>());
-        run("enum", &enum_array, Some((types::from_oid(62_001), types::from_oid(62_000))));
-        let integers = PgArray::from((0..elements as i32).collect::<Vec<_>>());
-        run("int4", &integers, None);
-        let uuids = PgArray::from((0..elements as u128).collect::<Vec<_>>());
-        run("uuid", &uuids, None);
     }
 }

@@ -32,10 +32,14 @@ pub mod deadpool;
 mod listener;
 #[cfg(feature = "postgres-async")]
 mod pooled;
+#[cfg(feature = "postgres-async")]
+mod statement_cache;
 #[cfg(feature = "postgres-tls")]
 mod tls;
 #[cfg(feature = "postgres-async")]
 mod transaction;
+#[cfg(feature = "postgres-async")]
+mod type_cache;
 
 pub use crate::field::{FieldFormat as PostgresFormat, FieldFormats as PostgresFormats};
 #[cfg(feature = "postgres-array")]
@@ -62,6 +66,8 @@ pub use receive::PostgresTransactionStatus;
 pub use tls::PostgresTlsConfig;
 #[cfg(feature = "postgres-async")]
 pub use transaction::{Transaction, TransactionConnection};
+#[cfg(feature = "postgres-async")]
+pub use type_cache::PostgresTypeOids;
 
 use crate::{Error, validate_sql};
 
