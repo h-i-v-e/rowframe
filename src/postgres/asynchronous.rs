@@ -147,7 +147,8 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         message: impl Iterator<Item = Part<'message>>,
         mut startup: Startup<'_>,
     ) -> Result<Self, Error> {
-        write_message(&mut stream, message).await?;
+        let mut write_buffer = Vec::new();
+        write_message(&mut stream, &mut write_buffer, message).await?;
         let mut reader = Reader::new(buffer, 0..0);
         let transaction_status = loop {
             let frame = read_frame(&mut stream, &mut reader).await?;
@@ -158,10 +159,20 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
                     bytes,
                     nul_terminate,
                 } => {
-                    write_message(&mut stream, encode::password(bytes, nul_terminate)?).await?;
+                    write_message(
+                        &mut stream,
+                        &mut write_buffer,
+                        encode::password(bytes, nul_terminate)?,
+                    )
+                    .await?;
                 }
                 StartupAction::SaslInitial { mechanism, data } => {
-                    write_message(&mut stream, encode::sasl_initial(mechanism, data)?).await?;
+                    write_message(
+                        &mut stream,
+                        &mut write_buffer,
+                        encode::sasl_initial(mechanism, data)?,
+                    )
+                    .await?;
                 }
             }
         };
@@ -408,6 +419,8 @@ pub(super) struct Database<S> {
     pub(super) transaction_status: PostgresTransactionStatus,
     pub(super) statement_cache: StatementCache,
     pub(super) type_cache: TypeCache,
+    // Reused after authentication. Large parts are sent directly.
+    write_buffer: Vec<u8>,
 }
 
 impl<S> Database<S> {
@@ -423,6 +436,7 @@ impl<S> Database<S> {
             transaction_status,
             statement_cache: StatementCache::default(),
             type_cache: TypeCache::default(),
+            write_buffer: Vec::new(),
         }
     }
 
@@ -468,14 +482,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
             .stream
             .as_mut()
             .ok_or(Error::Protocol("PostgreSQL connection is closed"))?;
-        write_message(stream, message).await?;
+        write_message(stream, &mut database.write_buffer, message).await?;
 
         let mut reader = Reader::new(buffer, std::mem::take(&mut database.unread));
         let mut exchange = Exchange::new(phase, mode);
         loop {
-            let frame = read_frame(stream, &mut reader)
-                .await
-                .map_err(|error| exchange.read_error(error))?;
+            // Process all complete frames already in the receive buffer.
+            let Some(end) = reader.frame_end()? else {
+                read_more(stream, &mut reader)
+                    .await
+                    .map_err(|error| exchange.read_error(error))?;
+                continue;
+            };
+            let frame = reader.take_frame(end);
             if let Some(response) =
                 exchange.accept_with_notifications(frame, &mut on_notification)?
             {
@@ -525,6 +544,15 @@ pub(super) async fn read_frame<'reader>(
         if let Some(end) = reader.frame_end()? {
             return Ok(reader.take_frame(end));
         }
+        read_more(stream, reader).await?;
+    }
+}
+
+async fn read_more(
+    stream: &mut (impl AsyncRead + Unpin),
+    reader: &mut Reader<'_>,
+) -> Result<(), Error> {
+    loop {
         match stream.read(reader.writable()?).await {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -533,7 +561,10 @@ pub(super) async fn read_frame<'reader>(
                 )
                 .into());
             }
-            Ok(read) => reader.advance(read),
+            Ok(read) => {
+                reader.advance(read);
+                return Ok(());
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
@@ -542,24 +573,101 @@ pub(super) async fn read_frame<'reader>(
 
 async fn write_message<'message>(
     stream: &mut (impl AsyncWrite + Unpin),
+    staging: &mut Vec<u8>,
     parts: impl Iterator<Item = Part<'message>>,
-) -> io::Result<()> {
-    let mut staging = [0; WRITE_CHUNK];
-    let mut used = 0;
+) -> Result<(), Error> {
+    staging.clear();
     for part in parts {
         let bytes = part.bytes();
-        if bytes.len() > staging.len() - used {
-            stream.write_all(&staging[..used]).await?;
-            used = 0;
+        if bytes.len() > WRITE_CHUNK - staging.len() {
+            stream.write_all(staging).await?;
+            staging.clear();
         }
-        if bytes.len() >= staging.len() {
+        if bytes.len() >= WRITE_CHUNK {
             stream.write_all(bytes).await?;
         } else {
-            let end = used + bytes.len();
-            staging[used..end].copy_from_slice(bytes);
-            used = end;
+            let required = staging.len() + bytes.len();
+            if required > staging.capacity() {
+                // Retain enough for small requests and keep the original chunk boundaries.
+                let capacity = required.max(staging.capacity() * 2).min(WRITE_CHUNK);
+                staging.try_reserve_exact(capacity - staging.len())?;
+            }
+            staging.extend_from_slice(bytes);
         }
     }
-    stream.write_all(&staging[..used]).await?;
-    stream.flush().await
+    stream.write_all(staging).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Writes {
+        chunks: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.chunks.push(bytes.to_vec());
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn write_staging_reuses_capacity_and_preserves_chunk_boundaries() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut staging = Vec::new();
+                let mut stream = Writes::default();
+                let large = [7; WRITE_CHUNK + 5];
+                let parts: [&[u8]; 4] = [b"prefix", &large, b"tail", b"1"];
+
+                write_message(
+                    &mut stream,
+                    &mut staging,
+                    parts.into_iter().map(Part::Borrowed),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stream.chunks, [b"prefix".as_slice(), &large, b"tail1"]);
+                assert_eq!(stream.flushes, 1);
+                let capacity = staging.capacity();
+
+                let mut stream = Writes::default();
+                write_message(
+                    &mut stream,
+                    &mut staging,
+                    [Part::Borrowed(b"fresh")].into_iter(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stream.chunks, [b"fresh".as_slice()]);
+                assert_eq!(stream.flushes, 1);
+                assert_eq!(staging.capacity(), capacity);
+            });
+    }
 }
