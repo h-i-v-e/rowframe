@@ -31,6 +31,7 @@ serde_json = {{ version = "1", optional = true }}
 json-output = ["rf/serde", "dep:serde_json"]
 probe-json = ["dep:serde_json"]
 chrono-codec = ["rf/chrono"]
+sqlite-fixtures = ["rf/sqlite-test"]
 "#,
             env!("CARGO_MANIFEST_DIR"),
         ),
@@ -70,6 +71,7 @@ chrono-codec = ["rf/chrono"]
     check_codec_feature(root, &schema, &consumer);
     check_catalog_snapshot(root, &consumer);
     fs::write(&schema, SCHEMA).unwrap();
+    check_sqlite_feature(root, &consumer);
     fs::write(&consumer, CONSUMER).unwrap();
 
     fs::write(&named_by_id, NAMED_BY_ID.replace(":id", ":unknown")).unwrap();
@@ -142,6 +144,48 @@ chrono-codec = ["rf/chrono"]
             && diagnostic.contains("mismatched types")
             && diagnostic.contains("TypedResponse"),
         "expected the lookup to lose its optional result after removing the key: {diagnostic}"
+    );
+}
+
+fn check_sqlite_feature(root: &Path, consumer: &Path) {
+    fs::write(
+        consumer,
+        r#"
+#[rf::query_row(
+    queries(by_id(id: i64) = "SELECT id FROM account WHERE id = $1"),
+    sqlite_queries(by_id = file("db/sqlite_by_id.sql")),
+)]
+pub struct AccountId;
+"#,
+    )
+    .unwrap();
+
+    let production = check(root, &[]);
+    assert!(
+        production.status.success(),
+        "{}",
+        String::from_utf8_lossy(&production.stderr)
+    );
+
+    let sqlite = check(root, &["--features", "sqlite-fixtures"]);
+    let diagnostic = String::from_utf8_lossy(&sqlite.stderr);
+    assert!(
+        !sqlite.status.success()
+            && diagnostic.contains("could not read SQL file")
+            && diagnostic.contains("sqlite_by_id.sql"),
+        "expected the SQLite feature to load the override: {diagnostic}"
+    );
+
+    fs::write(
+        root.join("db/sqlite_by_id.sql"),
+        "SELECT id FROM account WHERE id = ?1",
+    )
+    .unwrap();
+    let sqlite = check(root, &["--features", "sqlite-fixtures"]);
+    assert!(
+        sqlite.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sqlite.stderr)
     );
 }
 

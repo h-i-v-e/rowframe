@@ -296,6 +296,10 @@ the application changes its search path.
 
 ## SQLite unit tests
 
+SQLite support is off by default. With `sqlite-test` disabled, the macro
+skips `sqlite_queries(...)` and its SQL files, and `QueryExecutor` methods
+take a single SQL statement with its bindings.
+
 Enable `sqlite-test` and pass an in-memory
 `rowframe::sqlite::SqliteConnection` to the same generated methods. Run it on a
 current-thread test runtime. The SQLite adapter executes the synchronous query
@@ -315,7 +319,8 @@ pub struct Account;
 ```
 
 An override can also use `file("...")`. Without an override, SQLite receives
-the PostgreSQL SQL as written. SQLite's native integer and real encodings use
+positional SQL as written. For named parameters, the macro generates SQLite
+`?N` placeholders. SQLite's native integer and real encodings use
 eight bytes. Choose fixture expressions and projections compatible with the
 shared row decoder when testing PostgreSQL booleans or single-precision reals.
 

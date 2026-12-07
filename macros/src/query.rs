@@ -1,7 +1,6 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+#[cfg(feature = "sqlite-test")]
+use std::collections::BTreeMap;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
@@ -46,22 +45,26 @@ pub(crate) fn expand(
     for query in &options.queries {
         insert_name(&mut query_names, &query.name, "query method")?;
     }
-    let mut sqlite_queries = BTreeMap::new();
-    for sqlite in &options.sqlite_queries {
-        let name = sqlite.name.unraw().to_string();
-        if !query_names.contains(&name) {
-            return Err(Error::new(
-                sqlite.name.span(),
-                format!("SQLite override {name:?} has no matching query method"),
-            ));
+    #[cfg(feature = "sqlite-test")]
+    let sqlite_queries = {
+        let mut overrides = BTreeMap::new();
+        for sqlite in &options.sqlite_queries {
+            let name = sqlite.name.unraw().to_string();
+            if !query_names.contains(&name) {
+                return Err(Error::new(
+                    sqlite.name.span(),
+                    format!("SQLite override {name:?} has no matching query method"),
+                ));
+            }
+            if overrides.insert(name, &sqlite.sql).is_some() {
+                return Err(Error::new(
+                    sqlite.name.span(),
+                    "duplicate SQLite query override",
+                ));
+            }
         }
-        if sqlite_queries.insert(name, &sqlite.sql).is_some() {
-            return Err(Error::new(
-                sqlite.name.span(),
-                "duplicate SQLite query override",
-            ));
-        }
-    }
+        overrides
+    };
 
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -87,12 +90,20 @@ pub(crate) fn expand(
     for query in &options.queries {
         let name = query.name.unraw().to_string();
         let sql = query.sql.load(&manifest_dir)?;
+        #[cfg(feature = "sqlite-test")]
         let sqlite = sqlite_queries
             .get(&name)
             .map(|sql| sql.load(&manifest_dir))
             .transpose()?;
-        let (description, execution) =
-            prepare_query(query, &schema, &sql, sqlite.as_ref(), &mappings, runtime)?;
+        let (description, execution) = prepare_query(
+            query,
+            &schema,
+            &sql,
+            #[cfg(feature = "sqlite-test")]
+            sqlite.as_ref(),
+            &mappings,
+            runtime,
+        )?;
         let result = if description.returns_rows {
             let columns =
                 describe_columns(query, &sql, description.columns, options.owned, &mappings)?;
@@ -252,6 +263,7 @@ struct Column<'a> {
 
 struct Execution {
     postgres: TokenStream,
+    #[cfg(feature = "sqlite-test")]
     sqlite: Option<TokenStream>,
     bindings: Vec<Binding>,
 }
@@ -287,7 +299,7 @@ fn prepare_query(
     query: &Query,
     schema: &Schema,
     sql: &LoadedSql<'_>,
-    sqlite: Option<&LoadedSql<'_>>,
+    #[cfg(feature = "sqlite-test")] sqlite: Option<&LoadedSql<'_>>,
     mappings: &Mappings<'_>,
     runtime: &TokenStream,
 ) -> Result<(QueryDescription, Execution)> {
@@ -297,6 +309,7 @@ fn prepare_query(
             description,
             Execution {
                 postgres: sql.query_tokens(),
+                #[cfg(feature = "sqlite-test")]
                 sqlite: sqlite.map(LoadedSql::query_tokens),
                 bindings,
             },
@@ -304,6 +317,7 @@ fn prepare_query(
     };
 
     let (description, bindings) = describe_named(query, schema, sql, &named, mappings, runtime)?;
+    #[cfg(feature = "sqlite-test")]
     let sqlite = if let Some(sqlite) = sqlite {
         let rewritten = named
             .rewrite_sqlite(&sqlite.text)
@@ -316,6 +330,7 @@ fn prepare_query(
         description,
         Execution {
             postgres: sql.rewritten_query_tokens(&named.postgres),
+            #[cfg(feature = "sqlite-test")]
             sqlite: Some(sqlite),
             bindings,
         },
@@ -702,10 +717,13 @@ fn method(
 ) -> TokenStream {
     let name = &query.name;
     let sql = &execution.postgres;
-    let sqlite = execution.sqlite.as_ref().map_or_else(
-        || quote!(::core::option::Option::None),
-        |sqlite| quote!(::core::option::Option::Some(#sqlite)),
+    #[cfg(feature = "sqlite-test")]
+    let sqlite_arg = execution.sqlite.as_ref().map_or_else(
+        || quote!(::core::option::Option::None,),
+        |sqlite| quote!(::core::option::Option::Some(#sqlite),),
     );
+    #[cfg(not(feature = "sqlite-test"))]
+    let sqlite_arg = TokenStream::new();
     let args = query.params.iter().map(|param| {
         let name = &param.name;
         let ty = &param.ty;
@@ -745,11 +763,11 @@ fn method(
             .iter()
             .map(|binding| binding.postgres_type.as_ref().unwrap_or(&inferred));
         quote!(#runtime::QueryExecutor::#execute(
-            #connection, #sql, #sqlite, [#(#bindings),*], [#(#types),*],
+            #connection, #sql, #sqlite_arg [#(#bindings),*], [#(#types),*],
         ))
     } else {
         let bindings = execution.bindings.iter().map(|binding| &binding.value);
-        quote!(#runtime::QueryExecutor::#execute(#connection, #sql, #sqlite, [#(#bindings),*]))
+        quote!(#runtime::QueryExecutor::#execute(#connection, #sql, #sqlite_arg [#(#bindings),*]))
     };
     let lifetime = Lifetime::new("'__rowframe_conn", Span::mixed_site());
     let executor = Ident::new("__RowframeQueryExecutor", Span::mixed_site());

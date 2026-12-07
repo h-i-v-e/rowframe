@@ -148,6 +148,7 @@ async fn populate(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "CREATE TEMP TABLE serde_item (id BIGINT PRIMARY KEY, label TEXT, note TEXT, payload BYTEA)",
+            #[cfg(feature = "sqlite-test")]
             None,
             [],
         )
@@ -156,6 +157,7 @@ async fn populate(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "INSERT INTO serde_item VALUES (1, 'Ada', NULL, $1), (2, 'Grace', 'Rear deck', NULL)",
+            #[cfg(feature = "sqlite-test")]
             Some("INSERT INTO serde_item VALUES (1, 'Ada', NULL, ?1), (2, 'Grace', 'Rear deck', NULL)"),
             [&[0_u8, 255]],
         )
@@ -189,7 +191,12 @@ async fn check_serialization(db: &mut impl QueryExecutor, storage: Range<usize>)
     check_configured_serialization(db, &storage).await;
 
     let _ = db
-        .execute("INSERT INTO serde_item (id) VALUES (3)", None, [])
+        .execute(
+            "INSERT INTO serde_item (id) VALUES (3)",
+            #[cfg(feature = "sqlite-test")]
+            None,
+            [],
+        )
         .await
         .unwrap();
     assert_null_decode_error(BorrowedItem::through_id(db, 3).await.unwrap());

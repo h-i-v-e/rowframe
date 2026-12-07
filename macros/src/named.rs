@@ -1,14 +1,17 @@
 use std::{collections::BTreeMap, fmt, fmt::Write, ops::Range};
 
+#[cfg(feature = "sqlite-test")]
+use sqlparser::{dialect::SQLiteDialect, tokenizer::TokenWithSpan};
 use sqlparser::{
-    dialect::{Dialect, PostgreSqlDialect, SQLiteDialect},
+    dialect::{Dialect, PostgreSqlDialect},
     keywords::Keyword,
-    tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
+    tokenizer::{Location, Token, Tokenizer},
 };
 
 #[derive(Debug)]
 pub(crate) struct NamedSql {
     pub postgres: String,
+    #[cfg(feature = "sqlite-test")]
     pub sqlite: String,
     pub names: Vec<String>,
     first_uses: Vec<Location>,
@@ -16,6 +19,7 @@ pub(crate) struct NamedSql {
 }
 
 impl NamedSql {
+    #[cfg(feature = "sqlite-test")]
     pub fn rewrite_sqlite(&self, sql: &str) -> Result<String, NamedSqlError> {
         let parameters = scan(sql, Backend::Sqlite)?;
         parameters.reject_native()?;
@@ -120,6 +124,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<NamedSql>, NamedSqlError> {
     let mut slots = BTreeMap::new();
     let mut replacements: Vec<Replacement> = Vec::with_capacity(parameters.named.len());
     let mut postgres = Splice::new(sql);
+    #[cfg(feature = "sqlite-test")]
     let mut sqlite = Splice::new(sql);
     for parameter in parameters.named {
         let slot = *slots.entry(parameter.name).or_insert_with(|| {
@@ -129,6 +134,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<NamedSql>, NamedSqlError> {
             slot
         });
         let width = postgres.push(&parameter.bytes, '$', slot);
+        #[cfg(feature = "sqlite-test")]
         sqlite.push(&parameter.bytes, '?', slot);
 
         let original = parameter.location;
@@ -147,6 +153,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<NamedSql>, NamedSqlError> {
     }
     Ok(Some(NamedSql {
         postgres: postgres.finish(),
+        #[cfg(feature = "sqlite-test")]
         sqlite: sqlite.finish(),
         names,
         first_uses,
@@ -186,6 +193,7 @@ impl<'a> Splice<'a> {
 #[derive(Clone, Copy)]
 enum Backend {
     Postgres,
+    #[cfg(feature = "sqlite-test")]
     Sqlite,
 }
 
@@ -223,6 +231,7 @@ enum Delimiter {
 fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
     let dialect: &dyn Dialect = match backend {
         Backend::Postgres => &PostgreSqlDialect {},
+        #[cfg(feature = "sqlite-test")]
         Backend::Sqlite => &SQLiteDialect {},
     };
     let tokens = Tokenizer::new(dialect, sql)
@@ -278,6 +287,7 @@ fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
                             });
                             tokens.next();
                         }
+                        #[cfg(feature = "sqlite-test")]
                         Token::Number(..) if matches!(backend, Backend::Sqlite) => {
                             parameters.native.get_or_insert(token.span.start);
                         }
@@ -288,6 +298,7 @@ fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
             Token::Placeholder(_) => {
                 parameters.native.get_or_insert(token.span.start);
             }
+            #[cfg(feature = "sqlite-test")]
             Token::AtSign
                 if matches!(backend, Backend::Sqlite)
                     && tokens
@@ -303,6 +314,7 @@ fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
     Ok(parameters)
 }
 
+#[cfg(feature = "sqlite-test")]
 fn sqlite_at_parameter(at: &TokenWithSpan, next: &TokenWithSpan) -> bool {
     at.span.end == next.span.start
         && match &next.token {
@@ -364,6 +376,7 @@ mod tests {
 "#;
         assert_eq!(named.names, ["user_id", "type", "User_id", "key"]);
         assert_eq!(named.postgres, postgres);
+        #[cfg(feature = "sqlite-test")]
         assert_eq!(
             named.sqlite,
             postgres
@@ -417,6 +430,7 @@ mod tests {
         assert_eq!(named.location("δx"), Some(location_of(sql, ":δx")));
     }
 
+    #[cfg(feature = "sqlite-test")]
     #[test]
     fn reorders_sqlite_overrides_with_exact_field_names() {
         let named = rewrite("SELECT :one, :Two, :one").unwrap().unwrap();
@@ -451,6 +465,11 @@ mod tests {
             error.to_string(),
             "cannot mix named SQL parameters with native bind placeholders at SQL line 1, column 8"
         );
+    }
+
+    #[cfg(feature = "sqlite-test")]
+    #[test]
+    fn rejects_mixed_native_bindings_in_sqlite_overrides() {
         let named = rewrite("SELECT :one").unwrap().unwrap();
         for placeholder in ["?", "?3", "$1", "$two", "@two", ":1"] {
             let error = named

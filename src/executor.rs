@@ -51,12 +51,12 @@ pub trait QueryExecutor {
 
     /// Execute SQL with the generated bindings in placeholder order.
     ///
-    /// The SQLite test adapter uses the optional dialect-specific statement.
+    /// With `sqlite-test`, the SQLite adapter uses the optional dialect-specific statement.
     #[doc(hidden)]
     fn execute<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send;
 
@@ -65,7 +65,7 @@ pub trait QueryExecutor {
     fn execute_with_types<'conn, const N: usize>(
         &'conn mut self,
         _sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         _params: [&(dyn postgres::ToSql + Sync); N],
         _types: [SqlParameterType; N],
     ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
@@ -81,7 +81,7 @@ pub trait QueryExecutor {
     fn execute_command<const N: usize>(
         &mut self,
         _sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         _params: [&dyn Parameter; N],
     ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
         std::future::ready(Err(Error::Unsupported(
@@ -94,7 +94,7 @@ pub trait QueryExecutor {
     fn execute_command_with_types<const N: usize>(
         &mut self,
         _sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         _params: [&(dyn postgres::ToSql + Sync); N],
         _types: [SqlParameterType; N],
     ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
@@ -113,7 +113,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     async fn execute<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> Result<Self::Response<'conn>, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
@@ -123,7 +123,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     async fn execute_with_types<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&(dyn postgres::ToSql + Sync); N],
         types: [SqlParameterType; N],
     ) -> Result<Self::Response<'conn>, Error> {
@@ -135,7 +135,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     async fn execute_command<const N: usize>(
         &mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> Result<ExecuteResult, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
@@ -145,7 +145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     async fn execute_command_with_types<const N: usize>(
         &mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&(dyn postgres::ToSql + Sync); N],
         types: [SqlParameterType; N],
     ) -> Result<ExecuteResult, Error> {
@@ -164,7 +164,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
     async fn execute<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> Result<Self::Response<'conn>, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
@@ -174,7 +174,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
     async fn execute_with_types<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&(dyn postgres::ToSql + Sync); N],
         types: [SqlParameterType; N],
     ) -> Result<Self::Response<'conn>, Error> {
@@ -188,7 +188,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
     async fn execute_command<const N: usize>(
         &mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> Result<ExecuteResult, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
@@ -198,7 +198,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
     async fn execute_command_with_types<const N: usize>(
         &mut self,
         sql: &'static str,
-        _sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] _sqlite_sql: Option<&'static str>,
         params: [&(dyn postgres::ToSql + Sync); N],
         types: [SqlParameterType; N],
     ) -> Result<ExecuteResult, Error> {
@@ -217,42 +217,62 @@ impl<C: TransactionConnection + QueryExecutor> QueryExecutor for Transaction<'_,
     fn execute<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
-        QueryExecutor::execute(self.connection_mut(), sql, sqlite_sql, params)
+        QueryExecutor::execute(
+            self.connection_mut(),
+            sql,
+            #[cfg(feature = "sqlite-test")]
+            sqlite_sql,
+            params,
+        )
     }
 
     fn execute_with_types<'conn, const N: usize>(
         &'conn mut self,
         sql: &'static str,
-        sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] sqlite_sql: Option<&'static str>,
         params: [&(dyn postgres::ToSql + Sync); N],
         types: [SqlParameterType; N],
     ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
-        self.connection_mut()
-            .execute_with_types(sql, sqlite_sql, params, types)
+        self.connection_mut().execute_with_types(
+            sql,
+            #[cfg(feature = "sqlite-test")]
+            sqlite_sql,
+            params,
+            types,
+        )
     }
 
     fn execute_command<const N: usize>(
         &mut self,
         sql: &'static str,
-        sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
-        self.connection_mut()
-            .execute_command(sql, sqlite_sql, params)
+        self.connection_mut().execute_command(
+            sql,
+            #[cfg(feature = "sqlite-test")]
+            sqlite_sql,
+            params,
+        )
     }
 
     fn execute_command_with_types<const N: usize>(
         &mut self,
         sql: &'static str,
-        sqlite_sql: Option<&'static str>,
+        #[cfg(feature = "sqlite-test")] sqlite_sql: Option<&'static str>,
         params: [&(dyn postgres::ToSql + Sync); N],
         types: [SqlParameterType; N],
     ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
-        self.connection_mut()
-            .execute_command_with_types(sql, sqlite_sql, params, types)
+        self.connection_mut().execute_command_with_types(
+            sql,
+            #[cfg(feature = "sqlite-test")]
+            sqlite_sql,
+            params,
+            types,
+        )
     }
 }
 

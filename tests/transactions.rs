@@ -263,6 +263,7 @@ async fn create_table(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "CREATE TEMP TABLE transaction_account (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+            #[cfg(feature = "sqlite-test")]
             None,
             [],
         )

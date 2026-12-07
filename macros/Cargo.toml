@@ -8,6 +8,7 @@ description = "Compile-time SQL projections and row decoders for rowframe-query"
 proc-macro = true
 
 [features]
+sqlite-test = []
 uuid = []
 chrono = []
 decimal = []
