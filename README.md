@@ -324,6 +324,13 @@ serialized keys at compile time. These options configure serialization only.
 - The `postgres-async-tls` and `postgres-deadpool` features enable the
   corresponding transports and pool integration in `rowframe`.
 
+The default `postgres-buffer-pool` feature enables recycling of detached
+receive buffers in `rowframe`. Disable default features to free detached
+buffers when their responses drop. Generated queries and Deadpool still work
+in that configuration. If your application also depends on `rowframe`
+directly, disable its default features as well and select the backends you
+need. Cargo combines features enabled by dependencies on the same crate.
+
 Generated PostgreSQL queries reuse prepared statements on their physical
 connection. The caches are bounded and `DISCARD ALL` clears the session's
 cached statements and types. Retire pooled connections after committing a
