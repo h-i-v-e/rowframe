@@ -6,7 +6,7 @@ use std::{
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use schema_conform::{
-    DescribedColumn, Dialect, QueryDescription, QueryTypeError, QueryTypeOptions, RowBound, Schema,
+    DescribedColumn, QueryDescription, QueryTypeError, QueryTypeOptions, RowBound, Schema,
     postgres::describe_query,
 };
 use syn::{
@@ -16,12 +16,16 @@ use syn::{
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    input::{LoadedSql, Query, QueryRow},
+    derive::Decoder,
+    input::{LoadedSql, Query, QueryRow, SchemaSource},
     named::{self, NamedSql},
 };
 
 mod types;
-use types::{RustType, named_param_type, postgres_param_type};
+use types::{
+    LegacyType, Mappings, RustType, named_param_type, parameter_tokens, positional_codec_hint,
+    postgres_param_type,
+};
 
 pub(crate) fn expand(
     options: &QueryRow,
@@ -67,9 +71,15 @@ pub(crate) fn expand(
                 "query_row requires Cargo's CARGO_MANIFEST_DIR",
             )
         })?;
-    let schema_input = LoadedSql::file(&options.schema, &manifest_dir)?;
-    let schema = Schema::parse(&schema_input.text, Dialect::Postgres)
-        .map_err(|error| schema_input.error(error))?;
+    let schema_input = options.schema.load(&manifest_dir)?;
+    let mappings = Mappings::new(&options.types)?;
+    let schema = match &options.schema {
+        SchemaSource::Sql(_) => {
+            Schema::parse_postgres_with_external_types(&schema_input.text, &mappings.external())
+        }
+        SchemaSource::Catalog(_) => Schema::from_postgres_catalog(&schema_input.text),
+    }
+    .map_err(|error| schema_input.error(error))?;
     let schema_tracking = schema_input.tracking();
 
     let mut projection = None;
@@ -82,28 +92,30 @@ pub(crate) fn expand(
             .map(|sql| sql.load(&manifest_dir))
             .transpose()?;
         let (description, execution) =
-            prepare_query(query, &schema, &sql, sqlite.as_ref(), runtime)?;
-        let columns = describe_columns(query, &sql, description.columns, options.owned)?;
-        let borrows = columns.iter().any(|column| column.ty.borrows());
-        if let Some(projection) = &mut projection {
-            merge(projection, &columns, &sql)?;
+            prepare_query(query, &schema, &sql, sqlite.as_ref(), &mappings, runtime)?;
+        let result = if description.returns_rows {
+            let columns =
+                describe_columns(query, &sql, description.columns, options.owned, &mappings)?;
+            let borrows = columns.iter().any(|column| column.ty.borrows());
+            if let Some(projection) = &mut projection {
+                merge(projection, &columns, &sql)?;
+            } else {
+                projection = Some(Projection {
+                    method: name,
+                    columns,
+                });
+            }
+            MethodResult::Rows {
+                bound: description.row_bound,
+                borrows,
+            }
         } else {
-            projection = Some(Projection {
-                method: name,
-                columns,
-            });
-        }
-        methods.push(method(
-            query,
-            &execution,
-            runtime,
-            description.row_bound,
-            borrows,
-        ));
+            MethodResult::Command
+        };
+        methods.push(method(query, &execution, runtime, result));
     }
 
-    // The attribute parser guarantees at least one method and therefore a projection.
-    let columns = projection.expect("nonempty query list").columns;
+    let columns = projection.map_or_else(Vec::new, |projection| projection.columns);
     let borrows = columns.iter().any(|column| column.ty.borrows());
     let vis = &item.vis;
     let name = &item.ident;
@@ -114,7 +126,7 @@ pub(crate) fn expand(
     let implementor = borrows.then(|| quote!(<'static>));
     let fields = columns.iter().map(|column| {
         let field = &column.field;
-        let ty = column.ty.tokens(&row);
+        let ty = column.ty.tokens(&row, runtime);
         let ty = if column.nullable {
             quote!(::core::option::Option<#ty>)
         } else {
@@ -122,6 +134,13 @@ pub(crate) fn expand(
         };
         quote!(#vis #field: #ty)
     });
+    let decoder = Decoder::new(columns.len(), runtime);
+    let decoded_fields = columns.iter().enumerate().map(|(index, column)| {
+        let name = &column.field;
+        let value = decoder.field(index, column.postgres_type.as_deref());
+        quote!(#name: #value)
+    });
+    let from_row = decoder.implementation(name, borrows, quote!(#name { #(#decoded_fields),* }));
     let serde_name = name.unraw().to_string();
     let serde_fields = options.serde.resolve(
         columns
@@ -139,12 +158,14 @@ pub(crate) fn expand(
                 .omit_null
                 .then(|| quote!(if self.#field.is_some()));
             let bytes = quote!(#runtime::__private::SerializeBytes);
-            let value = match (column.ty, column.nullable) {
-                (RustType::Bytes | RustType::OwnedBytes, true) => {
+            let value = match (&column.ty, column.nullable) {
+                (RustType::Legacy(LegacyType::Bytes | LegacyType::OwnedBytes), true) => {
                     quote!(&self.#field.as_deref().map(#bytes))
                 }
-                (RustType::Bytes, false) => quote!(&#bytes(self.#field)),
-                (RustType::OwnedBytes, false) => quote!(&#bytes(self.#field.as_slice())),
+                (RustType::Legacy(LegacyType::Bytes), false) => quote!(&#bytes(self.#field)),
+                (RustType::Legacy(LegacyType::OwnedBytes), false) => {
+                    quote!(&#bytes(self.#field.as_slice()))
+                }
                 _ => quote!(&self.#field),
             };
             quote!(#output_name #guard => #value)
@@ -152,10 +173,12 @@ pub(crate) fn expand(
 
     Ok(quote! {
         #(#attrs)*
-        #[derive(#runtime::FromRow)]
         #vis struct #name #generics {
             #(#fields,)*
         }
+
+        #(#cfg_attrs)*
+        #from_row
 
         #(#cfg_attrs)*
         #runtime::__rowframe_query_serialize! {
@@ -214,22 +237,50 @@ fn conditional_meta(meta: &Meta) -> Result<Option<TokenStream>> {
     Ok((!nested.is_empty()).then(|| quote!(cfg_attr(#condition, #(#nested),*))))
 }
 
-struct Projection {
+struct Projection<'a> {
     method: String,
-    columns: Vec<Column>,
+    columns: Vec<Column<'a>>,
 }
 
-struct Column {
+struct Column<'a> {
     name: String,
     field: Ident,
-    ty: RustType,
+    ty: RustType<'a>,
+    postgres_type: Option<String>,
     nullable: bool,
 }
 
 struct Execution {
     postgres: TokenStream,
     sqlite: Option<TokenStream>,
-    bindings: TokenStream,
+    bindings: Vec<Binding>,
+}
+
+struct Binding {
+    value: TokenStream,
+    postgres_type: Option<TokenStream>,
+}
+
+impl Binding {
+    fn legacy(value: TokenStream) -> Self {
+        Self {
+            value,
+            postgres_type: None,
+        }
+    }
+
+    fn codec(
+        value: TokenStream,
+        rust: &RustType<'_>,
+        postgres_type: TokenStream,
+        runtime: &TokenStream,
+    ) -> Self {
+        let ty = rust.tokens(&Lifetime::new("'_", Span::mixed_site()), runtime);
+        Self {
+            value: quote!(#runtime::__private::bind_codec::<#ty, _>(&#value)),
+            postgres_type: Some(postgres_type),
+        }
+    }
 }
 
 fn prepare_query(
@@ -237,22 +288,22 @@ fn prepare_query(
     schema: &Schema,
     sql: &LoadedSql<'_>,
     sqlite: Option<&LoadedSql<'_>>,
+    mappings: &Mappings<'_>,
     runtime: &TokenStream,
 ) -> Result<(QueryDescription, Execution)> {
     let Some(named) = named::rewrite(&sql.text).map_err(|error| sql.error(error))? else {
-        let description = describe_positional(query, schema, sql)?;
-        let values = query.params.iter().map(|param| &param.name);
+        let (description, bindings) = describe_positional(query, schema, sql, mappings, runtime)?;
         return Ok((
             description,
             Execution {
                 postgres: sql.query_tokens(),
                 sqlite: sqlite.map(LoadedSql::query_tokens),
-                bindings: quote!(#(&#values),*),
+                bindings,
             },
         ));
     };
 
-    let (description, bindings) = describe_named(query, schema, sql, &named, runtime)?;
+    let (description, bindings) = describe_named(query, schema, sql, &named, mappings, runtime)?;
     let sqlite = if let Some(sqlite) = sqlite {
         let rewritten = named
             .rewrite_sqlite(&sqlite.text)
@@ -275,23 +326,38 @@ fn describe_positional(
     query: &Query,
     schema: &Schema,
     sql: &LoadedSql<'_>,
-) -> Result<QueryDescription> {
+    mappings: &Mappings<'_>,
+    runtime: &TokenStream,
+) -> Result<(QueryDescription, Vec<Binding>)> {
     let mut options = QueryTypeOptions::default();
     let mut params = BTreeSet::new();
+    let mut slots = Vec::with_capacity(query.params.len());
     for (index, param) in query.params.iter().enumerate() {
         insert_name(&mut params, &param.name, "query parameter")?;
-        let ty = postgres_param_type(&param.ty).ok_or_else(|| {
-            Error::new_spanned(
-                &param.ty,
-                "unsupported query parameter type; use bool, i16, i32, i64, f32, f64, text, bytes, or Option<T>",
-            )
-        })?;
-        options
-            .parameter_types
-            .insert(format!("${}", index + 1), ty);
+        let slot = format!("${}", index + 1);
+        let core = postgres_param_type(&param.ty);
+        let legacy = core.is_some();
+        if let Some(core) = core {
+            options.parameter_types.insert(slot.clone(), core);
+        }
+        slots.push((slot, param, legacy));
     }
-    let description = describe_query(schema, &sql.text, &options)
-        .map_err(|error| analysis_error(sql, error, &options))?;
+    let mut description = loop {
+        match describe_query(schema, &sql.text, &options) {
+            Ok(description) => break description,
+            Err(QueryTypeError::UnresolvedParameter { name })
+                if !options.parameter_types.contains_key(&name) =>
+            {
+                let Some((_, param, _)) = slots.iter().find(|(slot, _, _)| slot == &name) else {
+                    return Err(undeclared_parameter(sql, &name, slots.len()));
+                };
+                let ty = positional_codec_hint(&param.ty, mappings)
+                    .ok_or_else(|| unresolved_positional_type(param))?;
+                options.parameter_types.insert(name, ty);
+            }
+            Err(error) => return Err(analysis_error(sql, error, slots.len())),
+        }
+    };
     let used = description
         .parameters
         .iter()
@@ -299,20 +365,74 @@ fn describe_positional(
         .collect::<BTreeSet<_>>();
     if let Some(name) = used
         .iter()
-        .find(|&&name| !options.parameter_types.contains_key(name))
+        .find(|&&name| !slots.iter().any(|(slot, _, _)| slot == name))
     {
         return Err(undeclared_parameter(sql, name, query.params.len()));
     }
-    for (index, param) in query.params.iter().enumerate() {
-        let name = format!("${}", index + 1);
-        if !used.contains(name.as_str()) {
+    let mut bindings = Vec::with_capacity(slots.len());
+    for (slot, param, legacy) in slots {
+        if !used.contains(slot.as_str()) {
             return Err(sql.error(format!(
-                "query parameter `{}` is declared but SQL does not use `{name}`",
+                "query parameter `{}` is declared but SQL does not use `{slot}`",
                 param.name
             )));
         }
+        let argument = &param.name;
+        if legacy {
+            bindings.push(Binding::legacy(quote!(&#argument)));
+            continue;
+        }
+        let inferred = description.parameter_types.get(&slot);
+        let fallback = positional_codec_hint(&param.ty, mappings);
+        let (source, rust) = inferred
+            .into_iter()
+            .chain(fallback.as_ref())
+            .find_map(|source| {
+                RustType::codec(source, mappings)
+                    .ok()
+                    .map(|rust| (source, rust))
+            })
+            .ok_or_else(|| {
+                let Some(source) = fallback.as_ref().or(inferred) else {
+                    return unresolved_positional_type(param);
+                };
+                let reason = RustType::codec(source, mappings)
+                    .err()
+                    .expect("codec resolution failed");
+                Error::new_spanned(
+                    &param.ty,
+                    format!("unsupported query parameter type for PostgreSQL {source:?}; {reason}"),
+                )
+            })?;
+        let postgres_type = parameter_tokens(source, runtime).ok_or_else(|| {
+            Error::new_spanned(
+                &param.ty,
+                format!("cannot bind PostgreSQL parameter type {source:?}"),
+            )
+        })?;
+        options.parameter_types.insert(slot, source.clone());
+        bindings.push(Binding::codec(
+            quote!(#argument),
+            &rust,
+            postgres_type,
+            runtime,
+        ));
     }
-    Ok(description)
+    if bindings
+        .iter()
+        .any(|binding| binding.postgres_type.is_some())
+    {
+        description = describe_query(schema, &sql.text, &options)
+            .map_err(|error| analysis_error(sql, error, query.params.len()))?;
+    }
+    Ok((description, bindings))
+}
+
+fn unresolved_positional_type(param: &crate::input::Param) -> Error {
+    Error::new_spanned(
+        &param.ty,
+        "cannot determine the PostgreSQL type for this query argument; cast the placeholder in SQL or register its codec with `types(...)`",
+    )
 }
 
 fn describe_named(
@@ -320,8 +440,9 @@ fn describe_named(
     schema: &Schema,
     sql: &LoadedSql<'_>,
     named: &NamedSql,
+    mappings: &Mappings<'_>,
     runtime: &TokenStream,
-) -> Result<(QueryDescription, TokenStream)> {
+) -> Result<(QueryDescription, Vec<Binding>)> {
     let Some(param) = query.params.first().filter(|_| query.params.len() == 1) else {
         return Err(Error::new(
             query.name.span(),
@@ -333,22 +454,12 @@ fn describe_named(
     let inferred = describe_query(schema, &named.postgres, &options)
         .map_err(|error| named_analysis_error(sql, named, error))?
         .parameter_types;
-    let mut bindings = TokenStream::new();
+    let mut bindings = Vec::with_capacity(named.names.len());
     for (index, name) in named.names.iter().enumerate() {
         let slot = format!("${}", index + 1);
         let ty = inferred
             .get(&slot)
             .ok_or_else(|| unresolved_named_parameter(sql, named, name))?;
-        let (ty, marker) = named_param_type(ty).ok_or_else(|| {
-            named_error_at_parameter(
-                sql,
-                named,
-                name,
-                format_args!(
-                    "named SQL parameter `:{name}` has unsupported PostgreSQL type {ty:?}. Add an explicit SQL cast to a supported bind type"
-                ),
-            )
-        })?;
         let field = rust_field(name, argument.span()).ok_or_else(|| {
             named_error_at_parameter(
                 sql,
@@ -357,10 +468,27 @@ fn describe_named(
                 format_args!("named SQL parameter `:{name}` is not a valid Rust field name"),
             )
         })?;
+        let result = match RustType::codec(ty, mappings) {
+            Ok(rust) => parameter_tokens(ty, runtime).map(|postgres_type| {
+                (ty.clone(), Binding::codec(quote!(#argument.#field), &rust, postgres_type, runtime))
+            }).ok_or(types::TypeError::Unsupported),
+            Err(types::TypeError::Unsupported) => named_param_type(ty).map(|(ty, marker)| {
+                (ty, Binding::legacy(quote!(#runtime::__private::bind_named::<#runtime::__private::#marker, _>(&#argument.#field))))
+            }).ok_or(types::TypeError::Unsupported),
+            Err(reason) => Err(reason),
+        };
+        let (ty, binding) = result.map_err(|reason| {
+            named_error_at_parameter(
+                sql,
+                named,
+                name,
+                format_args!(
+                    "named SQL parameter `:{name}` has unsupported PostgreSQL type {ty:?}; {reason}"
+                ),
+            )
+        })?;
         options.parameter_types.insert(slot, ty);
-        bindings.extend(quote!(
-            #runtime::__private::bind_named::<#runtime::__private::#marker, _>(&#argument.#field),
-        ));
+        bindings.push(binding);
     }
     // PostgreSQL receives rowframe's wire types in the Parse message. Use those
     // exact types for result inference and the proof of the row bound.
@@ -369,12 +497,13 @@ fn describe_named(
     Ok((description, bindings))
 }
 
-fn describe_columns(
+fn describe_columns<'a>(
     query: &Query,
     sql: &LoadedSql<'_>,
     description: Vec<DescribedColumn>,
     owned: bool,
-) -> Result<Vec<Column>> {
+    mappings: &Mappings<'a>,
+) -> Result<Vec<Column<'a>>> {
     if description.is_empty() {
         return Err(sql.error("expected a query that returns columns"));
     }
@@ -395,17 +524,17 @@ fn describe_columns(
                 column.name
             )));
         }
-        let ty = RustType::from_column(&column.column_type, owned).ok_or_else(|| {
+        let ty = RustType::output(&column.column_type, owned, mappings).map_err(|reason| {
             sql.error(format!(
-                "result column {position} ({:?}) has unsupported PostgreSQL type {:?}; cast it to a type supported by rowframe-query (for example text)",
-                column.name, column.column_type
+                "result column {position} ({:?}) has unsupported PostgreSQL type {:?}; {reason}", column.name, column.column_type
             ))
         })?;
-        Ok(Column {name: column.name, field, ty, nullable: column.nullable })
+        let postgres_type = ty.metadata(&column.column_type);
+        Ok(Column {name: column.name, field, ty, postgres_type, nullable: column.nullable })
     }).collect()
 }
 
-fn analysis_error(sql: &LoadedSql<'_>, error: QueryTypeError, options: &QueryTypeOptions) -> Error {
+fn analysis_error(sql: &LoadedSql<'_>, error: QueryTypeError, count: usize) -> Error {
     match &error {
         QueryTypeError::MissingColumnAlias {
             span: Some(span), ..
@@ -413,11 +542,7 @@ fn analysis_error(sql: &LoadedSql<'_>, error: QueryTypeError, options: &QueryTyp
             "{error} at SQL line {}, column {}",
             span.start_line, span.start_column
         )),
-        QueryTypeError::UnresolvedParameter { name }
-            if !options.parameter_types.contains_key(name) =>
-        {
-            undeclared_parameter(sql, name, options.parameter_types.len())
-        }
+        QueryTypeError::UnresolvedParameter { name } => undeclared_parameter(sql, name, count),
         _ => sql.error(error),
     }
 }
@@ -525,7 +650,11 @@ fn rust_field(name: &str, span: Span) -> Option<Ident> {
     Some(ident)
 }
 
-fn merge(projection: &mut Projection, columns: &[Column], sql: &LoadedSql<'_>) -> Result<()> {
+fn merge(
+    projection: &mut Projection<'_>,
+    columns: &[Column<'_>],
+    sql: &LoadedSql<'_>,
+) -> Result<()> {
     let baseline = &mut projection.columns;
     let first_method = &projection.method;
     if baseline.len() != columns.len() {
@@ -548,21 +677,31 @@ fn merge(projection: &mut Projection, columns: &[Column], sql: &LoadedSql<'_>) -
                 column.name, column.ty.name(), expected.ty.name(),
             )));
         }
+        if expected.postgres_type != column.postgres_type {
+            return Err(sql.error(format!(
+                "result column {:?} uses a different PostgreSQL codec type from query {first_method:?}; cast both projections to the same PostgreSQL type",
+                column.name,
+            )));
+        }
         expected.nullable |= column.nullable;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum MethodResult {
+    Rows { bound: RowBound, borrows: bool },
+    Command,
 }
 
 fn method(
     query: &Query,
     execution: &Execution,
     runtime: &TokenStream,
-    row_bound: RowBound,
-    borrows: bool,
+    result: MethodResult,
 ) -> TokenStream {
     let name = &query.name;
     let sql = &execution.postgres;
-    let bindings = &execution.bindings;
     let sqlite = execution.sqlite.as_ref().map_or_else(
         || quote!(::core::option::Option::None),
         |sqlite| quote!(::core::option::Option::Some(#sqlite)),
@@ -581,34 +720,77 @@ fn method(
         connection_name.push('_');
     }
     let connection = Ident::new(&connection_name, Span::mixed_site());
+    let typed = execution
+        .bindings
+        .iter()
+        .any(|binding| binding.postgres_type.is_some());
+    let execute = match (result, typed) {
+        (MethodResult::Rows { .. }, false) => quote!(execute),
+        (MethodResult::Rows { .. }, true) => quote!(execute_with_types),
+        (MethodResult::Command, false) => quote!(execute_command),
+        (MethodResult::Command, true) => quote!(execute_command_with_types),
+    };
+    let invocation = if typed {
+        let bindings = execution.bindings.iter().map(|binding| {
+            let value = &binding.value;
+            if binding.postgres_type.is_some() {
+                quote!(#value)
+            } else {
+                quote!(#value as &(dyn #runtime::rowframe::postgres::ToSql + ::core::marker::Sync))
+            }
+        });
+        let inferred = quote!(#runtime::__private::SqlParameterType::Inferred);
+        let types = execution
+            .bindings
+            .iter()
+            .map(|binding| binding.postgres_type.as_ref().unwrap_or(&inferred));
+        quote!(#runtime::QueryExecutor::#execute(
+            #connection, #sql, #sqlite, [#(#bindings),*], [#(#types),*],
+        ))
+    } else {
+        let bindings = execution.bindings.iter().map(|binding| &binding.value);
+        quote!(#runtime::QueryExecutor::#execute(#connection, #sql, #sqlite, [#(#bindings),*]))
+    };
     let lifetime = Lifetime::new("'__rowframe_conn", Span::mixed_site());
     let executor = Ident::new("__RowframeQueryExecutor", Span::mixed_site());
     let response_type = quote!(#executor::Response<#lifetime>);
-    let (result, convert) = match (row_bound, borrows) {
-        (RowBound::AtMostOne, true) => (
-            quote!(::core::option::Option<#runtime::rowframe::SingleRow<#response_type, Self>>),
-            quote!(response.into_single_row()),
+    let (output, body) = match result {
+        MethodResult::Command => (
+            quote!(#runtime::rowframe::postgres::ExecuteResult),
+            quote!(#invocation.await),
         ),
-        (RowBound::AtMostOne, false) => (
-            quote!(::core::option::Option<Self>),
-            quote!(response.into_optional()),
-        ),
-        _ => (
-            quote!(#runtime::rowframe::TypedResponse<#response_type, Self>),
-            quote!(::core::result::Result::Ok(response)),
-        ),
+        MethodResult::Rows { bound, borrows } => {
+            let (output, convert) = match (bound, borrows) {
+                (RowBound::AtMostOne, true) => (
+                    quote!(::core::option::Option<#runtime::rowframe::SingleRow<#response_type, Self>>),
+                    quote!(response.into_single_row()),
+                ),
+                (RowBound::AtMostOne, false) => (
+                    quote!(::core::option::Option<Self>),
+                    quote!(response.into_optional()),
+                ),
+                _ => (
+                    quote!(#runtime::rowframe::TypedResponse<#response_type, Self>),
+                    quote!(::core::result::Result::Ok(response)),
+                ),
+            };
+            (
+                output,
+                quote! {
+                    let response = #invocation.await?;
+                    let response = #runtime::rowframe::TypedResponse::<_, Self>::new(response);
+                    #convert
+                },
+            )
+        }
     };
 
     quote! {
         pub async fn #name<#lifetime, #executor: #runtime::QueryExecutor>(
             #connection: &#lifetime mut #executor,
             #(#args),*
-        ) -> ::core::result::Result<#result, #runtime::rowframe::Error> {
-            let response = #runtime::QueryExecutor::execute(
-                #connection, #sql, #sqlite, [#bindings],
-            ).await?;
-            let response = #runtime::rowframe::TypedResponse::<_, Self>::new(response);
-            #convert
+        ) -> ::core::result::Result<#output, #runtime::rowframe::Error> {
+            #body
         }
     }
 }

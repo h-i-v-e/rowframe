@@ -30,6 +30,7 @@ serde_json = {{ version = "1", optional = true }}
 [features]
 json-output = ["rf/serde", "dep:serde_json"]
 probe-json = ["dep:serde_json"]
+chrono-codec = ["rf/chrono"]
 "#,
             env!("CARGO_MANIFEST_DIR"),
         ),
@@ -66,6 +67,9 @@ probe-json = ["dep:serde_json"]
     );
 
     check_serde_option_diagnostics(root, &consumer);
+    check_codec_feature(root, &schema, &consumer);
+    check_catalog_snapshot(root, &consumer);
+    fs::write(&schema, SCHEMA).unwrap();
     fs::write(&consumer, CONSUMER).unwrap();
 
     fs::write(&named_by_id, NAMED_BY_ID.replace(":id", ":unknown")).unwrap();
@@ -138,6 +142,113 @@ probe-json = ["dep:serde_json"]
             && diagnostic.contains("mismatched types")
             && diagnostic.contains("TypedResponse"),
         "expected the lookup to lose its optional result after removing the key: {diagnostic}"
+    );
+}
+
+fn check_catalog_snapshot(root: &Path, consumer: &Path) {
+    let catalog_path = root.join("db/schema.json");
+    let catalog = r#"{
+        "version": 1,
+        "namespaces": ["public"],
+        "types": [],
+        "relations": [{
+            "schema": "public",
+            "name": "item",
+            "kind": "table",
+            "columns": [{
+                "name": "id",
+                "nullable": false,
+                "type": {"kind": "builtin", "name": "int8", "spelling": "bigint", "array": false}
+            }],
+            "keys": [{"name": "item_pkey", "kind": "primary_key", "columns": ["id"]}]
+        }]
+    }"#;
+    let source = r#"
+#[rf::query_row(
+    catalog = "db/schema.json",
+    queries(
+        delete(id: i64) = "DELETE FROM item WHERE id = $1",
+        by_id(id: i64) = "SELECT id FROM item WHERE id = $1",
+    ),
+)]
+pub struct Item;
+
+pub async fn query(db: &mut impl rf::QueryExecutor) -> Result<Option<Item>, rf::Error> {
+    let _: rf::rowframe::postgres::ExecuteResult = Item::delete(db, 1).await?;
+    Item::by_id(db, 2).await
+}
+"#;
+    fs::write(&catalog_path, catalog).unwrap();
+    fs::write(consumer, source).unwrap();
+    let valid = check(root, &[]);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    fs::write(
+        &catalog_path,
+        catalog.replace(
+            r#"[{"name": "item_pkey", "kind": "primary_key", "columns": ["id"]}]"#,
+            "[]",
+        ),
+    )
+    .unwrap();
+    let changed = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&changed.stderr);
+    assert!(
+        !changed.status.success()
+            && diagnostic.contains("mismatched types")
+            && diagnostic.contains("TypedResponse"),
+        "expected the edited catalog key to change the return type: {diagnostic}"
+    );
+
+    fs::write(
+        consumer,
+        source.replacen("catalog =", "schema = \"db/schema.sql\", catalog =", 1),
+    )
+    .unwrap();
+    let conflict = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        !conflict.status.success()
+            && diagnostic.contains("`catalog` and `schema` are mutually exclusive"),
+        "expected an error for two schema inputs: {diagnostic}"
+    );
+}
+
+fn check_codec_feature(root: &Path, schema: &Path, consumer: &Path) {
+    fs::write(
+        schema,
+        "CREATE TABLE date_sample (id BIGINT PRIMARY KEY, booked_on DATE NOT NULL);",
+    )
+    .unwrap();
+    let projection = r#"
+#[rf::query_row(queries(by_id(id: i64) = "SELECT booked_on FROM date_sample WHERE id = $1"))]
+pub struct BookingDate;
+"#;
+    fs::write(consumer, projection).unwrap();
+
+    let disabled = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&disabled.stderr);
+    assert!(
+        !disabled.status.success() && diagnostic.contains("chrono"),
+        "expected a feature diagnostic for a DATE field: {diagnostic}"
+    );
+
+    fs::write(
+        consumer,
+        format!(
+            "{projection}\npub fn extract(row: BookingDate) -> rf::rowframe::codec::NaiveDate {{ row.booked_on }}"
+        ),
+    )
+    .unwrap();
+    let enabled = check(root, &["--features", "chrono-codec,json-output"]);
+    assert!(
+        enabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled.stderr)
     );
 }
 

@@ -7,11 +7,19 @@ description = "Compile-time SQL projections and row decoders for rowframe-query"
 [lib]
 proc-macro = true
 
+[features]
+uuid = []
+chrono = []
+decimal = []
+json = []
+postgres-array = []
+postgres-interval = []
+
 [dependencies]
 proc-macro-crate = "3"
 proc-macro2 = "1"
 quote = "1"
-schema_conform = { path = "../../schema_conform", default-features = false, features = ["postgres", "query-analysis"] }
+schema_conform = { path = "../../schema_conform", default-features = false, features = ["postgres", "postgres-catalog", "query-analysis"] }
 sqlparser = "0.64"
-syn = { version = "2", features = ["full"] }
+syn = { version = "2", features = ["extra-traits", "full", "visit-mut"] }
 unicode-normalization = "0.1"

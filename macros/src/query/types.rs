@@ -1,10 +1,23 @@
+use std::{borrow::Cow, collections::BTreeMap, fmt};
+
 use proc_macro2::{Ident, Span, TokenStream};
-use quote::quote;
-use schema_conform::schema::{ColumnType, IntegerWidth};
-use syn::{GenericArgument, Lifetime, PathArguments, PathSegment, Type, TypePath};
+use quote::{ToTokens, quote};
+use schema_conform::{
+    Schema,
+    schema::{ColumnType, IntegerWidth},
+};
+use sqlparser::{
+    ast::ObjectNamePart, dialect::PostgreSqlDialect, parser::Parser, tokenizer::Token,
+};
+use syn::{
+    Error, GenericArgument, Lifetime, PathArguments, PathSegment, Result, Type, TypePath,
+    visit_mut::VisitMut,
+};
+
+use crate::input::TypeMapping;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum RustType {
+pub(super) enum LegacyType {
     I16,
     I32,
     I64,
@@ -18,8 +31,8 @@ pub(super) enum RustType {
     Uuid,
 }
 
-impl RustType {
-    pub(super) fn from_column(ty: &ColumnType, owned: bool) -> Option<Self> {
+impl LegacyType {
+    fn from_column(ty: &ColumnType, owned: bool) -> Option<Self> {
         Some(match ty {
             ColumnType::Integer(IntegerWidth::Small) => Self::I16,
             ColumnType::Integer(IntegerWidth::Regular) => Self::I32,
@@ -80,6 +93,395 @@ impl RustType {
     }
 }
 
+pub(super) struct Mappings<'a>(BTreeMap<String, Mapping<'a>>);
+
+struct Mapping<'a> {
+    rust: &'a Type,
+    external: bool,
+}
+
+impl<'a> Mappings<'a> {
+    pub(super) fn new(mappings: impl IntoIterator<Item = &'a TypeMapping>) -> Result<Self> {
+        let mut types = BTreeMap::new();
+        for mapping in mappings {
+            let raw = mapping.sql.value();
+            let (name, external) = match ColumnType::parse_postgres_builtin(&raw) {
+                Some(ty) => (postgres_name(&ty).into_owned(), false),
+                None => {
+                    let name = Schema::canonical_postgres_custom_type_name(&raw)
+                        .map_err(|error| Error::new(mapping.sql.span(), error))?;
+                    let external = !name.starts_with("pg_catalog.");
+                    (name, external)
+                }
+            };
+            let codec = Mapping {
+                rust: &mapping.rust,
+                external,
+            };
+            if types.insert(name, codec).is_some() {
+                return Err(Error::new(
+                    mapping.sql.span(),
+                    "duplicate PostgreSQL type in `types(...)`",
+                ));
+            }
+        }
+        Ok(Self(types))
+    }
+
+    pub(super) fn external(&self) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter_map(|(name, mapping)| mapping.external.then_some(name.as_str()))
+            .collect()
+    }
+
+    fn get(&self, ty: &ColumnType) -> Option<&'a Type> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let name = postgres_name(ty);
+        self.0
+            .get(name.as_ref())
+            .or_else(|| {
+                // Query expressions can use PostgreSQL-specific catalog types such as `name`.
+                if matches!(ty, ColumnType::PostgresSpecific(_)) && !name.contains('.') {
+                    self.0.get(&format!("pg_catalog.{name}"))
+                } else {
+                    None
+                }
+            })
+            .map(|mapping| mapping.rust)
+    }
+
+    fn hint(&self, rust: &Type) -> Option<ColumnType> {
+        let rust = unwrapped_type(rust);
+        let mut matching = self
+            .0
+            .iter()
+            .filter(|(_, mapping)| unwrapped_type(mapping.rust) == rust);
+        let (name, _) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        Some(
+            ColumnType::parse_postgres_builtin(name)
+                .unwrap_or_else(|| ColumnType::PostgresSpecific(name.clone())),
+        )
+    }
+}
+
+#[derive(Eq, PartialEq)]
+pub(super) enum RustType<'a> {
+    Legacy(LegacyType),
+    Native(Native),
+    Array(Box<RustType<'a>>),
+    Mapped(&'a Type),
+}
+
+impl<'a> RustType<'a> {
+    pub(super) fn output(
+        ty: &ColumnType,
+        owned: bool,
+        mappings: &Mappings<'a>,
+    ) -> std::result::Result<Self, TypeError> {
+        if let Some(mapped) = mappings.get(ty) {
+            return Ok(Self::Mapped(mapped));
+        }
+        if let Some(legacy) = LegacyType::from_column(ty, owned) {
+            return Ok(Self::Legacy(legacy));
+        }
+        Self::codec(ty, mappings)
+    }
+
+    pub(super) fn codec(
+        ty: &ColumnType,
+        mappings: &Mappings<'a>,
+    ) -> std::result::Result<Self, TypeError> {
+        if let Some(mapped) = mappings.get(ty) {
+            return Ok(Self::Mapped(mapped));
+        }
+        if matches!(ty, ColumnType::Uuid) {
+            return Ok(Self::Legacy(LegacyType::Uuid));
+        }
+        if let ColumnType::Array(element) = ty {
+            if !cfg!(feature = "postgres-array") {
+                return Err(TypeError::Feature("postgres-array"));
+            }
+            if builtin(element).is_none() && mappings.get(element).is_none() {
+                return Err(TypeError::Unsupported);
+            }
+            let element = Self::output(element, true, mappings)?;
+            return Ok(Self::Array(Box::new(element)));
+        }
+        Native::from_column(ty).map(Self::Native)
+    }
+
+    pub(super) fn metadata(&self, source: &ColumnType) -> Option<String> {
+        matches!(
+            self,
+            Self::Mapped(_) | Self::Array(_) | Self::Native(Native::JsonValue)
+        )
+        .then(|| postgres_name(source).into_owned())
+    }
+
+    pub(super) fn name(&self) -> String {
+        match self {
+            Self::Legacy(ty) => ty.name().into(),
+            Self::Native(ty) => ty.name().into(),
+            Self::Array(element) => format!("PgArray<Option<{}>>", element.name()),
+            Self::Mapped(ty) => ty.to_token_stream().to_string(),
+        }
+    }
+
+    pub(super) fn borrows(&self) -> bool {
+        match self {
+            Self::Legacy(ty) => ty.borrows(),
+            Self::Mapped(ty) => mapped_type(ty, &Lifetime::new("'_", Span::mixed_site())).1,
+            Self::Array(element) => element.borrows(),
+            Self::Native(_) => false,
+        }
+    }
+
+    pub(super) fn tokens(&self, row: &Lifetime, runtime: &TokenStream) -> TokenStream {
+        match self {
+            Self::Legacy(ty) => ty.tokens(row),
+            Self::Native(ty) => ty.tokens(runtime),
+            Self::Mapped(ty) => mapped_type(ty, row).0.into_token_stream(),
+            Self::Array(element) => {
+                let element = element.tokens(row, runtime);
+                quote!(#runtime::rowframe::postgres::PgArray<::core::option::Option<#element>>)
+            }
+        }
+    }
+}
+
+fn mapped_type(ty: &Type, row: &Lifetime) -> (Type, bool) {
+    struct RowLifetime<'a> {
+        row: &'a Lifetime,
+        borrows: bool,
+    }
+
+    impl VisitMut for RowLifetime<'_> {
+        fn visit_lifetime_mut(&mut self, lifetime: &mut Lifetime) {
+            if lifetime.ident == "row" || lifetime.ident == "_" {
+                self.borrows = true;
+                *lifetime = self.row.clone();
+            }
+        }
+
+        fn visit_type_reference_mut(&mut self, reference: &mut syn::TypeReference) {
+            if reference.lifetime.is_none() {
+                self.borrows = true;
+                reference.lifetime = Some(self.row.clone());
+            }
+            syn::visit_mut::visit_type_reference_mut(self, reference);
+        }
+    }
+
+    let mut ty = ty.clone();
+    let mut lifetimes = RowLifetime {
+        row,
+        borrows: false,
+    };
+    lifetimes.visit_type_mut(&mut ty);
+    (ty, lifetimes.borrows)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Native {
+    NaiveDate,
+    NaiveTime,
+    NaiveDateTime,
+    DateTime,
+    Decimal,
+    JsonValue,
+    PgInterval,
+}
+
+impl Native {
+    fn from_column(ty: &ColumnType) -> std::result::Result<Self, TypeError> {
+        let (codec, feature, enabled) = match ty {
+            ColumnType::Date => (Self::NaiveDate, "chrono", cfg!(feature = "chrono")),
+            ColumnType::Time {
+                with_time_zone: false,
+                ..
+            } => (Self::NaiveTime, "chrono", cfg!(feature = "chrono")),
+            ColumnType::Timestamp { with_time_zone, .. } => (
+                if *with_time_zone {
+                    Self::DateTime
+                } else {
+                    Self::NaiveDateTime
+                },
+                "chrono",
+                cfg!(feature = "chrono"),
+            ),
+            ColumnType::Decimal { .. } => (Self::Decimal, "decimal", cfg!(feature = "decimal")),
+            ColumnType::Json { .. } => (Self::JsonValue, "json", cfg!(feature = "json")),
+            ColumnType::PostgresSpecific(name) if name == "interval" => (
+                Self::PgInterval,
+                "postgres-interval",
+                cfg!(feature = "postgres-interval"),
+            ),
+            _ => return Err(TypeError::Unsupported),
+        };
+        if enabled {
+            Ok(codec)
+        } else {
+            Err(TypeError::Feature(feature))
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::NaiveDate => "NaiveDate",
+            Self::NaiveTime => "NaiveTime",
+            Self::NaiveDateTime => "NaiveDateTime",
+            Self::DateTime => "DateTime<Utc>",
+            Self::Decimal => "Decimal",
+            Self::JsonValue => "JsonValue",
+            Self::PgInterval => "PgInterval",
+        }
+    }
+
+    fn tokens(self, runtime: &TokenStream) -> TokenStream {
+        let codec = quote!(#runtime::rowframe::codec);
+        if self == Self::DateTime {
+            return quote!(#codec::DateTime<#codec::Utc>);
+        }
+        if self == Self::PgInterval {
+            return quote!(#runtime::rowframe::postgres::PgInterval);
+        }
+        let ty = Ident::new(self.name(), Span::mixed_site());
+        quote!(#codec::#ty)
+    }
+}
+
+pub(super) enum TypeError {
+    Unsupported,
+    Feature(&'static str),
+}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => {
+                f.write_str("add a codec with `types(...)` or cast it to a supported SQL type")
+            }
+            Self::Feature(feature) => write!(
+                f,
+                "enable the rowframe-query `{feature}` feature or add a codec with `types(...)`"
+            ),
+        }
+    }
+}
+
+fn builtin(ty: &ColumnType) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match ty {
+        ColumnType::Integer(IntegerWidth::Small) => ("smallint", "SmallInt", "SmallIntArray"),
+        ColumnType::Integer(IntegerWidth::Regular) => ("integer", "Integer", "IntegerArray"),
+        ColumnType::Integer(IntegerWidth::Big) => ("bigint", "BigInt", "BigIntArray"),
+        ColumnType::Boolean => ("boolean", "Boolean", "BooleanArray"),
+        ColumnType::Real => ("real", "Real", "RealArray"),
+        ColumnType::Double => (
+            "double precision",
+            "DoublePrecision",
+            "DoublePrecisionArray",
+        ),
+        ColumnType::Decimal { .. } => ("numeric", "Numeric", "NumericArray"),
+        ColumnType::Text => ("text", "Text", "TextArray"),
+        ColumnType::Character(_) => ("character", "BpChar", "BpCharArray"),
+        ColumnType::Varchar(_) => ("character varying", "VarChar", "VarCharArray"),
+        ColumnType::Bytes => ("bytea", "Bytea", "ByteaArray"),
+        ColumnType::Date => ("date", "Date", "DateArray"),
+        ColumnType::Time {
+            with_time_zone: false,
+            ..
+        } => ("time without time zone", "Time", "TimeArray"),
+        ColumnType::Time {
+            with_time_zone: true,
+            ..
+        } => ("time with time zone", "TimeTz", "TimeTzArray"),
+        ColumnType::Timestamp {
+            with_time_zone: false,
+            ..
+        } => ("timestamp without time zone", "Timestamp", "TimestampArray"),
+        ColumnType::Timestamp {
+            with_time_zone: true,
+            ..
+        } => (
+            "timestamp with time zone",
+            "TimestampTz",
+            "TimestampTzArray",
+        ),
+        ColumnType::Uuid => ("uuid", "Uuid", "UuidArray"),
+        ColumnType::Json { binary: false } => ("json", "Json", "JsonArray"),
+        ColumnType::Json { binary: true } => ("jsonb", "Jsonb", "JsonbArray"),
+        ColumnType::PostgresSpecific(name) if name == "interval" => {
+            ("interval", "Interval", "IntervalArray")
+        }
+        _ => return None,
+    })
+}
+
+fn postgres_name(ty: &ColumnType) -> Cow<'_, str> {
+    match ty {
+        ColumnType::PostgresSpecific(name) if name.starts_with("bit(") => Cow::Borrowed("bit"),
+        ColumnType::PostgresSpecific(name) if name.starts_with("bit varying(") => {
+            Cow::Borrowed("bit varying")
+        }
+        ColumnType::PostgresSpecific(name) => Cow::Borrowed(name),
+        ColumnType::Array(element) => Cow::Owned(format!("{}[]", postgres_name(element))),
+        builtin_type => Cow::Borrowed(builtin(builtin_type).expect("known PostgreSQL type").0),
+    }
+}
+
+pub(super) fn parameter_tokens(ty: &ColumnType, runtime: &TokenStream) -> Option<TokenStream> {
+    let kind = quote!(#runtime::__private::SqlParameterType);
+    let (element, is_array) = match ty {
+        ColumnType::Array(element) => (element.as_ref(), true),
+        ty => (ty, false),
+    };
+    if let Some((_, scalar, array)) = builtin(element) {
+        let constant = Ident::new(if is_array { array } else { scalar }, Span::mixed_site());
+        return Some(quote!(#kind::Builtin(#runtime::rowframe::postgres::types::#constant)));
+    }
+    if !matches!(element, ColumnType::PostgresSpecific(_)) {
+        return None;
+    }
+    let sql_name = postgres_name(element);
+    let catalog_name = match sql_name.as_ref() {
+        "bit varying" => "varbit",
+        "character" => "bpchar",
+        name => name,
+    };
+    let (schema, name) = postgres_namespace(catalog_name)?;
+    let variant = if is_array {
+        if !cfg!(feature = "postgres-array") {
+            return None;
+        }
+        quote!(NamedArray)
+    } else {
+        quote!(Named)
+    };
+    Some(quote!(#kind::#variant { schema: #schema, name: #name }))
+}
+
+fn postgres_namespace(name: &str) -> Option<(String, String)> {
+    let mut parser = Parser::new(&PostgreSqlDialect {}).try_with_sql(name).ok()?;
+    let parsed = parser.parse_object_name(false).ok()?;
+    if parser.peek_token().token != Token::EOF {
+        return None;
+    }
+    match parsed.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Some(("pg_catalog".into(), name.value.clone())),
+        [
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(name),
+        ] => Some((schema.value.clone(), name.value.clone())),
+        _ => None,
+    }
+}
+
 pub(super) fn postgres_param_type(ty: &Type) -> Option<ColumnType> {
     match ty {
         Type::Path(path) => postgres_path_type(path),
@@ -92,6 +494,56 @@ pub(super) fn postgres_param_type(ty: &Type) -> Option<ColumnType> {
         Type::Paren(paren) => postgres_param_type(&paren.elem),
         Type::Group(group) => postgres_param_type(&group.elem),
         _ => None,
+    }
+}
+
+pub(super) fn positional_codec_hint(ty: &Type, mappings: &Mappings<'_>) -> Option<ColumnType> {
+    if let Some(mapped) = mappings.hint(ty) {
+        return Some(mapped);
+    }
+    let Type::Path(path) = unwrapped_type(ty) else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    let base = match last.ident.to_string().as_str() {
+        "u128" | "Uuid" => "uuid",
+        "NaiveDate" => "date",
+        "NaiveTime" => "time without time zone",
+        "NaiveDateTime" => "timestamp without time zone",
+        "DateTime" => "timestamp with time zone",
+        "Decimal" => "numeric",
+        "JsonValue" | "Value" => "jsonb",
+        "PgInterval" => "interval",
+        "PgArray" => {
+            let element = type_argument(last)?;
+            let ty = postgres_param_type(element)
+                .or_else(|| positional_codec_hint(element, mappings))?;
+            return Some(ColumnType::Array(Box::new(ty)));
+        }
+        _ => return None,
+    };
+    ColumnType::parse_postgres_builtin(base)
+}
+
+fn unwrapped_type(ty: &Type) -> &Type {
+    match ty {
+        Type::Path(path) if standard_path(path, "core", "option") => {
+            let Some(option) = path
+                .path
+                .segments
+                .last()
+                .filter(|segment| segment.ident == "Option")
+            else {
+                return ty;
+            };
+            type_argument(option).map_or(ty, unwrapped_type)
+        }
+        Type::Reference(reference) if reference.mutability.is_none() => {
+            unwrapped_type(&reference.elem)
+        }
+        Type::Paren(paren) => unwrapped_type(&paren.elem),
+        Type::Group(group) => unwrapped_type(&group.elem),
+        _ => ty,
     }
 }
 
@@ -181,4 +633,61 @@ fn type_argument(segment: &PathSegment) -> Option<&Type> {
 
 fn is_byte(ty: &Type) -> bool {
     matches!(ty, Type::Path(path) if primitive(path, "u8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn normalizes_mapping_names_and_resolves_quoted_custom_parameters() {
+        let input: [TypeMapping; 2] = [
+            parse_quote!("UUID" => Uuid),
+            parse_quote!(r#""Sales.Team"."Booking.State""# => BookingState),
+        ];
+        let mappings = Mappings::new(&input).unwrap();
+        assert_eq!(mappings.external(), [r#""Sales.Team"."Booking.State""#]);
+        assert!(mappings.get(&ColumnType::Uuid) == Some(&input[0].rust));
+        let name = mappings.external()[0];
+        assert_eq!(
+            postgres_namespace(name),
+            Some(("Sales.Team".into(), "Booking.State".into())),
+        );
+        let ty = ColumnType::PostgresSpecific(name.to_owned());
+        assert!(mappings.get(&ty) == Some(&input[1].rust));
+    }
+
+    #[test]
+    fn rejects_duplicate_type_aliases() {
+        let input: [TypeMapping; 2] = [
+            parse_quote!("pg_catalog.int4" => PgInt),
+            parse_quote!("INTEGER" => RustInt),
+        ];
+        assert!(Mappings::new(&input).is_err());
+    }
+
+    #[test]
+    fn mapped_types_can_borrow_from_the_row() {
+        let row = parse_quote!('__rowframe_row);
+        for (input, expected, borrows) in [
+            (
+                parse_quote!(Label<'row>),
+                parse_quote!(Label<'__rowframe_row>),
+                true,
+            ),
+            (
+                parse_quote!(&Label),
+                parse_quote!(&'__rowframe_row Label),
+                true,
+            ),
+            (
+                parse_quote!(Label<'static>),
+                parse_quote!(Label<'static>),
+                false,
+            ),
+        ] {
+            assert!(mapped_type(&input, &row) == (expected, borrows));
+        }
+    }
 }

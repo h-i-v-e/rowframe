@@ -1,7 +1,10 @@
-use std::future::Future;
+use std::{array, future::Future};
 
-use rowframe::postgres::{self, AsyncPostgresConnection, PooledPostgresConnection, PooledResponse};
-use rowframe::{Error, Response, RowSource};
+use rowframe::postgres::{
+    self, AsyncPostgresConnection, EncodedParameter, ExecuteResult, ParamType, ParameterBuffer,
+    PooledPostgresConnection, PooledResponse, Transaction, TransactionConnection,
+};
+use rowframe::{Error, FromSql, Response, RowSource};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[doc(hidden)]
@@ -17,6 +20,23 @@ pub trait Parameter: postgres::ToSql + rowframe::sqlite::ToSql + Sync {}
 
 #[cfg(feature = "sqlite-test")]
 impl<T: postgres::ToSql + rowframe::sqlite::ToSql + Sync> Parameter for T {}
+
+/// PostgreSQL type information supplied by the query analyzer for a binding.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SqlParameterType {
+    Inferred,
+    Builtin(ParamType),
+    Named {
+        schema: &'static str,
+        name: &'static str,
+    },
+    #[cfg(feature = "postgres-array")]
+    NamedArray {
+        schema: &'static str,
+        name: &'static str,
+    },
+}
 
 /// Executes a generated query using a backend's native response buffer.
 ///
@@ -39,6 +59,49 @@ pub trait QueryExecutor {
         sqlite_sql: Option<&'static str>,
         params: [&dyn Parameter; N],
     ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send;
+
+    /// Execute with PostgreSQL codec types inferred by the macro.
+    #[doc(hidden)]
+    fn execute_with_types<'conn, const N: usize>(
+        &'conn mut self,
+        _sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        _params: [&(dyn postgres::ToSql + Sync); N],
+        _types: [SqlParameterType; N],
+    ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
+        async {
+            Err(Error::Unsupported(
+                "this query's argument codecs require a PostgreSQL executor",
+            ))
+        }
+    }
+
+    /// Execute a statement without a row projection.
+    #[doc(hidden)]
+    fn execute_command<const N: usize>(
+        &mut self,
+        _sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        _params: [&dyn Parameter; N],
+    ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
+        std::future::ready(Err(Error::Unsupported(
+            "this executor does not provide command results",
+        )))
+    }
+
+    /// Execute a command using PostgreSQL-specific parameter types.
+    #[doc(hidden)]
+    fn execute_command_with_types<const N: usize>(
+        &mut self,
+        _sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        _params: [&(dyn postgres::ToSql + Sync); N],
+        _types: [SqlParameterType; N],
+    ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
+        std::future::ready(Err(Error::Unsupported(
+            "this command's argument codecs require a PostgreSQL executor",
+        )))
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresConnection<'_, S> {
@@ -55,6 +118,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     ) -> Result<Self::Response<'conn>, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
         self.query(sql, &params).await
+    }
+
+    async fn execute_with_types<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+    ) -> Result<Self::Response<'conn>, Error> {
+        let types = resolve_types(self, types).await?;
+        let params = resolved_parameters(params, types);
+        self.query(sql, &parameter_refs(&params)).await
+    }
+
+    async fn execute_command<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        params: [&dyn Parameter; N],
+    ) -> Result<ExecuteResult, Error> {
+        let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
+        self.execute(sql, &params).await
+    }
+
+    async fn execute_command_with_types<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+    ) -> Result<ExecuteResult, Error> {
+        let types = resolve_types(self, types).await?;
+        let params = resolved_parameters(params, types);
+        self.execute(sql, &parameter_refs(&params)).await
     }
 }
 
@@ -73,6 +170,216 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
         self.query(sql, &params).await?.take_buffer()
     }
+
+    async fn execute_with_types<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+    ) -> Result<Self::Response<'conn>, Error> {
+        let types = resolve_types(self, types).await?;
+        let params = resolved_parameters(params, types);
+        self.query(sql, &parameter_refs(&params))
+            .await?
+            .take_buffer()
+    }
+
+    async fn execute_command<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        params: [&dyn Parameter; N],
+    ) -> Result<ExecuteResult, Error> {
+        let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
+        self.execute(sql, &params).await
+    }
+
+    async fn execute_command_with_types<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        _sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+    ) -> Result<ExecuteResult, Error> {
+        let types = resolve_types(self, types).await?;
+        let params = resolved_parameters(params, types);
+        self.execute(sql, &parameter_refs(&params)).await
+    }
+}
+
+impl<C: TransactionConnection + QueryExecutor> QueryExecutor for Transaction<'_, C> {
+    type Response<'conn>
+        = C::Response<'conn>
+    where
+        Self: 'conn;
+
+    fn execute<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        sqlite_sql: Option<&'static str>,
+        params: [&dyn Parameter; N],
+    ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
+        QueryExecutor::execute(self.connection_mut(), sql, sqlite_sql, params)
+    }
+
+    fn execute_with_types<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+    ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
+        self.connection_mut()
+            .execute_with_types(sql, sqlite_sql, params, types)
+    }
+
+    fn execute_command<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        sqlite_sql: Option<&'static str>,
+        params: [&dyn Parameter; N],
+    ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
+        self.connection_mut()
+            .execute_command(sql, sqlite_sql, params)
+    }
+
+    fn execute_command_with_types<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+    ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
+        self.connection_mut()
+            .execute_command_with_types(sql, sqlite_sql, params, types)
+    }
+}
+
+async fn resolve_types<const N: usize>(
+    executor: &mut (impl QueryExecutor + Send),
+    types: [SqlParameterType; N],
+) -> Result<[ResolvedType; N], Error> {
+    let inferred = ResolvedType::Scalar(ParamType::Infer);
+    let mut resolved = [inferred; N];
+    for (index, requested) in types.iter().enumerate() {
+        let (schema, name) = match *requested {
+            SqlParameterType::Inferred => continue,
+            SqlParameterType::Builtin(ty) => {
+                resolved[index] = ResolvedType::Scalar(ty);
+                continue;
+            }
+            SqlParameterType::Named { schema, name } => (schema, name),
+            #[cfg(feature = "postgres-array")]
+            SqlParameterType::NamedArray { schema, name } => (schema, name),
+        };
+        if resolved[index] != inferred {
+            continue;
+        }
+
+        let found = resolve_named_type(executor, schema, name).await?;
+        let scalar = SqlParameterType::Named { schema, name };
+        #[cfg(feature = "postgres-array")]
+        let array = SqlParameterType::NamedArray { schema, name };
+        // One lookup supplies every slot that uses this type or its array.
+        for (requested, slot) in types[index..].iter().zip(&mut resolved[index..]) {
+            if *requested == scalar {
+                *slot = ResolvedType::Scalar(found.scalar);
+            }
+            #[cfg(feature = "postgres-array")]
+            if *requested == array {
+                if found.array == ParamType::Infer {
+                    return Err(Error::InvalidInput(
+                        "registered PostgreSQL type has no array type",
+                    ));
+                }
+                *slot = ResolvedType::Array {
+                    array: found.array,
+                    element: found.scalar,
+                };
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+struct NamedType {
+    scalar: ParamType,
+    #[cfg(feature = "postgres-array")]
+    array: ParamType,
+}
+
+async fn resolve_named_type(
+    executor: &mut (impl QueryExecutor + Send),
+    schema: &str,
+    name: &str,
+) -> Result<NamedType, Error> {
+    const LOOKUP: &str = "SELECT t.oid, t.typarray FROM pg_catalog.pg_type AS t \
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace \
+        WHERE n.nspname = $1 AND t.typname = $2";
+    let result = executor.execute(LOOKUP, None, [&schema, &name]).await?;
+    let mut rows = result.rows();
+    let row = rows.next().ok_or(Error::InvalidInput(
+        "registered PostgreSQL type was not found",
+    ))?;
+    if rows.next().is_some() {
+        return Err(Error::TooManyRows);
+    }
+    let mut fields = row.fields();
+    let scalar = fields
+        .next()
+        .ok_or(Error::Protocol("PostgreSQL type lookup returned no OID"))??;
+    #[cfg(feature = "postgres-array")]
+    let array = fields.next().ok_or(Error::Protocol(
+        "PostgreSQL type lookup returned no array OID",
+    ))??;
+    Ok(NamedType {
+        scalar: postgres::types::from_oid(u32::from_sql(scalar)?),
+        #[cfg(feature = "postgres-array")]
+        array: postgres::types::from_oid(u32::from_sql(array)?),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolvedType {
+    Scalar(ParamType),
+    #[cfg(feature = "postgres-array")]
+    Array {
+        array: ParamType,
+        element: ParamType,
+    },
+}
+
+struct ResolvedParameter<'a> {
+    value: &'a (dyn postgres::ToSql + Sync),
+    ty: ResolvedType,
+}
+
+impl postgres::ToSql for ResolvedParameter<'_> {
+    fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
+        match self.ty {
+            ResolvedType::Scalar(ParamType::Infer) => self.value.encode(out),
+            ResolvedType::Scalar(ty) => self.value.encode_for(ty, out),
+            #[cfg(feature = "postgres-array")]
+            ResolvedType::Array { array, element } => out.encode_array(self.value, array, element),
+        }
+    }
+}
+
+fn resolved_parameters<'a, const N: usize>(
+    params: [&'a (dyn postgres::ToSql + Sync); N],
+    types: [ResolvedType; N],
+) -> [ResolvedParameter<'a>; N] {
+    array::from_fn(|index| ResolvedParameter {
+        value: params[index],
+        ty: types[index],
+    })
+}
+
+fn parameter_refs<'a, const N: usize>(
+    params: &'a [ResolvedParameter<'_>; N],
+) -> [&'a (dyn postgres::ToSql + Sync); N] {
+    array::from_fn(|index| &params[index] as &(dyn postgres::ToSql + Sync))
 }
 
 #[cfg(feature = "sqlite-test")]
@@ -95,5 +402,18 @@ impl QueryExecutor for rowframe::sqlite::SqliteConnection<'_> {
             sqlite_sql.unwrap_or(sql),
             &params,
         ))
+    }
+
+    fn execute_command<const N: usize>(
+        &mut self,
+        sql: &'static str,
+        sqlite_sql: Option<&'static str>,
+        params: [&dyn Parameter; N],
+    ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send {
+        let params = params.map(|param| param as &dyn rowframe::sqlite::ToSql);
+        std::future::ready(
+            self.execute(sqlite_sql.unwrap_or(sql), &params)
+                .map(ExecuteResult::from_rows_affected),
+        )
     }
 }

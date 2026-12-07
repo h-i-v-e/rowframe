@@ -13,6 +13,13 @@ postgres-async-tls = ["rowframe/postgres-async-tls"]
 postgres-deadpool = ["rowframe/postgres-deadpool"]
 serde = ["dep:serde", "rowframe/serde"]
 sqlite-test = ["rowframe/sqlite"]
+uuid = ["rowframe/uuid", "rowframe-query-macros/uuid"]
+chrono = ["rowframe/chrono", "rowframe-query-macros/chrono"]
+decimal = ["rowframe/decimal", "rowframe-query-macros/decimal"]
+json = ["rowframe/json", "rowframe-query-macros/json"]
+postgres-array = ["rowframe/postgres-array", "rowframe-query-macros/postgres-array"]
+postgres-interval = ["rowframe/postgres-interval", "rowframe-query-macros/postgres-interval"]
+postgres-postgis = ["rowframe/postgres-postgis"]
 
 [dependencies]
 rowframe = { path = "../rowframe", default-features = false, features = ["postgres-async"] }

@@ -17,6 +17,12 @@ mod query;
 ///
 /// Methods inferred to return at most one row return an optional record or a
 /// borrowing row handle. Use `owned` to generate `String` and `Vec<u8>` fields.
+/// Register a custom PostgreSQL codec with `types("app.state" => State)`. The
+/// mapping applies to projected fields and to named and positional bindings.
+/// Use `State<'row>` for a mapped type that borrows from the result.
+/// Use `catalog = "db/schema.json"` to analyze an imported catalog snapshot.
+/// INSERT, UPDATE, and DELETE without
+/// RETURNING generate methods that return PostgreSQL command metadata.
 #[proc_macro_attribute]
 pub fn query_row(attr: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attr as input::QueryRow);
@@ -27,7 +33,7 @@ pub fn query_row(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Decode a struct in its declared field order using the underlying row fields.
+/// Decode a struct in its declared field order using `rowframe::FromSql`.
 #[proc_macro_derive(FromRow)]
 pub fn from_row(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as DeriveInput);

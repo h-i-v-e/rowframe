@@ -2,7 +2,7 @@
 
 Generate Rust row types and async PostgreSQL methods from SQL and a
 `schema_conform` schema. Queries proven to return at most one row have an
-optional result. Other queries return a `rowframe::TypedResponse` and decode
+optional result. Many-row queries return a `rowframe::TypedResponse` and decode
 rows as you iterate. By default, text and byte fields borrow the response.
 
 ## Declare queries
@@ -46,9 +46,9 @@ A field becomes `Option<T>` if any query can return NULL for it, including
 when analysis leaves nullability unknown.
 
 The built-in result mappings cover PostgreSQL integers, floats, booleans,
-text and character types, `bytea`, and UUIDs (as `u128`). Use a SQL cast for
-other result types. Query arguments support the integer, float, boolean,
-text, and byte types understood by `rowframe`, including `Option<T>`.
+text and character types, `bytea`, and UUIDs (as `u128`). Query arguments
+support the primitive codecs understood by `rowframe`, including `Option<T>`.
+Optional features and explicit type mappings extend this list.
 
 Use `schema = "migrations/schema.sql"` to override the default schema path.
 Relative paths resolve against the declaring crate's manifest directory. Cargo
@@ -56,9 +56,90 @@ tracks the schema and query files.
 The checked SQL and schema are read at compile time. The database used for
 execution should match the declared schema.
 
+Alternatively, use `catalog = "db/query-catalog.json"` to check queries
+against a file written by `schema_conform::postgres::export_query_catalog`.
+Generate the file from a PostgreSQL database after applying its migrations.
+Compilation reads the catalog file offline.
+
 This example generates `Account<'row>` with `id: i64` and
 `email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
 also works on manually declared structs decoded by field order.
+
+## Commands and transactions
+
+`INSERT`, `UPDATE`, and `DELETE` without `RETURNING` generate methods that
+return `ExecuteResult`. Commands can share a declaration with row queries.
+The row queries determine the fields on the generated struct.
+
+```ignore
+#[rowframe_query::query_row(
+    queries(
+        by_id(id: i64) = "SELECT id, email FROM account WHERE id = $1",
+        set_email(id: i64, email: &str) = "UPDATE account SET email = $2 WHERE id = $1",
+    ),
+)]
+pub struct Account;
+
+let mut tx = conn.begin().await?;
+let updated = Account::set_email(&mut tx, 42, "ada@example.test")
+    .await?
+    .rows_affected();
+tx.commit().await?;
+```
+
+For a many-row result, `row_count()` walks the raw rows when called.
+It skips field decoding. Serializing a result still visits each row once
+without a separate count pass.
+
+## SQL codecs
+
+Generated and derived rows use `rowframe::FromSql` to decode fields. Bindings
+use `rowframe::postgres::ToSql`. Built-in codecs for strings and bytes can
+borrow directly from the response and `Option<T>` handles SQL NULL.
+
+| Cargo feature | Additional Rust types |
+| --- | --- |
+| `uuid` | `uuid::Uuid` with an explicit `types("uuid" => Uuid)` mapping |
+| `chrono` | `NaiveDate`, `NaiveTime`, `NaiveDateTime`, and `DateTime<Utc>` |
+| `decimal` | `rust_decimal::Decimal` for PostgreSQL `numeric` |
+| `json` | `serde_json::Value` for `json` and `jsonb`, with optional raw JSON mappings |
+| `postgres-array` | `rowframe::postgres::PgArray<T>` for binary arrays of supported built-in and mapped element types |
+| `postgres-interval` | `rowframe::postgres::PgInterval` for binary `INTERVAL` values with independent months, days, and microseconds |
+| `postgres-postgis` | `rowframe::postgres::GeographyPoint` for `geography(Point, 4326)` |
+
+An inferred array projection uses `PgArray<Option<T>>` because each element
+can be SQL NULL. Bind either `PgArray<T>` or `PgArray<Option<T>>`. Array
+dimensions and lower bounds remain available through the Rust value.
+Use `types("json" => &JsonRawValue)` with `rowframe::codec::JsonRawValue` to
+borrow JSON directly from the result.
+
+Register an application type in `types(...)` to use it for query inputs and
+outputs. Include its PostgreSQL declaration in the schema when the application
+owns the type. The Rust type implements `FromSql` for reads and `ToSql` for
+bindings. With the `serde` feature, a custom projected field also implements
+`serde::Serialize`.
+
+```ignore
+#[rowframe_query::query_row(
+    types("app.booking_state" => BookingState),
+    queries(
+        by_state(filter: &BookingFilter) =
+            "SELECT id, state FROM app.booking WHERE state = :state",
+    ),
+)]
+pub struct Booking;
+```
+
+The macro checks the SQL type against the schema, and Rust checks that the
+argument field uses the mapped codec. PostgreSQL's local OID for a custom
+argument type is resolved by schema and name on the execution connection.
+For custom arrays, map the element type, such as `types("public.role_type" => Role)`.
+The executor resolves both OIDs from that type's catalog entry on the connection
+that runs the query.
+For a PostGIS point, use `types("public.geography" => GeographyPoint)` with the
+schema where PostGIS is installed. A nullable column projects as `Option<GeographyPoint>`.
+Queries that bind PostgreSQL-specific codecs use a PostgreSQL executor.
+Custom decoders used with the manual `FromRow` derive implement `FromSql`.
 
 ## Named parameters from a struct
 
@@ -254,4 +335,5 @@ and user. The test reads `ROWFRAME_QUERY_TEST_PG_PASSWORD` when it is set.
 cargo test --test queries postgres_generated_queries -- --ignored
 cargo test --test named_queries postgres_named_struct_parameters -- --ignored
 cargo test --features serde --test serde postgres_serializes -- --ignored
+cargo test --all-features --test codec -- --ignored
 ```

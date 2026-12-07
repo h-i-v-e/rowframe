@@ -12,6 +12,7 @@ mod serde;
 use serde::SerdeOptions;
 
 mod kw {
+    syn::custom_keyword!(catalog);
     syn::custom_keyword!(dialect);
     syn::custom_keyword!(file);
     syn::custom_keyword!(omit_null);
@@ -20,31 +21,53 @@ mod kw {
     syn::custom_keyword!(rename);
     syn::custom_keyword!(schema);
     syn::custom_keyword!(sqlite_queries);
+    syn::custom_keyword!(types);
 }
 
 pub(crate) struct QueryRow {
-    pub schema: LitStr,
+    pub schema: SchemaSource,
     pub owned: bool,
     pub queries: Punctuated<Query, Token![,]>,
     pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
+    pub types: Punctuated<TypeMapping, Token![,]>,
     pub(crate) serde: SerdeOptions,
+}
+
+pub(crate) enum SchemaSource {
+    Sql(LitStr),
+    Catalog(LitStr),
+}
+
+impl SchemaSource {
+    pub fn load(&self, root: &Path) -> Result<LoadedSql<'_>> {
+        match self {
+            Self::Sql(path) => LoadedSql::file(path, root, "SQL"),
+            Self::Catalog(path) => LoadedSql::file(path, root, "PostgreSQL catalog"),
+        }
+    }
 }
 
 impl Parse for QueryRow {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut schema = None;
+        let mut catalog: Option<LitStr> = None;
         let mut dialect = None;
         let mut owned = None;
         let mut queries = None;
         let mut sqlite_queries = None;
         let mut omit_null = None;
         let mut rename = None;
+        let mut types = None;
         while !input.is_empty() {
             let option = input.lookahead1();
             if option.peek(kw::schema) {
                 let option = input.parse::<kw::schema>()?;
                 input.parse::<Token![=]>()?;
                 set_once(&mut schema, input.parse()?, option.span, "schema")?;
+            } else if option.peek(kw::catalog) {
+                let option = input.parse::<kw::catalog>()?;
+                input.parse::<Token![=]>()?;
+                set_once(&mut catalog, input.parse()?, option.span, "catalog")?;
             } else if option.peek(kw::dialect) {
                 let option = input.parse::<kw::dialect>()?;
                 input.parse::<Token![=]>()?;
@@ -79,6 +102,12 @@ impl Parse for QueryRow {
                 parenthesized!(content in input);
                 let value = content.parse_terminated(SqliteQuery::parse, Token![,])?;
                 set_once(&mut sqlite_queries, value, option.span, "sqlite_queries")?;
+            } else if option.peek(kw::types) {
+                let option = input.parse::<kw::types>()?;
+                let content;
+                parenthesized!(content in input);
+                let value = content.parse_terminated(TypeMapping::parse, Token![,])?;
+                set_once(&mut types, value, option.span, "types")?;
             } else {
                 return Err(option.error());
             }
@@ -90,13 +119,40 @@ impl Parse for QueryRow {
         let queries = queries
             .filter(|queries| !queries.is_empty())
             .ok_or_else(|| input.error("expected at least one query in `queries(...)`"))?;
+        let schema = match (schema, catalog) {
+            (Some(_), Some(catalog)) => {
+                return Err(Error::new(
+                    catalog.span(),
+                    "`catalog` and `schema` are mutually exclusive",
+                ));
+            }
+            (None, Some(catalog)) => SchemaSource::Catalog(catalog),
+            (schema, None) => SchemaSource::Sql(
+                schema.unwrap_or_else(|| LitStr::new("db/schema.sql", Span::call_site())),
+            ),
+        };
         Ok(Self {
-            schema: schema.unwrap_or_else(|| LitStr::new("db/schema.sql", Span::call_site())),
+            schema,
             owned: owned.is_some(),
             queries,
             sqlite_queries: sqlite_queries.unwrap_or_default(),
+            types: types.unwrap_or_default(),
             serde: SerdeOptions { omit_null, rename },
         })
+    }
+}
+
+pub(crate) struct TypeMapping {
+    pub sql: LitStr,
+    pub rust: Type,
+}
+
+impl Parse for TypeMapping {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let sql = input.parse()?;
+        input.parse::<Token![=>]>()?;
+        let rust = input.parse()?;
+        Ok(Self { sql, rust })
     }
 }
 
@@ -197,7 +253,7 @@ impl Sql {
                 include: None,
                 text: origin.value(),
             },
-            Self::File(path) => LoadedSql::file(path, root)?,
+            Self::File(path) => LoadedSql::file(path, root, "SQL")?,
         };
         if sql.text.trim().is_empty() || sql.text.contains('\0') {
             return Err(sql.error("expected nonempty SQL without NUL bytes"));
@@ -207,17 +263,23 @@ impl Sql {
 }
 
 impl<'a> LoadedSql<'a> {
-    pub fn file(origin: &'a LitStr, root: &Path) -> Result<Self> {
+    fn file(origin: &'a LitStr, root: &Path, kind: &str) -> Result<Self> {
         let path = origin.value();
         let full_path = root.join(&path);
         let text = fs::read_to_string(&full_path).map_err(|error| {
             Error::new(
                 origin.span(),
-                format!("could not read SQL file {}: {error}", full_path.display()),
+                format!(
+                    "could not read {kind} file {}: {error}",
+                    full_path.display()
+                ),
             )
         })?;
         let include = full_path.to_str().ok_or_else(|| {
-            Error::new(origin.span(), "the full SQL file path must be valid UTF-8")
+            Error::new(
+                origin.span(),
+                format!("the full {kind} file path must be valid UTF-8"),
+            )
         })?;
         Ok(Self {
             origin,

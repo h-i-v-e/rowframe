@@ -303,6 +303,10 @@ impl<R: RowSource> RowSource for CountedResponse<R> {
         self.row_reads.set(self.row_reads.get() + 1);
         self.inner.rows()
     }
+
+    fn row_count(&self) -> usize {
+        panic!("serialization should stream rows without counting them first");
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
