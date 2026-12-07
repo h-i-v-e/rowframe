@@ -2,7 +2,7 @@
 
 use postgres::{Client, NoTls};
 use schema_conform::{
-    Error, MigrationOptions, QueryTypeOptions, RowBound, Schema, Target,
+    Error, MigrationOptions, QueryTypeError, QueryTypeOptions, RowBound, Schema, Target,
     postgres::{describe_query, export_query_catalog},
     schema::{ColumnType, IntegerWidth},
 };
@@ -62,6 +62,56 @@ fn rejects_unknown_version_and_keys_referencing_unknown_columns() {
     assert!(matches!(
         Schema::from_postgres_catalog(&malformed),
         Err(Error::InvalidSchema(message)) if message.contains("thing_pk")
+    ));
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn exports_information_schema_when_explicitly_selected() {
+    let url = std::env::var("SCHEMA_CONFORM_TEST_DATABASE_URL").unwrap();
+    let mut client = Client::connect(&url, NoTls).unwrap();
+    let options = QueryTypeOptions::default();
+    let snapshot = export_query_catalog(&mut client, &["public"]).unwrap();
+    let schema = Schema::from_postgres_catalog(&snapshot).unwrap();
+    let columns = "SELECT column_name FROM information_schema.columns";
+    assert!(matches!(
+        describe_query(&schema, columns, &options),
+        Err(QueryTypeError::UnknownTable { .. })
+    ));
+    assert!(matches!(
+        export_query_catalog(&mut client, &["pg_catalog"]),
+        Err(Error::InvalidSchema(_))
+    ));
+
+    let snapshot = export_query_catalog(&mut client, &["information_schema"]).unwrap();
+    let schema = Schema::from_postgres_catalog(&snapshot).unwrap();
+    let described = describe_query(&schema, columns, &options).unwrap();
+    assert_eq!(described.row_bound, RowBound::Unknown);
+    assert!(described.columns[0].nullable);
+    assert_eq!(
+        described.columns[0].column_type,
+        ColumnType::PostgresSpecific("information_schema.sql_identifier".into())
+    );
+
+    let query = "SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema::name = current_schema() AND table_name::name = $1
+          AND column_name::name = 'agent_destination'
+    ) AS has_agent_destination";
+    let description = describe_query(&schema, query, &options).unwrap();
+    assert_eq!(description.columns[0].column_type, ColumnType::Boolean);
+    assert_eq!(
+        description.parameter_types["$1"],
+        ColumnType::PostgresSpecific("name".into())
+    );
+    let statement = client.prepare(query).unwrap();
+    assert_eq!(statement.params(), &[postgres::types::Type::NAME]);
+    assert_eq!(statement.columns()[0].type_(), &postgres::types::Type::BOOL);
+
+    let bare_domain = "SELECT column_name FROM information_schema.columns WHERE table_name = $1";
+    assert!(matches!(
+        describe_query(&schema, bare_domain, &options),
+        Err(QueryTypeError::Unsupported { .. })
     ));
 }
 

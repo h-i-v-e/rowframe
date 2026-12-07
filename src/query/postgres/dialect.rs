@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use sqlparser::{
     ast::{Expr, Ident, Statement},
     dialect::PostgreSqlDialect,
+    keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::{Location, Token, Tokenizer},
+    tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace},
 };
 
 use crate::{
@@ -78,15 +79,78 @@ pub(in crate::query) fn parse_with_parameters(
             _ => None,
         })
         .collect();
-    let statements = Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()?;
+    let statements = parse_tokens(&dialect, tokens)?;
     Ok((statements, parameters))
+}
+
+fn parse_tokens(
+    dialect: &PostgreSqlDialect,
+    mut tokens: Vec<TokenWithSpan>,
+) -> Result<Vec<Statement>, ParserError> {
+    let might_use_extra_strength = tokens.iter().enumerate().any(|(index, token)| {
+        is_keyword(token, Keyword::FOR) && extra_lock_keywords(&tokens[index + 1..]).is_some()
+    });
+    if !might_use_extra_strength {
+        return Parser::new(dialect)
+            .with_tokens_with_locations(tokens)
+            .parse_statements();
+    }
+
+    // sqlparser only models FOR UPDATE and FOR SHARE. Retry at its lock
+    // parser's error so FOR in expressions (such as SUBSTRING) is left alone.
+    loop {
+        let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens.clone());
+        let result = parser.parse_statements();
+        if !matches!(&result, Err(ParserError::ParserError(message))
+            if message.starts_with("Expected: one of UPDATE or SHARE, found:"))
+        {
+            return result;
+        }
+        let Some(remaining) = tokens.get_mut(parser.index()..) else {
+            return result;
+        };
+        let Some((first, second)) = extra_lock_keywords(remaining) else {
+            return result;
+        };
+        // Keep original source locations. The lock strength does not affect
+        // result columns, parameter types or the row bound.
+        remaining[first].token = Token::Whitespace(Whitespace::Space);
+        if let Some(second) = second {
+            remaining[second].token = Token::Whitespace(Whitespace::Space);
+        }
+    }
+}
+
+fn extra_lock_keywords(tokens: &[TokenWithSpan]) -> Option<(usize, Option<usize>)> {
+    let mut words = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| !matches!(token.token, Token::Whitespace(_)));
+    let (first_index, first) = words.next()?;
+    let (second_index, second) = words.next()?;
+    if is_keyword(first, Keyword::KEY) && is_keyword(second, Keyword::SHARE) {
+        return Some((first_index, None));
+    }
+    if is_keyword(first, Keyword::NO) && is_keyword(second, Keyword::KEY) {
+        let (_, third) = words.next()?;
+        if is_keyword(third, Keyword::UPDATE) {
+            return Some((first_index, Some(second_index)));
+        }
+    }
+    None
+}
+
+fn is_keyword(token: &TokenWithSpan, keyword: Keyword) -> bool {
+    matches!(&token.token, Token::Word(word) if word.keyword == keyword)
 }
 
 impl QueryDialect for Postgres<'_> {
     fn parse(&self, sql: &str) -> Result<Vec<Statement>, ParserError> {
-        Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        let dialect = PostgreSqlDialect {};
+        parse_tokens(
+            &dialect,
+            Tokenizer::new(&dialect, sql).tokenize_with_location()?,
+        )
     }
 
     fn relation(

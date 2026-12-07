@@ -138,6 +138,8 @@ println!("{:?}", query.row_bound);
 
 The snapshot includes tables, partitioned tables, views, materialized views, column types and nullability, and enum labels. It keeps extension and user-defined types by qualified name. View columns are nullable for analysis. Row-bound inference uses immediately enforced primary and unique keys with simple columns and compatible equality semantics. Partial and expression indexes and keys on legacy inheritance parents are excluded from those proofs. Snapshot schemas can only be used for analysis.
 
+Include `information_schema` in the namespace list to analyze queries against its views. The snapshot preserves domain types such as `information_schema.sql_identifier`. Use explicit casts to the base type, such as `table_schema::name`, when comparing these columns in analyzed queries.
+
 ### PostgreSQL target
 
 ```rust,no_run

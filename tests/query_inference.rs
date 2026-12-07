@@ -425,6 +425,60 @@ fn postgres_description_proves_single_rows_from_complete_keys() {
 
 #[test]
 #[cfg(feature = "postgres")]
+fn postgres_lock_strengths_preserve_query_analysis() {
+    let schema = schema();
+    let options = QueryTypeOptions::default();
+    for sql in [
+        "SELECT id FROM query_account WHERE id = $1 FOR NO KEY UPDATE",
+        "SELECT a.id FROM query_account AS a WHERE a.id = $1
+         fOr nO /* same lock order */ kEy UPdATE OF a NOWAIT",
+        "SELECT a.id FROM query_account AS a WHERE a.id = $1
+         FOR KEY -- retain line locations
+         SHARE OF a SKIP LOCKED",
+        "SELECT a.id FROM query_account AS a WHERE a.id = $1
+         FOR KEY SHARE OF a FOR NO KEY UPDATE OF a",
+    ] {
+        let description = postgres::describe_query(&schema, sql, &options)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(description.row_bound, RowBound::AtMostOne, "{sql}");
+        assert_eq!(description.parameter_types["$1"], BIG, "{sql}");
+        assert!(!description.columns[0].nullable, "{sql}");
+        assert_columns(
+            &postgres::infer_columns(&schema, sql).unwrap(),
+            &[("id", BIG)],
+        );
+    }
+
+    let unbounded = postgres::describe_query(
+        &schema,
+        "SELECT id FROM query_account FOR KEY SHARE",
+        &options,
+    )
+    .unwrap();
+    assert_eq!(unbounded.row_bound, RowBound::Unknown);
+    assert!(matches!(
+        postgres::describe_query(
+            &schema,
+            "WITH locked AS (SELECT id FROM query_account WHERE id = $1 FOR NO KEY UPDATE)
+             SELECT id + $2 FROM locked",
+            &options,
+        ),
+        Err(QueryTypeError::MissingColumnAlias { span: Some(span), .. }) if span.start_line == 2
+    ));
+    assert!(matches!(
+        postgres::infer_columns(&schema, "SELECT id FROM query_account FOR \"KEY\" SHARE"),
+        Err(QueryTypeError::Parse(_))
+    ));
+    let expression = "SELECT SUBSTRING(label FROM 1 FOR key share) AS fragment
+                      FROM query_account AS a (label, share)";
+    assert!(matches!(
+        postgres::infer_columns(&schema, expression),
+        Err(QueryTypeError::Parse(_))
+    ));
+}
+
+#[test]
+#[cfg(feature = "postgres")]
 fn postgres_description_proves_key_preserving_joins() {
     let schema = Schema::parse(
         "CREATE TABLE account (id bigint PRIMARY KEY, backup_id bigint);

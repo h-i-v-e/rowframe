@@ -204,16 +204,17 @@ enum KeyKind {
 ///
 /// Pass exact, case-sensitive namespace names and an idle client. The exporter uses a
 /// read-only, repeatable-read transaction. It captures relation columns, enum labels,
-/// custom type identities, and keys suitable for query row bounds.
+/// custom type identities, and keys suitable for query row bounds. Include
+/// `information_schema` explicitly to capture its relations.
 ///
 /// # Errors
 ///
-/// Returns an error for an empty selection, an invalid, unknown, or system namespace,
+/// Returns an error for an empty selection, an invalid, unknown, or `pg_*` namespace,
 /// or a PostgreSQL error. The catalog can be imported by [`crate::Schema::from_postgres_catalog`].
 pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<String, Error> {
     if namespaces.is_empty() || namespaces.iter().any(|name| !valid_namespace(name)) {
         return Err(invalid(
-            "a nonempty list of PostgreSQL user namespaces is required",
+            "a nonempty list of PostgreSQL namespaces outside pg_* is required",
         ));
     }
     require_idle_connection(client, "check query catalog connection")?;
@@ -511,7 +512,7 @@ impl CatalogKey {
 }
 
 fn valid_namespace(name: &str) -> bool {
-    valid_identifier(name) && !name.starts_with("pg_") && name != "information_schema"
+    valid_identifier(name) && !name.starts_with("pg_")
 }
 
 fn invalid(message: impl std::fmt::Display) -> Error {
