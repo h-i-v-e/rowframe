@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
@@ -10,6 +11,7 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio_rustls::client::TlsStream;
 
 use super::asynchronous::{AsyncPostgresConnection, Database};
+use super::batches::{BatchBuffer, PostgresRowBatches};
 use super::buffer_pool::{BufferLease, ConnectionBufferCache};
 use super::encode::{self, Part};
 use super::param::Parameters;
@@ -24,7 +26,7 @@ use super::{
 use super::{ParamType, ToSql};
 use super::{Transaction, TransactionConnection};
 use super::{prepare_message, query_message};
-use crate::{Error, Response, RowSource, Rows};
+use crate::{Error, FromSql, Response, RowSource, Rows, projection};
 
 /// A Tokio PostgreSQL connection with its own receive-buffer cache.
 ///
@@ -39,7 +41,7 @@ pub struct PooledPostgresConnection<S> {
     parameter_buffer: Vec<u8>,
 }
 
-struct ReceiveBuffers {
+pub(super) struct ReceiveBuffers {
     cache: ConnectionBufferCache,
     lease: Option<BufferLease>,
     read_ahead: Vec<u8>,
@@ -118,9 +120,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session for PooledPostgresConnect
 
     fn discard(&mut self) {
         self.database.discard();
-        self.receive.cache.close();
-        self.receive.lease = None;
-        self.receive.read_ahead.clear();
+        self.receive.discard();
     }
 
     async fn execute_control(&mut self, sql: &str) -> Result<super::ExecuteResult, Error> {
@@ -147,7 +147,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
 
     /// Return whether the local connection has already been closed.
     pub fn is_closed(&self) -> bool {
-        self.database.stream.is_none()
+        self.database.status().is_none()
     }
 
     /// Return the last transaction status reported by PostgreSQL.
@@ -169,6 +169,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<PooledResponseRef<'_, 'static>, Error> {
         self.query_raw(sql, params, PostgresFormat::Binary).await
+    }
+
+    /// Execute a query and decode exactly one row with one column into a copyable value.
+    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<T, Error> {
+        projection::scalar(self.query(sql, params).await?.rows())
+    }
+
+    /// Decode one column from at most one row. The outer option represents
+    /// row presence. Choose an optional value type to decode SQL NULL.
+    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<T>, Error> {
+        projection::optional_scalar(self.query(sql, params).await?.rows())
+    }
+
+    /// Execute one SQL statement and fetch its binary results in borrowed batches.
+    ///
+    /// The returned reader owns the active query and already has its first batch.
+    /// Each batch has at most `batch_size` rows and reuses the receive buffer.
+    /// `batch_size` must fit in a PostgreSQL signed 32-bit row limit.
+    pub async fn query_batches(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        batch_size: NonZeroU32,
+    ) -> Result<PostgresRowBatches<'_, S>, Error> {
+        PostgresRowBatches::start(
+            &mut self.database,
+            BatchBuffer::Pooled(&mut self.receive),
+            &mut self.parameter_buffer,
+            sql,
+            params,
+            batch_size,
+        )
+        .await
     }
 
     /// Execute one SQL statement and read the result shape from the wire.
@@ -204,6 +245,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         )
         .await?
         .command()
+    }
+
+    /// Execute a SQL script using PostgreSQL's simple query protocol.
+    ///
+    /// PostgreSQL parses the statement boundaries. Bind parameters are unavailable
+    /// and any returned rows are discarded. A server error is returned after the
+    /// connection is synchronized. Dropping an in-flight call closes the connection.
+    pub async fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
+        let parts = encode::simple_query(sql)?;
+        self.receive
+            .exchange(
+                &mut self.database,
+                Phase::SimpleQuery { completed: false },
+                ResultMode::Discard,
+                parts,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Execute static SQL with binary results, reusing a prepared statement on this connection.
@@ -354,6 +413,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
 }
 
 impl ReceiveBuffers {
+    pub(super) fn discard(&mut self) {
+        self.cache.close();
+        self.lease = None;
+        self.read_ahead.clear();
+    }
+
+    pub(super) fn prepare_batch_buffer(&mut self, unread: &mut Range<usize>) -> Result<(), Error> {
+        if self.lease.is_none() {
+            self.lease = Some(self.acquire_buffer(unread)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn active_buffer(&mut self) -> &mut Vec<u8> {
+        &mut self
+            .lease
+            .as_mut()
+            .expect("batch reader has a buffer")
+            .buffer
+    }
+
     async fn exchange<'message>(
         &mut self,
         database: &mut Database<impl AsyncRead + AsyncWrite + Unpin>,
@@ -464,6 +544,23 @@ impl<'schema, S: AsyncRead + AsyncWrite + Unpin> PooledPostgresStatement<'_, 'sc
             )
             .await?;
         Ok(self.connection.response(output.rows, self.formats))
+    }
+
+    /// Decode exactly one result row with one column into a copyable value.
+    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<T, Error> {
+        projection::scalar(self.query(params).await?.rows())
+    }
+
+    /// Decode one column from at most one row. The outer option represents
+    /// row presence. Choose an optional value type to decode SQL NULL.
+    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<T>, Error> {
+        projection::optional_scalar(self.query(params).await?.rows())
     }
 
     /// Execute the statement and return the row count reported by PostgreSQL.
@@ -591,6 +688,132 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn batch_execution_discards_rows_without_retaining_the_full_result() {
+        const SQL: &str = "SELECT generate_series(1, 512); SELECT 1;";
+        const DESCRIPTION: &[u8] =
+            b"T\0\0\0\x1a\0\x01x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0";
+        const ROW: &[u8] = b"D\0\0\0\x0b\0\x01\0\0\0\x011";
+
+        runtime().block_on(async {
+            let (client, mut server) = duplex(128);
+            let mut database = connection(client, BufferPool::new(1, 64));
+            let initial_capacity = database.receive.lease.as_ref().unwrap().buffer.capacity();
+            let server = tokio::spawn(async move {
+                assert_eq!(
+                    read_request(&mut server, b'Q', &mut [0; 64]).await,
+                    [SQL.as_bytes(), b"\0"].concat()
+                );
+                server.write_all(DESCRIPTION).await.unwrap();
+                for _ in 0..512 {
+                    server.write_all(ROW).await.unwrap();
+                }
+                server.write_all(b"C\0\0\0\x0fSELECT 512\0").await.unwrap();
+                server.write_all(DESCRIPTION).await.unwrap();
+                server.write_all(ROW).await.unwrap();
+                server.write_all(COMMAND).await.unwrap();
+                server.write_all(READY).await.unwrap();
+                expect_request(&mut server, b"PBES").await;
+                send_row(&mut server, 42, &[PARSED, BOUND].concat(), &[]).await;
+            });
+
+            database.batch_execute(SQL).await.unwrap();
+            assert_eq!(
+                database.receive.lease.as_ref().unwrap().buffer.capacity(),
+                initial_capacity
+            );
+            let result = database.query("SELECT 42::bigint", &[]).await.unwrap();
+            assert_eq!(i64::try_from(field(result.rows())).unwrap(), 42);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelling_batch_execution_discards_the_connection() {
+        runtime().block_on(async {
+            let (client, mut server) = duplex(64);
+            let mut database = connection(client, BufferPool::new(1, 64));
+            {
+                let mut batch = std::pin::pin!(database.batch_execute("SELECT pg_sleep(1)"));
+                poll_fn(|cx| {
+                    assert!(batch.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(
+                    read_request(&mut server, b'Q', &mut [0; 64]).await,
+                    b"SELECT pg_sleep(1)\0"
+                );
+            }
+            assert!(database.is_closed());
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn batch_reader_waits_for_demand_and_discards_on_drop_or_cancellation() {
+        const FIRST: &[u8] = b"D\0\0\0\x12\0\x01\0\0\0\x08\0\0\0\0\0\0\0\x07";
+        const SUSPENDED: &[u8] = b"s\0\0\0\x04";
+        const EXECUTE_ONE: &[u8] = b"\0\0\0\0\x01";
+
+        runtime().block_on(async {
+            for start_next in [false, true] {
+                let (client, mut server) = duplex(2048);
+                let mut database = connection(client, BufferPool::new(1, 256));
+                let server = tokio::spawn(async move {
+                    expect_request(&mut server, b"PB").await;
+                    assert_eq!(
+                        read_request(&mut server, b'E', &mut [0; 64]).await,
+                        EXECUTE_ONE
+                    );
+                    expect_request(&mut server, b"H").await;
+                    server
+                        .write_all(&[PARSED, BOUND, FIRST, SUSPENDED].concat())
+                        .await
+                        .unwrap();
+                    server
+                });
+
+                let mut batches = database
+                    .query_batches("SELECT 7::bigint", &[], NonZeroU32::MIN)
+                    .await
+                    .unwrap();
+                let batch = batches.next_batch().await.unwrap().unwrap();
+                assert_eq!(i64::try_from(field(batch.rows())).unwrap(), 7);
+                let mut server = server.await.unwrap();
+                {
+                    let mut read = std::pin::pin!(server.read_u8());
+                    poll_fn(|cx| {
+                        assert!(read.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                if start_next {
+                    {
+                        let mut next = std::pin::pin!(batches.next_batch());
+                        poll_fn(|cx| {
+                            assert!(next.as_mut().poll(cx).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        assert_eq!(
+                            read_request(&mut server, b'E', &mut [0; 64]).await,
+                            EXECUTE_ONE
+                        );
+                        expect_request(&mut server, b"H").await;
+                    }
+                    assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+                    assert!(batches.next_batch().await.is_err());
+                }
+                drop(batches);
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+                assert!(database.is_closed());
+                assert!(database.receive.lease.is_none());
+            }
+        });
     }
 
     #[test]

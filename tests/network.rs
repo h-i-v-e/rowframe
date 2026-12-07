@@ -13,7 +13,7 @@ use rowframe::postgres::{
     Param, ParamType, PostgresConnection, PostgresCredentials, PostgresError, PostgresFormat,
     PostgresFormats, ToSql, types as pg_types,
 };
-use rowframe::{Error, Field, Response, Statement};
+use rowframe::{Connection, Error, Field, Response, RowSource, Statement};
 #[cfg(feature = "postgres-async")]
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -25,6 +25,7 @@ const FORMATS: PostgresFormats<'_> = PostgresFormats::PerColumn(&[Text, Binary, 
 const CHECK_TLS: &str =
     "SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()";
 const NULL_UUID: Param<'_> = Param::Null(pg_types::Uuid);
+const BATCH_IDS: &str = "SELECT id FROM rowframe_batch_execute ORDER BY id";
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -216,6 +217,14 @@ fn assert_tls(response: Response<'_>, expected: bool) {
     assert!(rows.next().is_none());
 }
 
+fn assert_int_rows(response: &impl RowSource, expected: &[i32]) {
+    let actual: Vec<i32> = response
+        .rows()
+        .map(|row| row.fields().next().unwrap().unwrap().try_into().unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
 fn check_sync(connection: &mut PostgresConnection<'_>, addresses: &Range<usize>, tls: bool) {
     let payload = vec![0xa5; 96 * 1024];
     let number = numeric("0001.2500");
@@ -297,6 +306,10 @@ fn check_sync(connection: &mut PostgresConnection<'_>, addresses: &Range<usize>,
     );
 
     assert_tls(connection.query_raw(CHECK_TLS, &[], Binary).unwrap(), tls);
+    assert_eq!(
+        connection.query_scalar::<bool>(CHECK_TLS, &[]).unwrap(),
+        tls
+    );
 }
 
 #[test]
@@ -308,6 +321,50 @@ fn postgres_tcp_results() {
         PostgresConnection::connect_tcp(pg.address.as_str(), pg.credentials(), &mut buffer)
             .unwrap();
     check_sync(&mut connection, &addresses, false);
+}
+
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and the ROWFRAME_PG_* test settings"]
+fn postgres_tcp_batch_execute() {
+    let pg = LivePostgres::from_env();
+    let mut buffer = Vec::new();
+    let mut connection =
+        PostgresConnection::connect_tcp(pg.address.as_str(), pg.credentials(), &mut buffer)
+            .unwrap();
+
+    connection
+        .batch_execute(
+            "CREATE TEMP TABLE rowframe_batch_execute (id int PRIMARY KEY);
+             DO $block$
+             BEGIN
+                 INSERT INTO rowframe_batch_execute VALUES (1);
+                 INSERT INTO rowframe_batch_execute VALUES (2);
+             END;
+             $block$;
+             SELECT repeat('x', 32768) FROM generate_series(1, 32);
+             INSERT INTO rowframe_batch_execute VALUES (3) RETURNING id;",
+        )
+        .unwrap();
+    connection.batch_execute(" -- no statements\n").unwrap();
+    assert!(matches!(
+        connection.batch_execute("INSERT INTO rowframe_batch_execute VALUES (6);\0SELECT 1"),
+        Err(Error::InvalidInput(_))
+    ));
+
+    assert!(matches!(
+        connection.batch_execute(
+            "INSERT INTO rowframe_batch_execute VALUES (4);
+             INSERT INTO rowframe_batch_execute VALUES (1);
+             INSERT INTO rowframe_batch_execute VALUES (5);"
+        ),
+        Err(Error::Postgres(error)) if error.sqlstate() == Some("23505")
+    ));
+    assert_int_rows(
+        &connection.query_raw(BATCH_IDS, &[], Binary).unwrap(),
+        &[1, 2, 3],
+    );
+    drop(connection);
+    assert!(buffer.capacity() < 32 * 32768);
 }
 
 #[cfg(feature = "postgres-tls")]
@@ -418,6 +475,22 @@ async fn check_async<S: AsyncRead + AsyncWrite + Unpin>(
         connection.query_raw(CHECK_TLS, &[], Binary).await.unwrap(),
         tls,
     );
+    let number: i64 = connection
+        .query_scalar("SELECT $1::bigint", &[&42_i64])
+        .await
+        .unwrap();
+    let mut statement = connection
+        .prepare_raw("SELECT $1::bigint WHERE $1 > 0", Text)
+        .await
+        .unwrap();
+    assert_eq!(statement.query_scalar::<i64>(&[&number]).await.unwrap(), 42);
+    assert_eq!(
+        statement
+            .query_scalar_optional::<i64>(&[&0_i64])
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[cfg(feature = "postgres-async")]
@@ -435,6 +508,187 @@ fn postgres_async_tcp_results() {
         .await
         .unwrap();
         check_async(&mut connection, &addresses, false).await;
+    });
+}
+
+#[cfg(feature = "postgres-async")]
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and the ROWFRAME_PG_* test settings"]
+fn postgres_async_tcp_batch_execute_savepoint() {
+    use rowframe::postgres::PostgresTransactionStatus::{FailedTransaction, Idle, InTransaction};
+
+    let pg = LivePostgres::from_env();
+    runtime().block_on(async {
+        let mut buffer = Vec::new();
+        let mut connection = AsyncPostgresConnection::connect_tcp(
+            pg.address.as_str(),
+            pg.credentials(),
+            &mut buffer,
+        )
+        .await
+        .unwrap();
+
+        connection
+            .batch_execute(
+                "BEGIN;
+                 CREATE TEMP TABLE rowframe_batch_execute (id int PRIMARY KEY);
+                 INSERT INTO rowframe_batch_execute VALUES (1);
+                 SAVEPOINT batch_start;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(connection.transaction_status(), Some(InTransaction));
+
+        assert!(matches!(
+            connection.batch_execute(
+                "INSERT INTO rowframe_batch_execute VALUES (2);
+                 INSERT INTO rowframe_batch_execute VALUES (1);"
+            ).await,
+            Err(Error::Postgres(error)) if error.sqlstate() == Some("23505")
+        ));
+        assert_eq!(connection.transaction_status(), Some(FailedTransaction));
+
+        connection
+            .batch_execute(
+                "ROLLBACK TO SAVEPOINT batch_start;
+                 INSERT INTO rowframe_batch_execute VALUES (3);
+                 COMMIT;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(connection.transaction_status(), Some(Idle));
+        assert_int_rows(&connection.query(BATCH_IDS, &[]).await.unwrap(), &[1, 3]);
+    });
+}
+
+#[cfg(feature = "postgres-async")]
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and the ROWFRAME_PG_* test settings"]
+fn postgres_pooled_tcp_batch_execute_clears_prepared_state() {
+    use rowframe::postgres::{BufferPool, PooledPostgresConnection};
+
+    const SQL: &str = "SELECT $1::int";
+
+    let pg = LivePostgres::from_env();
+    runtime().block_on(async {
+        let mut connection = PooledPostgresConnection::connect_tcp(
+            pg.address.as_str(),
+            pg.credentials(),
+            BufferPool::new(1, 8192),
+        )
+        .await
+        .unwrap();
+
+        let response = connection.query_cached(SQL, &[&7_i32]).await.unwrap();
+        assert_int_rows(&response, &[7]);
+
+        connection
+            .batch_execute("DEALLOCATE ALL; SELECT 42;")
+            .await
+            .unwrap();
+
+        let response = connection.query_cached(SQL, &[&8_i32]).await.unwrap();
+        assert_int_rows(&response, &[8]);
+
+        assert!(matches!(
+            connection.batch_execute("DEALLOCATE ALL; SELECT 1 / 0;").await,
+            Err(Error::Postgres(error)) if error.sqlstate() == Some("22012")
+        ));
+        let response = connection.query_cached(SQL, &[&9_i32]).await.unwrap();
+        assert_int_rows(&response, &[9]);
+    });
+}
+
+#[cfg(feature = "postgres-async")]
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and the ROWFRAME_PG_* test settings"]
+fn postgres_async_tcp_row_batches() {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use rowframe::postgres::PostgresTransactionStatus::{FailedTransaction, Idle, InTransaction};
+
+    const SERIES: &str = "SELECT n FROM generate_series(1, $1::int) AS n";
+    const LATE_ERROR: &str = "SELECT 8 / (n - 3) FROM generate_series(1, 5) AS n";
+
+    fn ints(batch: Response<'_>) -> Vec<i32> {
+        batch
+            .rows()
+            .map(|row| row.fields().next().unwrap().unwrap().try_into().unwrap())
+            .collect()
+    }
+
+    let pg = LivePostgres::from_env();
+    runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut buffer = Vec::new();
+            let mut connection = AsyncPostgresConnection::connect_tcp(
+                pg.address.as_str(),
+                pg.credentials(),
+                &mut buffer,
+            )
+            .await
+            .unwrap();
+            let size = NonZeroU32::new(2).unwrap();
+
+            for count in [0, 4, 5] {
+                let mut batches = connection.query_batches(SERIES, &[&count], size).await.unwrap();
+                for expected in (1..=count).collect::<Vec<_>>().chunks(size.get() as usize) {
+                    assert_eq!(ints(batches.next_batch().await.unwrap().unwrap()), expected);
+                }
+                assert!(batches.next_batch().await.unwrap().is_none());
+                assert!(batches.next_batch().await.unwrap().is_none());
+                drop(batches);
+                assert_eq!(connection.transaction_status(), Some(Idle));
+            }
+
+            let mut batches = connection.query_batches(LATE_ERROR, &[], size).await.unwrap();
+            assert_eq!(ints(batches.next_batch().await.unwrap().unwrap()), [-4, -8]);
+            assert!(matches!(
+                batches.next_batch().await,
+                Err(Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. })) if code == *b"22012"
+            ));
+            drop(batches);
+            assert_eq!(connection.transaction_status(), Some(Idle));
+            assert_eq!(ints(connection.query("SELECT 42", &[]).await.unwrap()), [42]);
+
+            let mut tx = connection.begin().await.unwrap();
+            let mut batches = tx.query_batches(LATE_ERROR, &[], size).await.unwrap();
+            assert_eq!(ints(batches.next_batch().await.unwrap().unwrap()), [-4, -8]);
+            batches.close().await.unwrap();
+            assert_eq!(tx.transaction_status(), Some(InTransaction));
+
+            let mut batches = tx.query_batches(LATE_ERROR, &[], size).await.unwrap();
+            assert!(batches.next_batch().await.unwrap().is_some());
+            assert!(batches.next_batch().await.is_err());
+            drop(batches);
+            assert_eq!(tx.transaction_status(), Some(FailedTransaction));
+            tx.rollback().await.unwrap();
+            assert_eq!(connection.transaction_status(), Some(Idle));
+
+            assert!(matches!(
+                connection.query_batches("SELECT FROM", &[], size).await,
+                Err(Error::Postgres(PostgresError::Server { .. }))
+            ));
+            assert_eq!(ints(connection.query("SELECT 43", &[]).await.unwrap()), [43]);
+
+            let mut batches = connection
+                .query_batches("SELECT repeat('x', 1024) FROM generate_series(1, 257)", &[], size)
+                .await
+                .unwrap();
+            let mut count = 0;
+            while let Some(batch) = batches.next_batch().await.unwrap() {
+                let rows = batch.row_count();
+                assert!(rows <= size.get() as usize);
+                count += rows;
+            }
+            assert_eq!(count, 257);
+            drop(batches);
+            drop(connection);
+            assert!(buffer.capacity() < 257 * 1024);
+        })
+        .await
+        .expect("PostgreSQL batch exchange did not finish");
     });
 }
 
@@ -735,8 +989,20 @@ fn postgres_async_tls_pooled_results() {
         )
         .await
         .unwrap();
+        db.batch_execute(
+            "CREATE TEMP TABLE rowframe_batch_tls (id bigint NOT NULL);
+             INSERT INTO rowframe_batch_tls VALUES (7) RETURNING id;",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_scalar_optional::<Option<i64>>("SELECT NULL::bigint", &[])
+                .await
+                .unwrap(),
+            Some(None)
+        );
         let first = db
-            .query_raw("SELECT 7::bigint", &[], Binary)
+            .query_raw("SELECT id FROM rowframe_batch_tls", &[], Binary)
             .await
             .unwrap()
             .take_buffer()
@@ -744,7 +1010,9 @@ fn postgres_async_tls_pooled_results() {
         let mut stmt = db.prepare("SELECT $1::bigint").await.unwrap();
         let second = stmt.query(&[&8_i64]).await.unwrap().take_buffer().unwrap();
         let third = stmt.query(&[&9_i64]).await.unwrap().take_buffer().unwrap();
+        let scalar = stmt.query_scalar::<i64>(&[&10_i64]).await.unwrap();
         drop(db);
+        assert_eq!(scalar, 10);
 
         let allocations = AllocationCounter::start();
         for (response, expected) in [(&first, 7), (&second, 8), (&third, 9)] {

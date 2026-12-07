@@ -83,6 +83,22 @@ impl<'a> Row<'a> {
             column: 0,
         }
     }
+
+    pub(crate) fn scalar_field(&self) -> Result<Field<'a>, Error> {
+        if self.field_count != 1 {
+            return Err(Error::ColumnCount {
+                expected: 1,
+                actual: self.field_count,
+            });
+        }
+
+        let mut payload = self.payload;
+        let value = take_field(&mut payload)?;
+        if !payload.is_empty() {
+            return Err(Error::Protocol("trailing DataRow bytes"));
+        }
+        Ok(Field::new(value, self.formats.format(0)))
+    }
 }
 
 /// An iterator over borrowed [`Field`] values. Invalid field framing ends the iterator.

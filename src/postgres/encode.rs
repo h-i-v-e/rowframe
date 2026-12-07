@@ -10,6 +10,8 @@ const UNNAMED: &[u8] = NUL;
 const PREPARED_NAME: &[u8] = b"rowframe\0";
 const EXECUTE_AND_SYNC: &[u8] = b"E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04";
 const SYNC: &[u8] = b"S\0\0\0\x04";
+#[cfg(feature = "postgres-async")]
+const FLUSH: &[u8] = b"H\0\0\0\x04";
 
 pub(super) enum Part<'a> {
     Inline([u8; 8], usize),
@@ -65,6 +67,27 @@ pub(super) fn query<'a>(
     buffer: &'a [u8],
     formats: PostgresFormats<'a>,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
+    Ok(parse_bind(sql, params, buffer, formats)?.chain(once(Part::Borrowed(EXECUTE_AND_SYNC))))
+}
+
+pub(super) fn simple_query(sql: &str) -> Result<impl Iterator<Item = Part<'_>>, Error> {
+    let bytes = sql.as_bytes();
+    check_c_string(bytes)?;
+    let length = message_length([bytes.len(), NUL.len()])?;
+    Ok([
+        Part::header(b'Q', length),
+        Part::Borrowed(bytes),
+        Part::Borrowed(NUL),
+    ]
+    .into_iter())
+}
+
+fn parse_bind<'a>(
+    sql: &'a str,
+    params: &'a [EncodedParameter<'a>],
+    buffer: &'a [u8],
+    formats: PostgresFormats<'a>,
+) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
     let parse = parse(
         UNNAMED,
         sql,
@@ -72,9 +95,33 @@ pub(super) fn query<'a>(
         params.iter().map(|param| param.ty),
     )?;
     let bind = bind(UNNAMED, params, buffer, formats)?;
-    Ok(parse
-        .chain(bind)
-        .chain(once(Part::Borrowed(EXECUTE_AND_SYNC))))
+    Ok(parse.chain(bind))
+}
+
+#[cfg(feature = "postgres-async")]
+pub(super) fn query_batch<'a>(
+    sql: &'a str,
+    params: &'a [EncodedParameter<'a>],
+    buffer: &'a [u8],
+    limit: i32,
+) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
+    Ok(parse_bind(sql, params, buffer, PostgresFormat::Binary.into())?.chain(execute_batch(limit)))
+}
+
+#[cfg(feature = "postgres-async")]
+pub(super) fn execute_batch<'a>(limit: i32) -> impl Iterator<Item = Part<'a>> + 'a {
+    [
+        Part::Borrowed(b"E\0\0\0\x09\0"),
+        Part::inline(limit.to_be_bytes()),
+        Part::Borrowed(FLUSH),
+    ]
+    .into_iter()
+}
+
+#[cfg(feature = "postgres-async")]
+pub(super) fn close_portal() -> impl Iterator<Item = Part<'static>> {
+    // Close the unnamed portal, then synchronize the extended-query exchange.
+    once(Part::Borrowed(b"C\0\0\0\x06P\0S\0\0\0\x04"))
 }
 
 pub(super) fn prepare<'a>(

@@ -142,6 +142,34 @@ Enable the features for the transport you use.
 
 Async connections and prepared statements take parameters as `&[&(dyn postgres::ToSql + Sync)]` and return the same borrowed result types. Await one exchange per connection. If a query or prepare future is dropped after its exchange starts, the connection closes and the next exchange requires a reconnect. Use independent connections for concurrent queries.
 
+### Read PostgreSQL rows in batches
+
+Direct and pooled async connections expose `query_batches`. It requests up
+to the given number of rows at a time and reuses the connection's receive
+buffer. Rows borrow the current batch.
+
+```rust,ignore
+use std::num::NonZeroU32;
+
+let mut batches = db
+    .query_batches(
+        "SELECT id, label FROM event ORDER BY id",
+        &[],
+        NonZeroU32::new(256).unwrap(),
+    )
+    .await?;
+while let Some(batch) = batches.next_batch().await? {
+    for row in batch.rows() {
+        write_row(row)?;
+    }
+}
+```
+
+The reader holds the connection until the query finishes. Call
+`batches.close().await?` to stop between batches and reuse the connection.
+Dropping an unfinished reader or cancelling an in-flight fetch closes the
+socket. A batch limits the row count and can still grow to fit a large row.
+
 ### Aurora PostgreSQL
 
 Use the AWS-provided cluster or instance endpoint as the host and certificate name. Pass the AWS [RDS CA bundle](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/UsingWithRDS.SSL.html) to `PostgresTlsConfig::from_pem`. This config validates the server's certificate chain and hostname, equivalent to `verify-full` with the supplied roots. The TLS constructors require a successful TLS handshake.
@@ -187,6 +215,24 @@ loop {
 
 After a disconnect, create a new listener, resubscribe, and then rescan durable work through a query connection. Subscriptions take effect before `listen` returns. Cancelling a `recv` wait keeps unread frames for the next call. A listener can subscribe to several channels, and `unlisten` and `unlisten_all` remove subscriptions. Notification delivery follows PostgreSQL transaction commit. [PostgreSQL `LISTEN`](https://www.postgresql.org/docs/17/sql-listen.html) · [PostgreSQL `NOTIFY`](https://www.postgresql.org/docs/17/sql-notify.html)
 
+## Scalar queries
+
+`query_scalar` decodes one row with one column into a `Copy` value that can
+outlive the result buffer. The same methods work on prepared statements.
+
+```rust,ignore
+let count: i64 = db.query_scalar("SELECT count(*) FROM event", &[]).await?;
+let amount: Option<i64> = db
+    .query_scalar_optional("SELECT amount FROM event WHERE id = $1", &[&event_id])
+    .await?;
+```
+
+Use `query_scalar_optional` when the query may return no row. To distinguish
+a missing row from SQL NULL, use an optional scalar type. For example,
+`query_scalar_optional::<Option<i64>>` gives `None` for a missing row and
+`Some(None)` for a NULL value. Both methods report extra rows or columns as
+errors. Blocking connections call the methods without `.await`.
+
 ## Command results and async transactions
 
 Use `execute` on a PostgreSQL connection or prepared statement to obtain
@@ -203,6 +249,23 @@ connection until the guard commits or rolls back. The guard supports named
 savepoints. Dropping an unfinished guard closes the connection so a pool
 cannot hand an open transaction to the next caller. A lost commit
 acknowledgment is reported as `PostgresError::CommitOutcomeUnknown`.
+
+### Execute PostgreSQL scripts
+
+`batch_execute` sends SQL as one PostgreSQL simple query. PostgreSQL parses the
+statement boundaries, including semicolons inside dollar-quoted routine bodies.
+The connection discards any returned rows and waits for the server to finish the
+exchange, including when a statement fails. Use `query` or `execute` for bind
+parameters. PostgreSQL COPY streams are unsupported.
+
+```rust,ignore
+let mut tx = db.begin().await?;
+tx.batch_execute(include_str!("db/migration.sql")).await?;
+tx.commit().await?;
+```
+
+The blocking PostgreSQL connection provides the same method without
+`.await`. Cancelling an in-flight async call closes the connection.
 
 ## Pooled result buffers
 

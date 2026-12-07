@@ -117,6 +117,22 @@ impl<'buffer> PostgresConnection<'buffer> {
         .command()
     }
 
+    /// Execute a SQL script using PostgreSQL's simple query protocol.
+    ///
+    /// PostgreSQL parses the statement boundaries. Bind parameters are unavailable
+    /// and any returned rows are discarded. A server error is returned after the
+    /// connection is synchronized.
+    pub fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
+        let parts = encode::simple_query(sql)?;
+        self.database.exchange(
+            self.buffer,
+            Phase::SimpleQuery { completed: false },
+            ResultMode::Discard,
+            parts,
+        )?;
+        Ok(())
+    }
+
     fn run(
         &mut self,
         sql: &str,
@@ -367,7 +383,7 @@ impl Database {
         let mut startup = Startup::new(credentials, secure, channel_binding);
         let mut reader = Reader::new(buffer, 0..0);
         loop {
-            let frame = read_frame(&mut stream, &mut reader)?;
+            let frame = read_frame(&mut stream, &mut reader, false)?;
             match startup.accept(frame)? {
                 StartupAction::Continue => {}
                 StartupAction::Ready(_status) => {
@@ -416,8 +432,12 @@ impl Database {
         let mut reader = Reader::new(buffer, std::mem::take(&mut self.unread));
         let mut exchange = Exchange::new(phase, mode);
         loop {
-            let frame =
-                read_frame(&mut stream, &mut reader).map_err(|error| exchange.read_error(error))?;
+            let frame = read_frame(
+                &mut stream,
+                &mut reader,
+                matches!(mode, ResultMode::Discard),
+            )
+            .map_err(|error| exchange.read_error(error))?;
             if let Some(CompletedExchange {
                 status: _status,
                 result,
@@ -462,10 +482,17 @@ fn write_parts<'a>(
     stream.flush()
 }
 
-fn read_frame<'a>(stream: &mut Transport, reader: &'a mut Reader<'_>) -> Result<Frame<'a>, Error> {
+fn read_frame<'a>(
+    stream: &mut Transport,
+    reader: &'a mut Reader<'_>,
+    discard_consumed: bool,
+) -> Result<Frame<'a>, Error> {
     loop {
         if let Some(end) = reader.frame_end()? {
             return Ok(reader.take_frame(end));
+        }
+        if discard_consumed {
+            reader.reclaim_consumed();
         }
         match stream.read(reader.writable()?) {
             Ok(0) => {

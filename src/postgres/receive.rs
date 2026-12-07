@@ -72,6 +72,17 @@ impl<'a> Reader<'a> {
         self.available += read;
     }
 
+    pub(super) fn reclaim_consumed(&mut self) {
+        // Discarding exchanges have no borrowed rows to keep. Only compact
+        // when the next read would otherwise need to grow the buffer.
+        if self.cursor != 0 && self.available == self.buffer.len() {
+            let unread = self.unread();
+            self.buffer.copy_within(unread, 0);
+            self.available -= self.cursor;
+            self.cursor = 0;
+        }
+    }
+
     pub(super) fn unread(&self) -> Range<usize> {
         self.cursor..self.available
     }
@@ -82,10 +93,18 @@ pub(super) enum Phase {
     Close,
     #[cfg(feature = "postgres-async")]
     CloseQuery,
+    #[cfg(feature = "postgres-async")]
+    ClosePortal,
     ParsePrepare,
     ParseQuery,
     Bind,
     Execute,
+    SimpleQuery {
+        completed: bool,
+    },
+    SimpleRows {
+        columns: usize,
+    },
     Ready,
 }
 
@@ -144,6 +163,7 @@ pub(super) enum TransactionCommand {
 pub(super) enum ResultMode {
     Rows(Option<usize>),
     Command,
+    Discard,
 }
 
 #[derive(Debug)]
@@ -195,6 +215,14 @@ impl SessionEffects {
         };
         Self { prepared, types }
     }
+
+    fn record_command(&mut self, tag: &[u8]) {
+        let next = Self::from_command_tag(tag);
+        if self.prepared != PreparedChange::DiscardAll && next.prepared != PreparedChange::None {
+            self.prepared = next.prepared;
+        }
+        self.types |= next.types;
+    }
 }
 
 pub(super) struct CompletedExchange {
@@ -234,6 +262,25 @@ impl Exchange {
         self.session_effects
     }
 
+    #[cfg(feature = "postgres-async")]
+    pub(super) fn is_portal_suspended(&self, frame: &Frame<'_>) -> bool {
+        matches!(self.phase, Phase::Execute)
+            && self.server_error.is_none()
+            && frame.tag == b's'
+            && frame.body.is_empty()
+    }
+
+    #[cfg(feature = "postgres-async")]
+    pub(super) fn close_portal_after_execution(&mut self) -> bool {
+        if matches!(self.phase, Phase::Ready) || self.server_error.is_some() {
+            // After ErrorResponse PostgreSQL skips Close and responds to Sync.
+            self.phase = Phase::ClosePortal;
+            true
+        } else {
+            false
+        }
+    }
+
     // Only a complete exchange can return a reusable query or server error.
     pub(super) fn accept_with_notifications(
         &mut self,
@@ -259,11 +306,19 @@ impl Exchange {
                 let status = read_ready(frame.body)?;
                 let result = if let Some(error) = self.server_error.take() {
                     Err(error)
-                } else if matches!(self.phase, Phase::Ready) {
+                } else if matches!(
+                    self.phase,
+                    Phase::Ready | Phase::SimpleQuery { completed: true }
+                ) {
                     self.result_error.take().map_or_else(
                         || {
+                            let end = if matches!(self.mode, ResultMode::Discard) {
+                                0
+                            } else {
+                                frame.start
+                            };
                             Ok(ExchangeOutput {
-                                rows: 0..frame.start,
+                                rows: 0..end,
                                 command: self.command,
                                 #[cfg(feature = "postgres-async")]
                                 invalidates_prepared: self.session_effects.prepared
@@ -288,6 +343,8 @@ impl Exchange {
             (Phase::Close, b'3', []) => Phase::ParsePrepare,
             #[cfg(feature = "postgres-async")]
             (Phase::CloseQuery, b'3', []) => Phase::ParseQuery,
+            #[cfg(feature = "postgres-async")]
+            (Phase::ClosePortal, b'3', []) => Phase::Ready,
             (Phase::ParsePrepare, b'1', []) => Phase::Ready,
             (Phase::ParseQuery, b'1', []) => Phase::Bind,
             (Phase::Bind, b'2', []) => Phase::Execute,
@@ -303,7 +360,11 @@ impl Exchange {
                 }
                 Phase::Execute
             }
-            (Phase::Execute, b'C', body) => {
+            (
+                phase @ (Phase::Execute | Phase::SimpleQuery { .. } | Phase::SimpleRows { .. }),
+                b'C',
+                body,
+            ) => {
                 let Some((tag, [])) = c_string(body) else {
                     return Err(Error::Protocol("invalid PostgreSQL CommandComplete"));
                 };
@@ -312,9 +373,27 @@ impl Exchange {
                 }
                 #[cfg(feature = "postgres-async")]
                 {
-                    self.session_effects = SessionEffects::from_command_tag(tag);
+                    self.session_effects.record_command(tag);
                 }
-                Phase::Ready
+                if matches!(phase, Phase::Execute) {
+                    Phase::Ready
+                } else {
+                    Phase::SimpleQuery { completed: true }
+                }
+            }
+            (Phase::SimpleQuery { .. }, b'T', [high, low, ..]) => Phase::SimpleRows {
+                columns: usize::from(u16::from_be_bytes([*high, *low])),
+            },
+            (Phase::SimpleRows { columns }, b'D', body) => {
+                if data_row_column_count(body)? != columns {
+                    return Err(Error::Protocol(
+                        "invalid PostgreSQL simple query column count",
+                    ));
+                }
+                Phase::SimpleRows { columns }
+            }
+            (Phase::SimpleQuery { completed: false }, b'I', []) => {
+                Phase::SimpleQuery { completed: true }
             }
             (Phase::Execute, b'I', []) => {
                 self.result_error = Some(Error::InvalidInput("SQL must contain one statement"));

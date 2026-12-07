@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 #[cfg(feature = "serde")]
 use serde::ser::{Error as _, Serialize, SerializeSeq, Serializer};
 
-use crate::{Error, Response, Row, Rows};
+use crate::{Error, FromSql, Response, Row, Rows};
 
 /// Decodes a row in SQL column order.
 pub trait FromRow {
@@ -133,6 +133,18 @@ where
         }
         sequence.end()
     }
+}
+
+pub(crate) fn scalar<T: Copy + for<'row> FromSql<'row>>(rows: Rows<'_>) -> Result<T, Error> {
+    optional_scalar(rows)?.ok_or(Error::NoRows)
+}
+
+pub(crate) fn optional_scalar<T: Copy + for<'row> FromSql<'row>>(
+    rows: Rows<'_>,
+) -> Result<Option<T>, Error> {
+    optional_row(rows)?
+        .map(|row| T::from_sql(row.scalar_field()?))
+        .transpose()
 }
 
 fn optional_row(mut rows: Rows<'_>) -> Result<Option<Row<'_>>, Error> {

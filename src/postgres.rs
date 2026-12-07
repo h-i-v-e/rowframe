@@ -25,6 +25,8 @@ mod codec;
 #[cfg(feature = "postgres-async")]
 mod asynchronous;
 #[cfg(feature = "postgres-async")]
+mod batches;
+#[cfg(feature = "postgres-async")]
 mod buffer_pool;
 #[cfg(feature = "postgres-deadpool")]
 pub mod deadpool;
@@ -46,6 +48,8 @@ pub use crate::field::{FieldFormat as PostgresFormat, FieldFormats as PostgresFo
 pub use array::{PgArray, PgArrayDimension};
 #[cfg(feature = "postgres-async")]
 pub use asynchronous::{AsyncPostgresConnection, AsyncPostgresStatement};
+#[cfg(feature = "postgres-async")]
+pub use batches::PostgresRowBatches;
 pub use blocking::{PostgresConnection, PostgresStatement};
 #[cfg(feature = "postgres-async")]
 pub use buffer_pool::{BufferPool, PooledResponse};

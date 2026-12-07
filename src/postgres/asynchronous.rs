@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU32;
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
@@ -11,11 +12,12 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use super::auth::{Startup, StartupAction};
+use super::batches::{BatchBuffer, PostgresRowBatches};
 use super::encode::{self, Part};
 use super::param::Parameters;
 use super::receive::{
-    Exchange, ExchangeOutput, Frame, Phase, PostgresTransactionStatus, PreparedChange, Reader,
-    ResultMode,
+    CompletedExchange, Exchange, ExchangeOutput, Frame, Phase, PostgresTransactionStatus,
+    PreparedChange, Reader, ResultMode, SessionEffects,
 };
 use super::statement_cache::{CachedRequest, StatementCache};
 #[cfg(feature = "postgres-async-tls")]
@@ -27,7 +29,7 @@ use super::{
 };
 use super::{Transaction, TransactionConnection};
 use super::{prepare_message, query_message};
-use crate::{Error, Response};
+use crate::{Error, FromSql, Response, projection};
 
 const WRITE_CHUNK: usize = 8192;
 
@@ -104,7 +106,7 @@ impl<'buffer> AsyncPostgresConnection<'buffer, TlsStream<TcpStream>> {
 impl<S> AsyncPostgresConnection<'_, S> {
     /// Return whether the local connection has already been closed.
     pub fn is_closed(&self) -> bool {
-        self.database.stream.is_none()
+        self.database.status().is_none()
     }
 
     /// Return the last transaction status reported by PostgreSQL.
@@ -193,6 +195,47 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         self.query_raw(sql, params, PostgresFormat::Binary).await
     }
 
+    /// Execute a query and decode exactly one row with one column into a copyable value.
+    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<T, Error> {
+        projection::scalar(self.query(sql, params).await?.rows())
+    }
+
+    /// Decode one column from at most one row. The outer option represents
+    /// row presence. Choose an optional value type to decode SQL NULL.
+    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<T>, Error> {
+        projection::optional_scalar(self.query(sql, params).await?.rows())
+    }
+
+    /// Execute one SQL statement and fetch its binary results in borrowed batches.
+    ///
+    /// The returned reader owns the active query and already has its first batch.
+    /// Each batch has at most `batch_size` rows and reuses the receive buffer.
+    /// `batch_size` must fit in a PostgreSQL signed 32-bit row limit.
+    pub async fn query_batches(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        batch_size: NonZeroU32,
+    ) -> Result<PostgresRowBatches<'_, S>, Error> {
+        PostgresRowBatches::start(
+            &mut self.database,
+            BatchBuffer::Direct(self.buffer),
+            &mut self.parameter_buffer,
+            sql,
+            params,
+            batch_size,
+        )
+        .await
+    }
+
     /// Execute one SQL statement and read the field count from each wire row.
     pub async fn query_raw<'query>(
         &'query mut self,
@@ -226,6 +269,24 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         )
         .await?
         .command()
+    }
+
+    /// Execute a SQL script using PostgreSQL's simple query protocol.
+    ///
+    /// PostgreSQL parses the statement boundaries. Bind parameters are unavailable
+    /// and any returned rows are discarded. A server error is returned after the
+    /// connection is synchronized. Dropping an in-flight call closes the connection.
+    pub async fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
+        let parts = encode::simple_query(sql)?;
+        self.database
+            .exchange(
+                self.buffer,
+                Phase::SimpleQuery { completed: false },
+                ResultMode::Discard,
+                parts,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Execute static SQL with binary results, reusing a prepared statement on this connection.
@@ -388,6 +449,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresStatement<'_, '_, S> {
         Ok(Response::new(&self.buffer[output.rows], self.formats))
     }
 
+    /// Decode exactly one result row with one column into a copyable value.
+    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<T, Error> {
+        projection::scalar(self.query(params).await?.rows())
+    }
+
+    /// Decode one column from at most one row. The outer option represents
+    /// row presence. Choose an optional value type to decode SQL NULL.
+    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<T>, Error> {
+        projection::optional_scalar(self.query(params).await?.rows())
+    }
+
     /// Execute the statement and return the row count reported by PostgreSQL.
     pub async fn execute(
         &mut self,
@@ -419,8 +497,9 @@ pub(super) struct Database<S> {
     pub(super) transaction_status: PostgresTransactionStatus,
     pub(super) statement_cache: StatementCache,
     pub(super) type_cache: TypeCache,
+    pub(super) portal_pending: bool,
     // Reused after authentication. Large parts are sent directly.
-    write_buffer: Vec<u8>,
+    pub(super) write_buffer: Vec<u8>,
 }
 
 impl<S> Database<S> {
@@ -436,20 +515,54 @@ impl<S> Database<S> {
             transaction_status,
             statement_cache: StatementCache::default(),
             type_cache: TypeCache::default(),
+            portal_pending: false,
             write_buffer: Vec::new(),
         }
     }
 
     pub(super) fn status(&self) -> Option<PostgresTransactionStatus> {
-        self.stream.as_ref().map(|_| self.transaction_status)
+        (!self.portal_pending && self.stream.is_some()).then_some(self.transaction_status)
     }
 
     pub(super) fn discard(&mut self) {
         self.stream = None;
         self.unread = 0..0;
         self.has_prepared = false;
+        self.portal_pending = false;
         self.statement_cache = StatementCache::default();
         self.type_cache.clear();
+    }
+
+    pub(super) fn discard_pending_portal(&mut self) {
+        if self.portal_pending {
+            self.discard();
+        }
+    }
+
+    pub(super) fn finish_exchange(
+        &mut self,
+        response: CompletedExchange,
+        session_effects: SessionEffects,
+        unread: Range<usize>,
+    ) -> Result<ExchangeOutput, Error> {
+        self.unread = unread;
+        self.portal_pending = false;
+        self.transaction_status = response.status;
+        match session_effects.prepared {
+            PreparedChange::DiscardAll => {
+                self.has_prepared = false;
+                self.statement_cache.reset();
+            }
+            PreparedChange::Invalidate => self.statement_cache.invalidate(),
+            PreparedChange::None if response.result.is_err() => {
+                self.statement_cache.invalidate();
+            }
+            PreparedChange::None => {}
+        }
+        if session_effects.types || response.result.is_err() {
+            self.type_cache.clear();
+        }
+        response.result
     }
 }
 
@@ -473,9 +586,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
         message: impl Iterator<Item = Part<'message>>,
         mut on_notification: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<ExchangeOutput, Error> {
+        // A forgotten batch reader cannot leave its session available to a new query.
+        if self.portal_pending && !matches!(phase, Phase::ClosePortal) {
+            self.discard();
+        }
         let mut transport = ExchangeTransport {
             database: self,
-            ready: false,
+            keep_connection: false,
         };
         let database = &mut *transport.database;
         let stream = database
@@ -489,6 +606,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
         loop {
             // Process all complete frames already in the receive buffer.
             let Some(end) = reader.frame_end()? else {
+                if matches!(mode, ResultMode::Discard) {
+                    reader.reclaim_consumed();
+                }
                 read_more(stream, &mut reader)
                     .await
                     .map_err(|error| exchange.read_error(error))?;
@@ -498,38 +618,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
             if let Some(response) =
                 exchange.accept_with_notifications(frame, &mut on_notification)?
             {
-                database.unread = reader.unread();
-                database.transaction_status = response.status;
-                let session_effects = exchange.session_effects();
-                match session_effects.prepared {
-                    PreparedChange::DiscardAll => {
-                        database.has_prepared = false;
-                        database.statement_cache.reset();
-                    }
-                    PreparedChange::Invalidate => database.statement_cache.invalidate(),
-                    PreparedChange::None if response.result.is_err() => {
-                        database.statement_cache.invalidate();
-                    }
-                    PreparedChange::None => {}
-                }
-                if session_effects.types || response.result.is_err() {
-                    database.type_cache.clear();
-                }
-                transport.ready = true;
-                return response.result;
+                transport.keep_connection = true;
+                return transport.database.finish_exchange(
+                    response,
+                    exchange.session_effects(),
+                    reader.unread(),
+                );
             }
         }
     }
 }
 
-struct ExchangeTransport<'stream, S> {
-    database: &'stream mut Database<S>,
-    ready: bool,
+pub(super) struct ExchangeTransport<'stream, S> {
+    pub(super) database: &'stream mut Database<S>,
+    pub(super) keep_connection: bool,
 }
 
 impl<S> Drop for ExchangeTransport<'_, S> {
     fn drop(&mut self) {
-        if !self.ready {
+        if !self.keep_connection {
             // Errors and cancellation can leave the wire protocol out of sync.
             self.database.discard();
         }
@@ -571,7 +678,7 @@ async fn read_more(
     }
 }
 
-async fn write_message<'message>(
+pub(super) async fn write_message<'message>(
     stream: &mut (impl AsyncWrite + Unpin),
     staging: &mut Vec<u8>,
     parts: impl Iterator<Item = Part<'message>>,

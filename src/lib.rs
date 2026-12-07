@@ -56,6 +56,25 @@ pub trait Connection {
         params: &[&Self::Parameter<'a>],
     ) -> Result<Response<'_>, Error>;
 
+    /// Execute a query and decode exactly one row with one column into a copyable value.
+    fn query_scalar<'a, T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        sql: &str,
+        params: &[&Self::Parameter<'a>],
+    ) -> Result<T, Error> {
+        projection::scalar(self.query(sql, params)?.rows())
+    }
+
+    /// Decode one column from at most one row. The outer option represents
+    /// row presence. Choose an optional value type to decode SQL NULL.
+    fn query_scalar_optional<'a, T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        sql: &str,
+        params: &[&Self::Parameter<'a>],
+    ) -> Result<Option<T>, Error> {
+        projection::optional_scalar(self.query(sql, params)?.rows())
+    }
+
     /// Prepare a statement for repeated execution on this connection.
     ///
     /// PostgreSQL infers parameter types from the SQL. SQLite uses the types
@@ -78,6 +97,23 @@ pub trait Statement {
 
     /// Execute with a fresh value for each parameter.
     fn query<'a>(&mut self, params: &[&Self::Parameter<'a>]) -> Result<Response<'_>, Error>;
+
+    /// Decode exactly one result row with one column into a copyable value.
+    fn query_scalar<'a, T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        params: &[&Self::Parameter<'a>],
+    ) -> Result<T, Error> {
+        projection::scalar(self.query(params)?.rows())
+    }
+
+    /// Decode one column from at most one row. The outer option represents
+    /// row presence. Choose an optional value type to decode SQL NULL.
+    fn query_scalar_optional<'a, T: Copy + for<'row> FromSql<'row>>(
+        &mut self,
+        params: &[&Self::Parameter<'a>],
+    ) -> Result<Option<T>, Error> {
+        projection::optional_scalar(self.query(params)?.rows())
+    }
 }
 
 pub(crate) fn validate_sql(sql: &str) -> Result<(), Error> {

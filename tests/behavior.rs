@@ -653,6 +653,55 @@ fn sqlite_results_and_error_recovery() {
 
 #[cfg(feature = "sqlite")]
 #[test]
+fn sqlite_scalar_queries_copy_values_and_check_result_shape() {
+    let mut buffer = Vec::new();
+    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
+    let number: i64 = connection.query_scalar("SELECT ?1", &[&INTEGER]).unwrap();
+    let fraction: f64 = connection.query_scalar("SELECT ?1", &[&FLOAT]).unwrap();
+    assert_eq!((number, fraction), (INTEGER, FLOAT));
+
+    assert_eq!(
+        connection
+            .query_scalar_optional::<Option<i64>>("SELECT NULL", &[])
+            .unwrap(),
+        Some(None)
+    );
+    assert_eq!(
+        connection
+            .query_scalar_optional::<Option<i64>>("SELECT NULL WHERE 0", &[])
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        connection.query_scalar::<i64>("SELECT 1 WHERE 0", &[]),
+        Err(Error::NoRows)
+    ));
+    assert!(matches!(
+        connection.query_scalar_optional::<i64>("SELECT 1 UNION ALL SELECT 2", &[]),
+        Err(Error::TooManyRows)
+    ));
+    assert!(matches!(
+        connection.query_scalar::<i64>("SELECT 1, 2", &[]),
+        Err(Error::ColumnCount {
+            expected: 1,
+            actual: 2
+        })
+    ));
+    assert!(matches!(
+        connection.query_scalar::<i64>("SELECT NULL", &[]),
+        Err(Error::NullField)
+    ));
+
+    let mut statement = connection.prepare("SELECT ?1 WHERE ?1 > 0").unwrap();
+    assert_eq!(statement.query_scalar::<i64>(&[&3_i64]).unwrap(), 3);
+    assert_eq!(
+        statement.query_scalar_optional::<i64>(&[&0_i64]).unwrap(),
+        None
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
 fn sqlite_accepts_common_parameter_variants() {
     let mut buffer = Vec::new();
     let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
