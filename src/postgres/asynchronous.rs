@@ -12,13 +12,19 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use super::auth::{Startup, StartupAction};
 use super::encode::{self, Part};
-use super::receive::{Exchange, Frame, Phase, PostgresTransactionStatus, Reader};
+use super::param::Parameters;
+use super::receive::{
+    Exchange, ExchangeOutput, Frame, Phase, PostgresTransactionStatus, Reader, ResultMode,
+};
 #[cfg(feature = "postgres-async-tls")]
 use super::tls::{self, PostgresTlsConfig};
-use crate::{
-    ColumnType, Error, Param, ParamType, PostgresCredentials, PostgresFormats, Response,
-    ResultLayout, validate_parameters, validate_sql,
+use super::transaction::private::Session;
+use super::{
+    ExecuteResult, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, ToSql,
 };
+use super::{Transaction, TransactionConnection};
+use super::{prepare_message, query_message};
+use crate::{Error, Response};
 
 const WRITE_CHUNK: usize = 8192;
 
@@ -30,6 +36,7 @@ const WRITE_CHUNK: usize = 8192;
 pub struct AsyncPostgresConnection<'buffer, S> {
     pub(super) database: Database<S>,
     buffer: &'buffer mut Vec<u8>,
+    parameter_buffer: Vec<u8>,
 }
 
 impl<'buffer> AsyncPostgresConnection<'buffer, TcpStream> {
@@ -91,6 +98,45 @@ impl<'buffer> AsyncPostgresConnection<'buffer, TlsStream<TcpStream>> {
     }
 }
 
+impl<S> AsyncPostgresConnection<'_, S> {
+    /// Return whether the local connection has already been closed.
+    pub fn is_closed(&self) -> bool {
+        self.database.stream.is_none()
+    }
+
+    /// Return the last transaction status reported by PostgreSQL.
+    /// Returns `None` if the local connection is closed.
+    pub fn transaction_status(&self) -> Option<PostgresTransactionStatus> {
+        self.database.status()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncPostgresConnection<'_, S> {
+    /// Begin a transaction that exclusively borrows this connection.
+    pub async fn begin(&mut self) -> Result<Transaction<'_, Self>, Error> {
+        Transaction::start(self).await
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> TransactionConnection
+    for AsyncPostgresConnection<'_, S>
+{
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session for AsyncPostgresConnection<'_, S> {
+    fn status(&self) -> Option<PostgresTransactionStatus> {
+        self.transaction_status()
+    }
+
+    fn discard(&mut self) {
+        self.database.discard();
+    }
+
+    async fn execute_control(&mut self, sql: &str) -> Result<ExecuteResult, Error> {
+        self.execute(sql, &[]).await
+    }
+}
+
 impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer, S> {
     async fn start<'message>(
         mut stream: S,
@@ -122,89 +168,136 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
             has_prepared: false,
             transaction_status,
         };
-        Ok(Self { database, buffer })
+        Ok(Self {
+            database,
+            buffer,
+            parameter_buffer: Vec::new(),
+        })
     }
 
-    /// Execute one SQL statement with columns declared in result order.
-    /// An empty column slice is suitable for statements without result columns.
+    /// Execute one SQL statement with all result fields in binary format.
     pub async fn query<'query>(
         &'query mut self,
         sql: &str,
-        params: &[Param<'_>],
-        columns: &'query [ColumnType],
+        params: &[&(dyn ToSql + Sync)],
     ) -> Result<Response<'query>, Error> {
-        self.query_layout(sql, params, ResultLayout::Declared(columns))
-            .await
+        self.query_raw(sql, params, PostgresFormat::Binary).await
     }
 
     /// Execute one SQL statement and read the field count from each wire row.
     pub async fn query_raw<'query>(
         &'query mut self,
         sql: &str,
-        params: &[Param<'_>],
+        params: &[&(dyn ToSql + Sync)],
         formats: impl Into<PostgresFormats<'query>>,
     ) -> Result<Response<'query>, Error> {
-        self.query_layout(sql, params, ResultLayout::Postgres(formats.into()))
+        let formats = formats.into();
+        let output = self
+            .run(
+                sql,
+                params,
+                formats,
+                ResultMode::Rows(formats.expected_count()),
+            )
+            .await?;
+        Ok(Response::new(&self.buffer[output.rows], formats))
+    }
+
+    /// Execute one SQL statement and return the row count reported by PostgreSQL.
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<ExecuteResult, Error> {
+        self.run(
+            sql,
+            params,
+            PostgresFormat::Binary.into(),
+            ResultMode::Command,
+        )
+        .await?
+        .command()
+    }
+
+    async fn run(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'_>,
+        mode: ResultMode,
+    ) -> Result<ExchangeOutput, Error> {
+        let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
+        let message = query_message(sql, params.as_slice(), &self.parameter_buffer, formats)?;
+        self.database
+            .exchange(self.buffer, Phase::ParseQuery, mode, message)
             .await
     }
 
-    async fn query_layout<'query>(
-        &'query mut self,
+    /// Prepare with server-inferred parameter types and binary results.
+    ///
+    /// Binary bind values must match the types inferred by PostgreSQL.
+    pub async fn prepare(
+        &mut self,
         sql: &str,
-        params: &[Param<'_>],
-        layout: ResultLayout<'query>,
-    ) -> Result<Response<'query>, Error> {
-        let message = query_message(sql, params, layout)?;
-        let range = self
-            .database
-            .exchange(
-                self.buffer,
-                Phase::ParseQuery,
-                layout.expected_count(),
-                message,
-            )
-            .await?;
-        Ok(Response::new(&self.buffer[range], layout))
+    ) -> Result<AsyncPostgresStatement<'_, 'static, S>, Error> {
+        self.prepare_raw(sql, PostgresFormat::Binary).await
     }
 
-    /// Prepare a statement for repeated execution with a declared result layout.
-    pub async fn prepare<'conn, 'schema>(
+    /// Prepare with declared parameter types and binary results.
+    pub async fn prepare_typed<'conn, 'schema>(
         &'conn mut self,
         sql: &str,
         parameter_types: &'schema [ParamType],
-        columns: &'schema [ColumnType],
     ) -> Result<AsyncPostgresStatement<'conn, 'schema, S>, Error> {
-        self.prepare_layout(sql, parameter_types, ResultLayout::Declared(columns))
+        self.prepare_typed_raw(sql, parameter_types, PostgresFormat::Binary)
             .await
     }
 
-    /// Prepare a statement that reads its field count from each wire row.
+    /// Prepare with server-inferred parameter types and custom result formats.
+    ///
+    /// Binary bind values must match the types inferred by PostgreSQL.
     pub async fn prepare_raw<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        formats: impl Into<PostgresFormats<'schema>>,
+    ) -> Result<AsyncPostgresStatement<'conn, 'schema, S>, Error> {
+        self.prepare_with(sql, None, formats.into()).await
+    }
+
+    /// Prepare with declared parameter types and custom result formats.
+    ///
+    /// Supply one type per parameter, using [`ParamType::Infer`] for server inference.
+    pub async fn prepare_typed_raw<'conn, 'schema>(
         &'conn mut self,
         sql: &str,
         parameter_types: &'schema [ParamType],
         formats: impl Into<PostgresFormats<'schema>>,
     ) -> Result<AsyncPostgresStatement<'conn, 'schema, S>, Error> {
-        self.prepare_layout(sql, parameter_types, ResultLayout::Postgres(formats.into()))
+        self.prepare_with(sql, Some(parameter_types), formats.into())
             .await
     }
 
-    async fn prepare_layout<'conn, 'schema>(
+    async fn prepare_with<'conn, 'schema>(
         &'conn mut self,
         sql: &str,
-        parameter_types: &'schema [ParamType],
-        layout: ResultLayout<'schema>,
+        parameter_types: Option<&'schema [ParamType]>,
+        formats: PostgresFormats<'schema>,
     ) -> Result<AsyncPostgresStatement<'conn, 'schema, S>, Error> {
-        let (phase, message) = prepare_message(sql, parameter_types, self.database.has_prepared)?;
+        let (phase, message) = prepare_message(
+            sql,
+            parameter_types.unwrap_or_default(),
+            self.database.has_prepared,
+        )?;
         self.database
-            .exchange(self.buffer, phase, None, message)
+            .exchange(self.buffer, phase, ResultMode::Rows(None), message)
             .await?;
         self.database.has_prepared = true;
         Ok(AsyncPostgresStatement {
             database: &mut self.database,
             buffer: self.buffer,
+            parameter_buffer: &mut self.parameter_buffer,
             parameter_types,
-            layout,
+            formats,
         })
     }
 }
@@ -214,55 +307,46 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
 pub struct AsyncPostgresStatement<'conn, 'schema, S> {
     database: &'conn mut Database<S>,
     buffer: &'conn mut Vec<u8>,
-    parameter_types: &'schema [ParamType],
-    layout: ResultLayout<'schema>,
+    parameter_buffer: &'conn mut Vec<u8>,
+    parameter_types: Option<&'schema [ParamType]>,
+    formats: PostgresFormats<'schema>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresStatement<'_, '_, S> {
     /// Execute the statement with a fresh value for each parameter.
-    pub async fn query(&mut self, params: &[Param<'_>]) -> Result<Response<'_>, Error> {
-        validate_parameters(self.parameter_types, params)?;
-        let message = encode::execute(params, self.layout)?;
-        let range = self
-            .database
-            .exchange(
-                self.buffer,
-                Phase::Bind,
-                self.layout.expected_count(),
-                message,
+    pub async fn query(&mut self, params: &[&(dyn ToSql + Sync)]) -> Result<Response<'_>, Error> {
+        let output = self
+            .run(
+                params,
+                self.formats,
+                ResultMode::Rows(self.formats.expected_count()),
             )
             .await?;
-        Ok(Response::new(&self.buffer[range], self.layout))
+        Ok(Response::new(&self.buffer[output.rows], self.formats))
     }
-}
 
-pub(super) fn query_message<'a>(
-    sql: &'a str,
-    params: &'a [Param<'a>],
-    layout: ResultLayout<'a>,
-) -> Result<impl Iterator<Item = Part<'a>>, Error> {
-    validate_sql(sql)?;
-    for param in params {
-        param.validate()?;
+    /// Execute the statement and return the row count reported by PostgreSQL.
+    pub async fn execute(
+        &mut self,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<ExecuteResult, Error> {
+        self.run(params, PostgresFormat::Binary.into(), ResultMode::Command)
+            .await?
+            .command()
     }
-    encode::query(sql, params, layout)
-}
 
-pub(super) fn prepare_message<'a>(
-    sql: &'a str,
-    parameter_types: &'a [ParamType],
-    close_previous: bool,
-) -> Result<(Phase, impl Iterator<Item = Part<'a>>), Error> {
-    validate_sql(sql)?;
-    let phase = if close_previous {
-        Phase::Close
-    } else {
-        Phase::ParsePrepare
-    };
-    Ok((
-        phase,
-        encode::prepare(sql, parameter_types, close_previous)?,
-    ))
+    async fn run(
+        &mut self,
+        params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'_>,
+        mode: ResultMode,
+    ) -> Result<ExchangeOutput, Error> {
+        let params = Parameters::new(params, self.parameter_types, self.parameter_buffer)?;
+        let message = encode::execute(params.as_slice(), self.parameter_buffer, formats)?;
+        self.database
+            .exchange(self.buffer, Phase::Bind, mode, message)
+            .await
+    }
 }
 
 pub(super) struct Database<S> {
@@ -272,14 +356,37 @@ pub(super) struct Database<S> {
     pub(super) transaction_status: PostgresTransactionStatus,
 }
 
+impl<S> Database<S> {
+    pub(super) fn status(&self) -> Option<PostgresTransactionStatus> {
+        self.stream.as_ref().map(|_| self.transaction_status)
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.stream = None;
+        self.unread = 0..0;
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
     pub(super) async fn exchange<'message>(
         &mut self,
         buffer: &mut Vec<u8>,
         phase: Phase,
-        column_count: Option<usize>,
+        mode: ResultMode,
         message: impl Iterator<Item = Part<'message>>,
-    ) -> Result<Range<usize>, Error> {
+    ) -> Result<ExchangeOutput, Error> {
+        self.exchange_with_notifications(buffer, phase, mode, message, |_| Ok(()))
+            .await
+    }
+
+    pub(super) async fn exchange_with_notifications<'message>(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        phase: Phase,
+        mode: ResultMode,
+        message: impl Iterator<Item = Part<'message>>,
+        mut on_notification: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<ExchangeOutput, Error> {
         let mut transport = ExchangeTransport {
             stream: &mut self.stream,
             ready: false,
@@ -291,12 +398,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
         write_message(stream, message).await?;
 
         let mut reader = Reader::new(buffer, std::mem::take(&mut self.unread));
-        let mut exchange = Exchange::new(phase, column_count);
+        let mut exchange = Exchange::new(phase, mode);
         loop {
             let frame = read_frame(stream, &mut reader)
                 .await
                 .map_err(|error| exchange.read_error(error))?;
-            if let Some(response) = exchange.accept(frame)? {
+            if let Some(response) =
+                exchange.accept_with_notifications(frame, &mut on_notification)?
+            {
                 self.unread = reader.unread();
                 self.transaction_status = response.status;
                 transport.ready = true;
@@ -320,7 +429,7 @@ impl<S> Drop for ExchangeTransport<'_, S> {
     }
 }
 
-async fn read_frame<'reader>(
+pub(super) async fn read_frame<'reader>(
     stream: &mut (impl AsyncRead + Unpin),
     reader: &'reader mut Reader<'_>,
 ) -> Result<Frame<'reader>, Error> {

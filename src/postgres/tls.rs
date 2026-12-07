@@ -14,6 +14,7 @@ use x509_parser::oid_registry::{
 use x509_parser::signature_algorithm::RsaSsaPssParams;
 use x509_parser::x509::AlgorithmIdentifier;
 
+use super::PostgresError;
 use crate::Error;
 
 /// Reusable TLS configuration for PostgreSQL connections.
@@ -29,19 +30,20 @@ impl PostgresTlsConfig {
         let mut roots = RootCertStore::empty();
         for certificate in rustls_pemfile::certs(&mut pem) {
             let certificate = certificate
-                .map_err(|_| Error::TlsConfiguration("malformed PostgreSQL CA bundle"))?;
-            roots.add(certificate).map_err(Error::Tls)?;
+                .map_err(|_| PostgresError::TlsConfiguration("malformed PostgreSQL CA bundle"))?;
+            roots.add(certificate).map_err(PostgresError::Tls)?;
         }
         if roots.is_empty() {
-            return Err(Error::TlsConfiguration(
+            return Err(PostgresError::TlsConfiguration(
                 "PostgreSQL CA bundle contains no certificates",
-            ));
+            )
+            .into());
         }
 
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
-                .map_err(Error::Tls)?
+                .map_err(PostgresError::Tls)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         Ok(Self(Arc::new(config)))

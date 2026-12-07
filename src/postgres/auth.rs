@@ -1,7 +1,8 @@
 use super::receive::{
     Frame, PostgresTransactionStatus, read_parameter_status, read_ready, read_server_error,
 };
-use crate::{Error, PostgresCredentials};
+use super::{PostgresCredentials, PostgresError};
+use crate::Error;
 
 #[cfg(feature = "postgres-tcp")]
 use postgres_protocol::authentication::{
@@ -121,7 +122,7 @@ impl<'a> Startup<'a> {
             let challenge = challenge.to_vec();
             let scram = tokio::task::spawn_blocking(move || update_scram(scram, &challenge))
                 .await
-                .map_err(|_| Error::Authentication("PostgreSQL SCRAM worker failed"))??;
+                .map_err(|_| PostgresError::Authentication("PostgreSQL SCRAM worker failed"))??;
             self.state = State::ScramContinued(scram);
             return Ok(self.state.action());
         }
@@ -162,7 +163,9 @@ impl<'a> Startup<'a> {
             #[cfg(feature = "postgres-tcp")]
             (State::ScramContinued(scram), [0, 0, 0, 12, proof @ ..]) => {
                 scram.finish(proof).map_err(|_| {
-                    Error::Authentication("PostgreSQL SCRAM server proof verification failed")
+                    PostgresError::Authentication(
+                        "PostgreSQL SCRAM server proof verification failed",
+                    )
                 })?;
                 self.state = State::AwaitingOk;
             }
@@ -175,16 +178,18 @@ impl<'a> Startup<'a> {
     }
 
     fn password(&self) -> Result<&'a [u8], Error> {
-        self.credentials.password.ok_or(Error::Authentication(
-            "PostgreSQL server requested a password",
-        ))
+        self.credentials
+            .password
+            .ok_or(Error::Postgres(PostgresError::Authentication(
+                "PostgreSQL server requested a password",
+            )))
     }
 
     fn cleartext_password(&mut self) -> Result<StartupAction<'_>, Error> {
         if !self.secure {
-            return Err(Error::Authentication(
+            return Err(Error::Postgres(PostgresError::Authentication(
                 "PostgreSQL cleartext password authentication requires TLS",
-            ));
+            )));
         }
         let bytes = self.password()?;
         if bytes.contains(&0) {
@@ -241,7 +246,7 @@ fn choose_scram(
 fn update_scram(mut scram: ScramSha256, challenge: &[u8]) -> Result<ScramSha256, Error> {
     scram
         .update(challenge)
-        .map_err(|_| Error::Authentication("invalid PostgreSQL SCRAM challenge"))?;
+        .map_err(|_| PostgresError::Authentication("invalid PostgreSQL SCRAM challenge"))?;
     Ok(scram)
 }
 
@@ -269,7 +274,7 @@ mod tests {
         let mut plain = Startup::new(CREDENTIALS, false, None);
         assert!(matches!(
             plain.accept(auth_frame(request)),
-            Err(Error::Authentication(_))
+            Err(Error::Postgres(PostgresError::Authentication(_)))
         ));
 
         let mut secure = Startup::new(CREDENTIALS, true, None);
@@ -336,7 +341,7 @@ mod tests {
             startup.accept(auth_frame(
                 b"\0\0\0\x0cv=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             )),
-            Err(Error::Authentication(_))
+            Err(Error::Postgres(PostgresError::Authentication(_)))
         ));
     }
 }

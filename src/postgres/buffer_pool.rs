@@ -2,14 +2,15 @@ use std::mem;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{Error, Response, ResultLayout, RowSource, Rows};
+use super::PostgresFormats;
+use crate::{Error, Response, RowSource, Rows};
 
 /// A shared cache of receive buffers for pooled PostgreSQL connections.
 ///
-/// Connections acquire a buffer for each exchange. Completed responses hold
-/// their buffer until drop. When no idle buffer is available, the pool
-/// creates one on demand. Limits apply to idle buffers, so retaining a
-/// response never holds up the next query.
+/// Connections reuse their buffer until a response takes it. The response
+/// holds that buffer until drop, and the connection acquires another on its
+/// next exchange. When no idle buffer is available, the pool creates one on
+/// demand. Limits apply to idle buffers.
 #[derive(Clone)]
 pub struct BufferPool {
     inner: Arc<BufferPoolInner>,
@@ -109,10 +110,11 @@ impl Drop for BufferLease {
 /// A query result that releases its receive buffer when dropped.
 ///
 /// Its rows and fields borrow this response. The connection can run another
-/// query or be dropped while this response is still in use.
+/// query or be dropped while this response is still in use. A per-column
+/// format slice supplied to a raw query is still borrowed.
 ///
 /// ```compile_fail,E0505
-/// use rowframe::PooledResponse;
+/// use rowframe::postgres::PooledResponse;
 ///
 /// fn recycle_too_early(response: PooledResponse<'_>) {
 ///     let row = response.rows().next().unwrap();
@@ -124,25 +126,30 @@ impl Drop for BufferLease {
 pub struct PooledResponse<'schema> {
     lease: BufferLease,
     range: Range<usize>,
-    layout: ResultLayout<'schema>,
+    formats: PostgresFormats<'schema>,
 }
 
 impl<'schema> PooledResponse<'schema> {
     pub(crate) fn new(
         lease: BufferLease,
         range: Range<usize>,
-        layout: ResultLayout<'schema>,
+        formats: PostgresFormats<'schema>,
     ) -> Self {
         Self {
             lease,
             range,
-            layout,
+            formats,
         }
     }
 
     /// Iterates over the rows in response order.
     pub fn rows(&self) -> Rows<'_> {
-        Response::new(&self.lease.buffer[self.range.clone()], self.layout).rows()
+        Response::new(&self.lease.buffer[self.range.clone()], self.formats).rows()
+    }
+
+    /// Count the rows on demand without reading their fields.
+    pub fn row_count(&self) -> usize {
+        self.rows().count()
     }
 }
 
@@ -175,7 +182,8 @@ mod tests {
         let pool = BufferPool::with_capacity_limit(2, 32, 128);
         let mut lease = pool.acquire().unwrap();
         lease.buffer.resize(1024, 0);
-        let response = PooledResponse::new(lease, 0..0, ResultLayout::Declared(&[]));
+        let response =
+            PooledResponse::new(lease, 0..0, super::super::PostgresFormat::Binary.into());
         drop(response);
 
         let idle = pool.inner.idle.lock().unwrap();

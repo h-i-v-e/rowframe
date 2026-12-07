@@ -8,16 +8,241 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 #[cfg(feature = "postgres-tls")]
-use crate::PostgresTlsConfig;
-use crate::{Error, Param, ParamType, PostgresCredentials, ResultLayout};
+use super::PostgresTlsConfig;
+use super::param::Parameters;
+use super::{
+    ExecuteResult, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, ToSql,
+};
+use crate::{Connection, Error, Response, Statement};
 
+#[cfg(any(feature = "postgres-tls", all(test, unix)))]
+use super::PostgresError;
 use super::auth::{Startup, StartupAction};
 use super::encode::{self, Part};
-use super::receive::{CompletedExchange, Exchange, Frame, Phase, Reader};
+use super::receive::{
+    CompletedExchange, Exchange, ExchangeOutput, Frame, Phase, Reader, ResultMode,
+};
 #[cfg(feature = "postgres-tls")]
 use super::tls;
+use super::{prepare_message, query_message};
 
 const WRITE_CHUNK: usize = 8192;
+
+/// A blocking PostgreSQL connection with a caller-owned receive buffer.
+#[must_use]
+pub struct PostgresConnection<'buffer> {
+    database: Database,
+    buffer: &'buffer mut Vec<u8>,
+    parameter_buffer: Vec<u8>,
+}
+
+impl<'buffer> PostgresConnection<'buffer> {
+    /// Connect over a Unix-domain socket using local peer or trust authentication.
+    /// `socket_path` names the socket file itself.
+    #[cfg(unix)]
+    pub fn connect_unix(
+        socket_path: impl AsRef<Path>,
+        user: &str,
+        database: &str,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let database = Database::connect_unix(socket_path.as_ref(), user, database, buffer)?;
+        Ok(Self {
+            database,
+            buffer,
+            parameter_buffer: Vec::new(),
+        })
+    }
+
+    /// Connect over plain TCP with SCRAM or MD5 authentication.
+    #[cfg(feature = "postgres-tcp")]
+    pub fn connect_tcp(
+        addr: impl ToSocketAddrs,
+        credentials: PostgresCredentials<'_>,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let database = Database::connect_tcp(addr, credentials, buffer)?;
+        Ok(Self {
+            database,
+            buffer,
+            parameter_buffer: Vec::new(),
+        })
+    }
+
+    /// Connect over verified TLS. The certificate must match `server_name`
+    /// and chain to a root in `tls_config`.
+    #[cfg(feature = "postgres-tls")]
+    pub fn connect_tls(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        credentials: PostgresCredentials<'_>,
+        tls_config: &PostgresTlsConfig,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let database = Database::connect_tls(addr, server_name, credentials, tls_config, buffer)?;
+        Ok(Self {
+            database,
+            buffer,
+            parameter_buffer: Vec::new(),
+        })
+    }
+
+    /// Execute a query with the field count read from each wire row.
+    ///
+    /// Use [`PostgresFormats::PerColumn`] to choose formats individually.
+    pub fn query_raw<'query>(
+        &'query mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        formats: impl Into<PostgresFormats<'query>>,
+    ) -> Result<Response<'query>, Error> {
+        let formats = formats.into();
+        let output = self.run(
+            sql,
+            params,
+            formats,
+            ResultMode::Rows(formats.expected_count()),
+        )?;
+        Ok(Response::new(&self.buffer[output.rows], formats))
+    }
+
+    /// Execute one SQL statement and return the row count reported by PostgreSQL.
+    pub fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<ExecuteResult, Error> {
+        self.run(
+            sql,
+            params,
+            PostgresFormat::Binary.into(),
+            ResultMode::Command,
+        )?
+        .command()
+    }
+
+    fn run(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        formats: PostgresFormats<'_>,
+        mode: ResultMode,
+    ) -> Result<ExchangeOutput, Error> {
+        let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
+        let parts = query_message(sql, params.as_slice(), &self.parameter_buffer, formats)?;
+        self.database
+            .exchange(self.buffer, Phase::ParseQuery, mode, parts)
+    }
+
+    /// Prepare with server-inferred parameter types and custom result formats.
+    ///
+    /// Binary bind values must match the types inferred by PostgreSQL.
+    pub fn prepare_raw<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        formats: impl Into<PostgresFormats<'schema>>,
+    ) -> Result<PostgresStatement<'conn, 'schema>, Error> {
+        self.prepare_with(sql, None, formats.into())
+    }
+
+    /// Prepare with declared parameter types and custom result formats.
+    ///
+    /// Supply one type per parameter, using [`ParamType::Infer`] for server inference.
+    pub fn prepare_typed_raw<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        parameter_types: &'schema [ParamType],
+        formats: impl Into<PostgresFormats<'schema>>,
+    ) -> Result<PostgresStatement<'conn, 'schema>, Error> {
+        self.prepare_with(sql, Some(parameter_types), formats.into())
+    }
+
+    fn prepare_with<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        parameter_types: Option<&'schema [ParamType]>,
+        formats: PostgresFormats<'schema>,
+    ) -> Result<PostgresStatement<'conn, 'schema>, Error> {
+        self.database
+            .prepare(self.buffer, sql, parameter_types.unwrap_or_default())?;
+        Ok(PostgresStatement {
+            database: &mut self.database,
+            buffer: self.buffer,
+            parameter_buffer: &mut self.parameter_buffer,
+            parameter_types,
+            formats,
+        })
+    }
+}
+
+impl Connection for PostgresConnection<'_> {
+    type Parameter<'a> = dyn ToSql + 'a;
+    type ParameterType = ParamType;
+
+    type Statement<'conn, 'schema>
+        = PostgresStatement<'conn, 'schema>
+    where
+        Self: 'conn;
+
+    fn query<'query>(
+        &'query mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Response<'query>, Error> {
+        self.query_raw(sql, params, PostgresFormat::Binary)
+    }
+
+    fn prepare(&mut self, sql: &str) -> Result<PostgresStatement<'_, 'static>, Error> {
+        self.prepare_raw(sql, PostgresFormat::Binary)
+    }
+
+    fn prepare_typed<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        parameter_types: &'schema [ParamType],
+    ) -> Result<PostgresStatement<'conn, 'schema>, Error> {
+        self.prepare_typed_raw(sql, parameter_types, PostgresFormat::Binary)
+    }
+}
+
+/// A prepared statement that borrows a blocking PostgreSQL connection.
+#[must_use]
+pub struct PostgresStatement<'conn, 'schema> {
+    database: &'conn mut Database,
+    buffer: &'conn mut Vec<u8>,
+    parameter_buffer: &'conn mut Vec<u8>,
+    parameter_types: Option<&'schema [ParamType]>,
+    formats: PostgresFormats<'schema>,
+}
+
+impl PostgresStatement<'_, '_> {
+    /// Execute the statement and return the row count reported by PostgreSQL.
+    pub fn execute(&mut self, params: &[&dyn ToSql]) -> Result<ExecuteResult, Error> {
+        self.run(params, PostgresFormat::Binary.into(), ResultMode::Command)?
+            .command()
+    }
+
+    fn run(
+        &mut self,
+        params: &[&dyn ToSql],
+        formats: PostgresFormats<'_>,
+        mode: ResultMode,
+    ) -> Result<ExchangeOutput, Error> {
+        let params = Parameters::new(params, self.parameter_types, self.parameter_buffer)?;
+        let parts = encode::execute(params.as_slice(), self.parameter_buffer, formats)?;
+        self.database
+            .exchange(self.buffer, Phase::Bind, mode, parts)
+    }
+}
+
+impl Statement for PostgresStatement<'_, '_> {
+    type Parameter<'a> = dyn ToSql + 'a;
+
+    fn query(&mut self, params: &[&dyn ToSql]) -> Result<Response<'_>, Error> {
+        let output = self.run(
+            params,
+            self.formats,
+            ResultMode::Rows(self.formats.expected_count()),
+        )?;
+        Ok(Response::new(&self.buffer[output.rows], self.formats))
+    }
+}
 
 enum Transport {
     #[cfg(unix)]
@@ -65,7 +290,7 @@ impl Write for Transport {
     }
 }
 
-pub(crate) struct Database {
+struct Database {
     stream: Option<Transport>,
     unread: Range<usize>,
     has_prepared: bool,
@@ -73,7 +298,7 @@ pub(crate) struct Database {
 
 impl Database {
     #[cfg(unix)]
-    pub(crate) fn connect(
+    fn connect_unix(
         socket_path: &Path,
         user: &str,
         database: &str,
@@ -90,7 +315,7 @@ impl Database {
     }
 
     #[cfg(feature = "postgres-tcp")]
-    pub(crate) fn connect_tcp(
+    fn connect_tcp(
         addr: impl ToSocketAddrs,
         credentials: PostgresCredentials<'_>,
         buffer: &mut Vec<u8>,
@@ -101,7 +326,7 @@ impl Database {
     }
 
     #[cfg(feature = "postgres-tls")]
-    pub(crate) fn connect_tls(
+    fn connect_tls(
         addr: impl ToSocketAddrs,
         server_name: &str,
         credentials: PostgresCredentials<'_>,
@@ -110,8 +335,8 @@ impl Database {
     ) -> Result<Self, Error> {
         let parts = encode::startup(credentials)?;
         let server_name = tls::server_name(server_name)?;
-        let mut connection =
-            rustls::ClientConnection::new(tls_config.rustls(), server_name).map_err(Error::Tls)?;
+        let mut connection = rustls::ClientConnection::new(tls_config.rustls(), server_name)
+            .map_err(PostgresError::Tls)?;
         let mut stream = connect_tcp(addr)?;
         stream.write_all(&tls::SSL_REQUEST)?;
         let mut response = [0];
@@ -163,42 +388,25 @@ impl Database {
         }
     }
 
-    pub(crate) fn query(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        sql: &str,
-        params: &[Param<'_>],
-        layout: ResultLayout<'_>,
-    ) -> Result<Range<usize>, Error> {
-        let parts = encode::query(sql, params, layout)?;
-        self.exchange(buffer, Phase::ParseQuery, layout.expected_count(), parts)
-    }
-
-    pub(crate) fn prepare(
+    fn prepare(
         &mut self,
         buffer: &mut Vec<u8>,
         sql: &str,
         parameter_types: &[ParamType],
-    ) -> Result<Statement<'_>, Error> {
-        let close_previous = self.has_prepared;
-        let parts = encode::prepare(sql, parameter_types, close_previous)?;
-        let phase = if close_previous {
-            Phase::Close
-        } else {
-            Phase::ParsePrepare
-        };
-        self.exchange(buffer, phase, None, parts)?;
+    ) -> Result<(), Error> {
+        let (phase, parts) = prepare_message(sql, parameter_types, self.has_prepared)?;
+        self.exchange(buffer, phase, ResultMode::Rows(None), parts)?;
         self.has_prepared = true;
-        Ok(Statement { database: self })
+        Ok(())
     }
 
     fn exchange<'a>(
         &mut self,
         buffer: &mut Vec<u8>,
         phase: Phase,
-        column_count: Option<usize>,
+        mode: ResultMode,
         parts: impl Iterator<Item = Part<'a>>,
-    ) -> Result<Range<usize>, Error> {
+    ) -> Result<ExchangeOutput, Error> {
         let mut stream = self
             .stream
             .take()
@@ -206,7 +414,7 @@ impl Database {
         write_parts(&mut stream, parts)?;
 
         let mut reader = Reader::new(buffer, std::mem::take(&mut self.unread));
-        let mut exchange = Exchange::new(phase, column_count);
+        let mut exchange = Exchange::new(phase, mode);
         loop {
             let frame =
                 read_frame(&mut stream, &mut reader).map_err(|error| exchange.read_error(error))?;
@@ -220,23 +428,6 @@ impl Database {
                 return result;
             }
         }
-    }
-}
-
-pub(crate) struct Statement<'db> {
-    database: &'db mut Database,
-}
-
-impl Statement<'_> {
-    pub(crate) fn query(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        params: &[Param<'_>],
-        layout: ResultLayout<'_>,
-    ) -> Result<Range<usize>, Error> {
-        let parts = encode::execute(params, layout)?;
-        self.database
-            .exchange(buffer, Phase::Bind, layout.expected_count(), parts)
     }
 }
 
@@ -294,7 +485,6 @@ fn read_frame<'a>(stream: &mut Transport, reader: &'a mut Reader<'_>) -> Result<
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{ColumnType, PostgresFormat, PostgresFormats};
 
     const EXECUTE_AND_SYNC: &[u8] = b"E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04";
     use std::time::Duration;
@@ -308,22 +498,24 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut database = Database {
-            stream: Some(Transport::Unix(socket)),
-            unread: 0..0,
-            has_prepared: false,
-        };
         let mut buffer = Vec::with_capacity(128);
         let capacity = buffer.capacity();
-        let params = [Param::I64(42)];
-        let layout = ResultLayout::Declared(&[ColumnType::I64]);
+        let mut connection = PostgresConnection {
+            database: Database {
+                stream: Some(Transport::Unix(socket)),
+                unread: 0..0,
+                has_prepared: false,
+            },
+            buffer: &mut buffer,
+            parameter_buffer: Vec::new(),
+        };
 
         server
             .write_all(b"E\0\0\0\x13SERROR\0C42601\0\0Z\0\0\0\x05IN\0\0\0\x05\0")
             .unwrap();
         assert!(matches!(
-            database.query(&mut buffer, "SELECT $1", &params, layout),
-            Err(Error::Postgres { sqlstate: Some(code) }) if &code == b"42601"
+            connection.query("SELECT $1", &[&42_i64]),
+            Err(Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. })) if &code == b"42601"
         ));
 
         const ROW: &[u8] = b"D\0\0\0\x12\0\x01\0\0\0\x08\0\0\0\0\0\0\0\x2a";
@@ -332,10 +524,17 @@ mod tests {
         server
             .write_all(b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I")
             .unwrap();
-        let range = database
-            .query(&mut buffer, "SELECT $1", &params, layout)
+        let response = connection.query("SELECT $1", &[&42_i64]).unwrap();
+        assert_eq!(response.row_count(), 1);
+        let field = response
+            .rows()
+            .next()
+            .unwrap()
+            .fields()
+            .next()
+            .unwrap()
             .unwrap();
-        assert!(buffer[range].windows(ROW.len()).any(|bytes| bytes == ROW));
+        assert_eq!(i64::try_from(field).unwrap(), 42);
         assert_eq!(buffer.capacity(), capacity);
 
         const QUERY: &[u8] = b"P\0\0\0\x15\0SELECT $1\0\0\x01\0\0\0\x14\
@@ -356,12 +555,16 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut database = Database {
-            stream: Some(Transport::Unix(socket)),
-            unread: 0..0,
-            has_prepared: false,
-        };
         let mut buffer = Vec::new();
+        let mut connection = PostgresConnection {
+            database: Database {
+                stream: Some(Transport::Unix(socket)),
+                unread: 0..0,
+                has_prepared: false,
+            },
+            buffer: &mut buffer,
+            parameter_buffer: Vec::new(),
+        };
 
         let cases: [(PostgresFormat, &[u8], &[u8]); 2] = [
             (
@@ -381,15 +584,16 @@ mod tests {
             server
                 .write_all(b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I")
                 .unwrap();
-            let range = database
-                .query(
-                    &mut buffer,
-                    "SELECT 1, 2",
-                    &[],
-                    ResultLayout::Postgres(PostgresFormats::Uniform(format)),
-                )
-                .unwrap();
-            assert!(buffer[range].windows(row.len()).any(|bytes| bytes == row));
+            let response = connection.query_raw("SELECT 1, 2", &[], format).unwrap();
+            assert_eq!(response.row_count(), 1);
+            let row = response.rows().next().unwrap();
+            let mut fields = row.fields();
+            for expected in [1, 2] {
+                let field = fields.next().unwrap().unwrap();
+                assert_eq!(field.format(), format);
+                assert_eq!(i32::try_from(field).unwrap(), expected);
+            }
+            assert!(fields.next().is_none());
 
             const PARSE: &[u8] = b"P\0\0\0\x13\0SELECT 1, 2\0\0\0";
             let mut received = [0; 64];

@@ -1,8 +1,7 @@
 use std::iter::once;
 
-use crate::{
-    Error, Param, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, ResultLayout,
-};
+use super::{EncodedParameter, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats};
+use crate::Error;
 
 const PROTOCOL_VERSION: [u8; 4] = 196_608_u32.to_be_bytes();
 const STARTUP_OPTIONS: &[u8] = b"client_encoding\0UTF8\0\0";
@@ -22,13 +21,6 @@ impl Part<'_> {
         match self {
             Self::Inline(bytes, length) => &bytes[..*length],
             Self::Borrowed(bytes) => bytes,
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Inline(_, length) => *length,
-            Self::Borrowed(bytes) => bytes.len(),
         }
     }
 
@@ -69,16 +61,17 @@ pub(super) fn startup<'a>(
 
 pub(super) fn query<'a>(
     sql: &'a str,
-    params: &'a [Param<'a>],
-    layout: ResultLayout<'a>,
+    params: &'a [EncodedParameter<'a>],
+    buffer: &'a [u8],
+    formats: PostgresFormats<'a>,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
     let parse = parse(
         UNNAMED,
         sql,
         params.len(),
-        params.iter().copied().map(Param::param_type),
+        params.iter().map(|param| param.ty),
     )?;
-    let bind = bind(UNNAMED, params, layout)?;
+    let bind = bind(UNNAMED, params, buffer, formats)?;
     Ok(parse
         .chain(bind)
         .chain(once(Part::Borrowed(EXECUTE_AND_SYNC))))
@@ -108,10 +101,11 @@ pub(super) fn prepare<'a>(
 }
 
 pub(super) fn execute<'a>(
-    params: &'a [Param<'a>],
-    layout: ResultLayout<'a>,
+    params: &'a [EncodedParameter<'a>],
+    buffer: &'a [u8],
+    formats: PostgresFormats<'a>,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
-    Ok(bind(PREPARED_NAME, params, layout)?.chain(once(Part::Borrowed(EXECUTE_AND_SYNC))))
+    Ok(bind(PREPARED_NAME, params, buffer, formats)?.chain(once(Part::Borrowed(EXECUTE_AND_SYNC))))
 }
 
 pub(super) fn password<'a>(
@@ -179,17 +173,10 @@ fn parse<'a>(
         Part::inline(count.to_be_bytes()),
     ]
     .into_iter()
-    .chain(types.map(|ty| Part::inline(ty.oid().to_be_bytes()))))
+    .chain(types.map(|ty| Part::inline(super::types::oid(ty).to_be_bytes()))))
 }
 
 impl PostgresFormat {
-    fn parameter(param: &Param<'_>) -> Self {
-        match param {
-            Param::Null | Param::TypedText { .. } => Self::Text,
-            _ => Self::Binary,
-        }
-    }
-
     fn bytes(self) -> [u8; 2] {
         match self {
             Self::Text => [0, 0],
@@ -244,32 +231,25 @@ impl FormatCodes {
 
 fn bind<'a>(
     name: &'static [u8],
-    params: &'a [Param<'a>],
-    layout: ResultLayout<'a>,
+    params: &'a [EncodedParameter<'a>],
+    buffer: &'a [u8],
+    formats: PostgresFormats<'a>,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
     let count = parameter_count(params.len())?;
-    let param_formats = FormatCodes::new(count, params.iter().map(PostgresFormat::parameter));
-    let column_count = u16::try_from(layout.expected_count().unwrap_or(0))
-        .map_err(|_| Error::InvalidInput("too many PostgreSQL result columns"))?;
-    let (result_formats, result_column_formats): (_, &[_]) = match layout {
-        ResultLayout::Declared([])
-        | ResultLayout::Postgres(PostgresFormats::Uniform(PostgresFormat::Text)) => {
-            (FormatCodes::DefaultText, &[])
-        }
-        ResultLayout::Declared(_)
-        | ResultLayout::Postgres(PostgresFormats::Uniform(PostgresFormat::Binary)) => {
-            (FormatCodes::AllBinary, &[])
-        }
-        ResultLayout::Postgres(PostgresFormats::PerColumn(formats)) => {
+    let param_formats = FormatCodes::new(count, params.iter().map(|param| param.format));
+    let (result_formats, result_column_formats): (_, &[_]) = match formats {
+        PostgresFormats::Uniform(PostgresFormat::Text) => (FormatCodes::DefaultText, &[]),
+        PostgresFormats::Uniform(PostgresFormat::Binary) => (FormatCodes::AllBinary, &[]),
+        PostgresFormats::PerColumn(formats) => {
+            let column_count = u16::try_from(formats.len())
+                .map_err(|_| Error::InvalidInput("too many PostgreSQL result columns"))?;
             (FormatCodes::PerField(column_count), formats)
         }
     };
 
     let parameter_lengths = params
         .iter()
-        .copied()
-        .map(parameter_value)
-        .flat_map(|value| [4, value.as_ref().map_or(0, Part::len)]);
+        .flat_map(|param| [4, param.bytes(buffer).map_or(0, <[u8]>::len)]);
     let length = message_length(
         [
             UNNAMED.len(),
@@ -281,15 +261,12 @@ fn bind<'a>(
         .into_iter()
         .chain(parameter_lengths),
     )?;
-    let value_parts = params
-        .iter()
-        .copied()
-        .map(parameter_value)
-        .flat_map(|value| {
-            // The Bind message length above bounds each individual parameter length.
-            let length = value.as_ref().map_or(-1, |value| value.len() as i32);
-            once(Part::inline(length.to_be_bytes())).chain(value)
-        });
+    let value_parts = params.iter().flat_map(|param| {
+        let value = param.bytes(buffer);
+        // The Bind message length above bounds each individual parameter length.
+        let length = value.map_or(-1, |bytes| bytes.len() as i32);
+        once(Part::inline(length.to_be_bytes())).chain(value.map(Part::Borrowed))
+    });
 
     Ok([
         Part::header(b'B', length),
@@ -297,32 +274,10 @@ fn bind<'a>(
         Part::Borrowed(name),
     ]
     .into_iter()
-    .chain(param_formats.parts(params.iter().map(PostgresFormat::parameter)))
+    .chain(param_formats.parts(params.iter().map(|param| param.format)))
     .chain(once(Part::inline(count.to_be_bytes())))
     .chain(value_parts)
     .chain(result_formats.parts(result_column_formats.iter().copied())))
-}
-
-fn parameter_value(param: Param<'_>) -> Option<Part<'_>> {
-    Some(match param {
-        Param::Null
-        | Param::TypedText { value: None, .. }
-        | Param::TypedBinary { value: None, .. } => return None,
-        Param::I16(value) => Part::inline(value.to_be_bytes()),
-        Param::I32(value) => Part::inline(value.to_be_bytes()),
-        Param::I64(value) => Part::inline(value.to_be_bytes()),
-        Param::F32(value) => Part::inline(value.to_be_bytes()),
-        Param::F64(value) => Part::inline(value.to_be_bytes()),
-        Param::Bool(value) => Part::inline([u8::from(value)]),
-        Param::Text(value)
-        | Param::TypedText {
-            value: Some(value), ..
-        } => Part::Borrowed(value.as_bytes()),
-        Param::Blob(value)
-        | Param::TypedBinary {
-            value: Some(value), ..
-        } => Part::Borrowed(value),
-    })
 }
 
 #[cfg(test)]
@@ -360,30 +315,18 @@ mod tests {
     #[test]
     fn extended_query_encodes_oids_mixed_formats_and_typed_nulls() {
         let params = [
-            Param::TypedText {
-                ty: ParamType::Numeric,
-                value: Some("1.2"),
-            },
-            Param::TypedBinary {
-                ty: ParamType::Boolean,
-                value: Some(b"\x01"),
-            },
-            Param::TypedText {
-                ty: ParamType::Text,
-                value: None,
-            },
-            Param::TypedBinary {
-                ty: ParamType::Bytea,
-                value: None,
-            },
+            EncodedParameter::text(super::super::types::Numeric, Some("1.2")),
+            EncodedParameter::binary(ParamType::Boolean, Some(b"\x01")),
+            EncodedParameter::text(ParamType::Text, None),
+            EncodedParameter::binary(ParamType::Blob, None),
         ];
         let formats = [
             PostgresFormat::Text,
             PostgresFormat::Binary,
             PostgresFormat::Text,
         ];
-        let layout = ResultLayout::Postgres(PostgresFormats::PerColumn(&formats));
-        let bytes = wire_bytes(query("select $1, $2, $3, $4", &params, layout).unwrap());
+        let formats = PostgresFormats::PerColumn(&formats);
+        let bytes = wire_bytes(query("select $1, $2, $3, $4", &params, &[], formats).unwrap());
 
         assert_eq!(
             bytes,
@@ -405,9 +348,10 @@ mod tests {
                 .as_slice()
         );
 
-        let params = [Param::I16(42)];
-        let layout = ResultLayout::Postgres(PostgresFormats::Uniform(PostgresFormat::Binary));
-        let bytes = wire_bytes(execute(&params, layout).unwrap());
+        let mut buffer = Vec::new();
+        let params = super::super::param::Parameters::new(&[&42_i16], None, &mut buffer).unwrap();
+        let formats = PostgresFormat::Binary.into();
+        let bytes = wire_bytes(execute(params.as_slice(), &buffer, formats).unwrap());
         assert_eq!(
             bytes,
             b"B\0\0\0\x1e\0rowframe\0\0\x01\0\x01\0\x01\0\0\0\x02\0\x2a\0\x01\0\x01\

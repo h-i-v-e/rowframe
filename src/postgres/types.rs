@@ -1,30 +1,22 @@
-use std::fmt;
+//! PostgreSQL parameter types identified by their wire protocol OIDs.
+//!
+//! The named types come from the [PostgreSQL type catalog], including arrays
+//! and pseudo-types. Type availability depends on the server.
+//!
+//! [PostgreSQL type catalog]: https://github.com/postgres/postgres/blob/13a3222f3691eff3be8f9b62e5dceef24ae5ed78/src/include/catalog/pg_type.dat
 
-/// A PostgreSQL parameter type sent as an OID in a Parse message.
-///
-/// The named types come from the [PostgreSQL 19 type catalog], including
-/// statically assigned array types and pseudo-types. Type availability
-/// and use as a parameter depend on the server.
-///
-/// [PostgreSQL 19 type catalog]: https://github.com/postgres/postgres/blob/13a3222f3691eff3be8f9b62e5dceef24ae5ed78/src/include/catalog/pg_type.dat
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct ParamType(u32);
+#![allow(non_upper_case_globals)]
 
-impl ParamType {
-    /// Constructs a parameter type from an explicit OID.
-    ///
-    /// OID zero is equivalent to [`Self::Infer`].
-    #[inline]
-    pub const fn from_oid(oid: u32) -> Self {
-        Self(oid)
-    }
+use super::ParamType;
 
-    /// Returns the parameter type OID used by the PostgreSQL wire protocol.
-    #[inline]
-    pub const fn oid(self) -> u32 {
-        self.0
-    }
+/// Construct a parameter type from an explicit PostgreSQL OID.
+pub const fn from_oid(oid: u32) -> ParamType {
+    ParamType::from_code(oid)
+}
+
+/// Return the PostgreSQL wire protocol OID for a parameter type.
+pub const fn oid(ty: ParamType) -> u32 {
+    ty.code()
 }
 
 macro_rules! param_types {
@@ -34,32 +26,46 @@ macro_rules! param_types {
             $(, $array:ident = $array_oid:literal)?;
         )*
     ) => {
-        #[allow(non_upper_case_globals)]
-        impl ParamType {
-            /// Let PostgreSQL infer the parameter type from its SQL context.
-            pub const Infer: Self = Self(0);
+        $(
+            #[doc = concat!("PostgreSQL catalog type `", $catalog_name, "`.")]
+            pub const $variant: ParamType = from_oid($oid);
             $(
-                #[doc = concat!("PostgreSQL catalog type `", $catalog_name, "`.")]
-                pub const $variant: Self = Self($oid);
-                $(
-                    #[doc = concat!("PostgreSQL array of catalog type `", $catalog_name, "`.")]
-                    pub const $array: Self = Self($array_oid);
-                )?
-            )*
-        }
+                #[doc = concat!("PostgreSQL array of catalog type `", $catalog_name, "`.")]
+                pub const $array: ParamType = from_oid($array_oid);
+            )?
+        )*
 
-        impl fmt::Debug for ParamType {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match *self {
-                    Self::Infer => f.write_str("Infer"),
-                    $(
-                        Self::$variant => f.write_str(stringify!($variant)),
-                        $(Self::$array => f.write_str(stringify!($array)),)?
-                    )*
-                    Self(oid) => f.debug_tuple("ParamType").field(&oid).finish(),
-                }
+        pub(crate) fn name(code: u32) -> Option<&'static str> {
+            match code {
+                $(
+                    $oid => Some(stringify!($variant)),
+                    $($array_oid => Some(stringify!($array)),)?
+                )*
+                _ => None,
             }
         }
+
+        #[cfg(feature = "postgres-array")]
+        pub(super) fn array_type(element: ParamType) -> Option<(ParamType, &'static str)> {
+            match element {
+                $($($variant => Some(($array, $catalog_name)),)?)*
+                _ => None,
+            }
+        }
+
+        #[cfg(feature = "postgres-array")]
+        pub(super) fn array_element(array: ParamType) -> Option<ParamType> {
+            match array {
+                $($($array => Some($variant),)?)*
+                _ => None,
+            }
+        }
+
+        #[cfg(feature = "postgres-array")]
+        pub(super) fn is_catalog_name(name: &str) -> bool {
+            matches!(name, $($catalog_name)|*)
+        }
+
     };
 }
 
@@ -152,8 +158,7 @@ param_types! {
     TimestampTzMultirange = 4534, "tstzmultirange", TimestampTzMultirangeArray = 6153;
     DateMultirange = 4535, "datemultirange", DateMultirangeArray = 6155;
     BigIntMultirange = 4536, "int8multirange", BigIntMultirangeArray = 6157;
-    Record = 2249, "record";
-    RecordArray = 2287, "_record";
+    Record = 2249, "record", RecordArray = 2287;
     CString = 2275, "cstring", CStringArray = 1263;
     Any = 2276, "any";
     AnyArray = 2277, "anyarray";
@@ -183,26 +188,29 @@ param_types! {
 
 #[cfg(test)]
 mod tests {
-    use super::ParamType;
+    use super::*;
 
     #[test]
     fn maps_parameter_types_to_wire_oids() {
-        const INTEGER_OID: u32 = ParamType::Integer.oid();
-        assert_eq!(INTEGER_OID, 23);
-        assert_eq!(ParamType::Infer.oid(), 0);
-        assert_eq!(ParamType::IntegerArray.oid(), 1007);
-        assert_eq!(ParamType::IntegerRange.oid(), 3904);
-        assert_eq!(ParamType::RecordArray.oid(), 2287);
-        assert_eq!(ParamType::RegDatabaseArray.oid(), 6491);
-        assert_eq!(ParamType::Oid8Array.oid(), 6442);
-        assert_eq!(ParamType::from_oid(u32::MAX).oid(), u32::MAX);
-        assert_eq!(ParamType::from_oid(0), ParamType::Infer);
-        assert_eq!(ParamType::from_oid(23), ParamType::Integer);
-    }
-
-    #[test]
-    fn param_type_has_the_layout_of_an_oid() {
-        assert_eq!(size_of::<ParamType>(), size_of::<u32>());
-        assert_eq!(align_of::<ParamType>(), align_of::<u32>());
+        assert_eq!(oid(ParamType::Infer), 0);
+        assert_eq!(oid(IntegerArray), 1007);
+        assert_eq!(oid(IntegerRange), 3904);
+        assert_eq!(oid(RecordArray), 2287);
+        assert_eq!(oid(RegDatabaseArray), 6491);
+        assert_eq!(oid(Oid8Array), 6442);
+        assert_eq!(oid(from_oid(u32::MAX)), u32::MAX);
+        assert_eq!(from_oid(0), ParamType::Infer);
+        for (common, postgres) in [
+            (ParamType::Boolean, Boolean),
+            (ParamType::Blob, Bytea),
+            (ParamType::BigInt, BigInt),
+            (ParamType::SmallInt, SmallInt),
+            (ParamType::Integer, Integer),
+            (ParamType::Text, Text),
+            (ParamType::Real, Real),
+            (ParamType::DoublePrecision, DoublePrecision),
+        ] {
+            assert_eq!(common, postgres);
+        }
     }
 }

@@ -5,7 +5,8 @@ use std::future::Future;
 use ::deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{Error, PooledPostgresConnection, PostgresTransactionStatus};
+use super::{PooledPostgresConnection, PostgresTransactionStatus};
+use crate::Error;
 
 /// Recycling policy for a healthy connection outside a transaction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

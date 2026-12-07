@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use super::PostgresError;
 use crate::Error;
 
 const BUFFER_CHUNK: usize = 8192;
@@ -97,33 +98,106 @@ pub enum PostgresTransactionStatus {
     FailedTransaction,
 }
 
+/// The row count reported when executing a SQL statement.
+#[derive(Clone, Copy, Debug)]
+pub struct ExecuteResult {
+    rows_affected: u64,
+    #[cfg(feature = "postgres-async")]
+    transaction_command: TransactionCommand,
+}
+
+impl ExecuteResult {
+    /// Create a result from a row count reported by the backend.
+    pub const fn from_rows_affected(rows_affected: u64) -> Self {
+        Self {
+            rows_affected,
+            #[cfg(feature = "postgres-async")]
+            transaction_command: TransactionCommand::Other,
+        }
+    }
+
+    /// Return the row count reported by the backend, or zero if the command has no row count.
+    pub const fn rows_affected(&self) -> u64 {
+        self.rows_affected
+    }
+
+    #[cfg(feature = "postgres-async")]
+    pub(super) fn command_is(&self, expected: TransactionCommand) -> bool {
+        self.transaction_command == expected
+    }
+}
+
+#[cfg(feature = "postgres-async")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TransactionCommand {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    Release,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ResultMode {
+    Rows(Option<usize>),
+    Command,
+}
+
+#[derive(Debug)]
+pub(super) struct ExchangeOutput {
+    pub(super) rows: Range<usize>,
+    command: Option<ExecuteResult>,
+}
+
+impl ExchangeOutput {
+    pub(super) fn command(self) -> Result<ExecuteResult, Error> {
+        self.command
+            .ok_or(Error::Protocol("missing PostgreSQL command completion"))
+    }
+}
+
 pub(super) struct CompletedExchange {
     pub(super) status: PostgresTransactionStatus,
-    pub(super) result: Result<Range<usize>, Error>,
+    pub(super) result: Result<ExchangeOutput, Error>,
 }
 
 pub(super) struct Exchange {
     phase: Phase,
-    expected_columns: Option<usize>,
+    mode: ResultMode,
+    command: Option<ExecuteResult>,
     server_error: Option<Error>,
     result_error: Option<Error>,
 }
 
 impl Exchange {
-    pub(super) fn new(phase: Phase, expected_columns: Option<usize>) -> Self {
+    pub(super) fn new(phase: Phase, mode: ResultMode) -> Self {
         Self {
             phase,
-            expected_columns,
+            mode,
+            command: None,
             server_error: None,
             result_error: None,
         }
     }
 
-    // Only a complete exchange can return a reusable query or server error.
     pub(super) fn accept(&mut self, frame: Frame<'_>) -> Result<Option<CompletedExchange>, Error> {
+        self.accept_with_notifications(frame, |_| Ok(()))
+    }
+
+    // Only a complete exchange can return a reusable query or server error.
+    pub(super) fn accept_with_notifications(
+        &mut self,
+        frame: Frame<'_>,
+        on_notification: impl FnOnce(&[u8]) -> Result<(), Error>,
+    ) -> Result<Option<CompletedExchange>, Error> {
         match frame.tag {
             // PostgreSQL may send these asynchronously alongside any response.
-            b'N' | b'A' => return Ok(None),
+            b'N' => return Ok(None),
+            b'A' => {
+                on_notification(frame.body)?;
+                return Ok(None);
+            }
             b'S' => {
                 read_parameter_status(frame.body)?;
                 return Ok(None);
@@ -137,9 +211,15 @@ impl Exchange {
                 let result = if let Some(error) = self.server_error.take() {
                     Err(error)
                 } else if matches!(self.phase, Phase::Ready) {
-                    self.result_error
-                        .take()
-                        .map_or_else(|| Ok(0..frame.start), Err)
+                    self.result_error.take().map_or_else(
+                        || {
+                            Ok(ExchangeOutput {
+                                rows: 0..frame.start,
+                                command: self.command,
+                            })
+                        },
+                        Err,
+                    )
                 } else {
                     return Err(Error::Protocol("incomplete PostgreSQL response"));
                 };
@@ -159,7 +239,8 @@ impl Exchange {
             (Phase::Bind, b'2', []) => Phase::Execute,
             (Phase::Execute, b'D', body) => {
                 let count = data_row_column_count(body)?;
-                if let Some(expected) = self.expected_columns.filter(|&expected| expected != count)
+                if let ResultMode::Rows(Some(expected)) = self.mode
+                    && expected != count
                 {
                     self.result_error.get_or_insert(Error::ColumnCount {
                         expected,
@@ -168,9 +249,13 @@ impl Exchange {
                 }
                 Phase::Execute
             }
-            (Phase::Execute, b'C', body)
-                if c_string(body).is_some_and(|(_, rest)| rest.is_empty()) =>
-            {
+            (Phase::Execute, b'C', body) => {
+                let Some((tag, [])) = c_string(body) else {
+                    return Err(Error::Protocol("invalid PostgreSQL CommandComplete"));
+                };
+                if matches!(self.mode, ResultMode::Command) {
+                    self.command = Some(read_command_tag(tag)?);
+                }
                 Phase::Ready
             }
             (Phase::Execute, b'I', []) => {
@@ -189,6 +274,51 @@ impl Exchange {
             error
         }
     }
+}
+
+fn read_command_tag(tag: &[u8]) -> Result<ExecuteResult, Error> {
+    if tag.is_empty() {
+        return Err(Error::Protocol("empty PostgreSQL command tag"));
+    }
+
+    let mut parts = tag.split(|&byte| byte == b' ');
+    let rows_affected = match parts.next() {
+        Some(b"INSERT") => {
+            let oid = read_command_count(parts.next())?;
+            if u32::try_from(oid).is_err() {
+                return Err(Error::Protocol("invalid PostgreSQL INSERT command OID"));
+            }
+            read_command_count(parts.next())?
+        }
+        Some(b"COPY" | b"DELETE" | b"FETCH" | b"MERGE" | b"MOVE" | b"SELECT" | b"UPDATE") => {
+            read_command_count(parts.next())?
+        }
+        _ => {
+            return Ok(ExecuteResult {
+                rows_affected: 0,
+                #[cfg(feature = "postgres-async")]
+                transaction_command: match tag {
+                    b"BEGIN" => TransactionCommand::Begin,
+                    b"COMMIT" => TransactionCommand::Commit,
+                    b"ROLLBACK" => TransactionCommand::Rollback,
+                    b"SAVEPOINT" => TransactionCommand::Savepoint,
+                    b"RELEASE" => TransactionCommand::Release,
+                    _ => TransactionCommand::Other,
+                },
+            });
+        }
+    };
+    if parts.next().is_some() {
+        return Err(Error::Protocol("invalid PostgreSQL command row count"));
+    }
+    Ok(ExecuteResult::from_rows_affected(rows_affected))
+}
+
+fn read_command_count(bytes: Option<&[u8]>) -> Result<u64, Error> {
+    bytes
+        .filter(|bytes| !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok()?.parse().ok())
+        .ok_or(Error::Protocol("invalid PostgreSQL command row count"))
 }
 
 fn data_row_column_count(body: &[u8]) -> Result<usize, Error> {
@@ -234,22 +364,37 @@ pub(super) fn read_parameter_status(body: &[u8]) -> Result<(), Error> {
 
 pub(super) fn read_server_error(mut body: &[u8]) -> Result<Error, Error> {
     let mut sqlstate = None;
+    let mut constraint = None;
     while let Some((&field, rest)) = body.split_first() {
         if field == 0 {
             return if rest.is_empty() {
-                Ok(Error::Postgres { sqlstate })
+                Ok(PostgresError::Server {
+                    sqlstate,
+                    constraint: constraint.map(Box::from),
+                }
+                .into())
             } else {
                 Err(Error::Protocol("trailing PostgreSQL ErrorResponse bytes"))
             };
         }
         let (value, rest) =
             c_string(rest).ok_or(Error::Protocol("invalid PostgreSQL ErrorResponse"))?;
-        if field == b'C' {
-            sqlstate = Some(
-                value
-                    .try_into()
-                    .map_err(|_| Error::Protocol("invalid PostgreSQL SQLSTATE"))?,
-            );
+        match field {
+            b'C' => {
+                sqlstate = value.try_into().ok().filter(|code: &[u8; 5]| {
+                    code.iter()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                });
+                if sqlstate.is_none() {
+                    return Err(Error::Protocol("invalid PostgreSQL SQLSTATE"));
+                }
+            }
+            b'n' => {
+                let name = std::str::from_utf8(value)
+                    .map_err(|_| Error::Protocol("invalid PostgreSQL constraint name encoding"))?;
+                constraint = Some(name);
+            }
+            _ => {}
         }
         body = rest;
     }
@@ -301,24 +446,24 @@ mod tests {
             tag: b'E',
             body: b"C42601\0\0",
         };
-        let mut disconnected = Exchange::new(Phase::ParseQuery, None);
+        let mut disconnected = Exchange::new(Phase::ParseQuery, ResultMode::Rows(None));
         assert!(disconnected.accept(server_error()).unwrap().is_none());
         assert!(matches!(
             disconnected.read_error(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-            Error::Postgres { sqlstate: Some(code) } if &code == b"42601"
+            Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. }) if &code == b"42601"
         ));
 
-        let mut recovered = Exchange::new(Phase::ParseQuery, None);
+        let mut recovered = Exchange::new(Phase::ParseQuery, ResultMode::Rows(None));
         assert!(recovered.accept(server_error()).unwrap().is_none());
         assert!(matches!(
             recovered.accept(Frame { start: 13, tag: b'Z', body: b"E" }),
             Ok(Some(CompletedExchange {
                 status: PostgresTransactionStatus::FailedTransaction,
-                result: Err(Error::Postgres { sqlstate: Some(code) }),
+                result: Err(Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. })),
             })) if &code == b"42601"
         ));
 
-        let mut incomplete = Exchange::new(Phase::ParseQuery, None);
+        let mut incomplete = Exchange::new(Phase::ParseQuery, ResultMode::Rows(None));
         assert!(matches!(
             incomplete.accept(Frame {
                 start: 0,
@@ -327,5 +472,72 @@ mod tests {
             }),
             Err(Error::Protocol("incomplete PostgreSQL response"))
         ));
+    }
+
+    #[test]
+    fn parses_postgres_command_counts() {
+        for (tag, expected) in [
+            (&b"INSERT 0 42"[..], 42),
+            (b"INSERT 123 3", 3),
+            (b"UPDATE 0", 0),
+            (b"DELETE 18446744073709551615", u64::MAX),
+            (b"MERGE 5", 5),
+            (b"SELECT 8", 8),
+            (b"COPY 9", 9),
+            (b"MOVE 4", 4),
+            (b"FETCH 7", 7),
+            (b"CREATE TABLE", 0),
+        ] {
+            assert_eq!(read_command_tag(tag).unwrap().rows_affected(), expected);
+        }
+
+        for tag in [
+            &b""[..],
+            b"INSERT 2",
+            b"INSERT 4294967296 1",
+            b"INSERT OID 1",
+            b"UPDATE",
+            b"UPDATE  1",
+            b"UPDATE +1",
+            b"UPDATE -1",
+            b"UPDATE 1 2",
+            b"DELETE 18446744073709551616",
+        ] {
+            assert!(matches!(read_command_tag(tag), Err(Error::Protocol(_))));
+        }
+    }
+
+    #[test]
+    fn exchange_uses_command_metadata_only_for_execute() {
+        let complete = || Frame {
+            start: 0,
+            tag: b'C',
+            body: b"INSERT 0 42\0",
+        };
+        let ready = || Frame {
+            start: 17,
+            tag: b'Z',
+            body: b"I",
+        };
+        let mut query = Exchange::new(Phase::Execute, ResultMode::Rows(None));
+        assert!(query.accept(complete()).unwrap().is_none());
+        let output = query.accept(ready()).unwrap().unwrap().result.unwrap();
+        assert_eq!(output.rows, 0..17);
+        assert!(output.command.is_none());
+
+        let mut command = Exchange::new(Phase::Execute, ResultMode::Command);
+        assert!(command.accept(complete()).unwrap().is_none());
+        let output = command.accept(ready()).unwrap().unwrap().result.unwrap();
+        assert_eq!(output.command().unwrap().rows_affected(), 42);
+    }
+
+    #[test]
+    fn exposes_constraint_and_sqlstate_from_postgres_error() {
+        let response = b"SERROR\0C23505\0Mduplicate key\0nfilm_title_key\0\0";
+        let Error::Postgres(error) = read_server_error(response).unwrap() else {
+            panic!("expected PostgreSQL error");
+        };
+        assert_eq!(error.sqlstate(), Some("23505"));
+        assert_eq!(error.constraint(), Some("film_title_key"));
     }
 }

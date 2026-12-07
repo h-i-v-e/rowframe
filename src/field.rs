@@ -1,10 +1,55 @@
 use std::str::{self, FromStr};
 
-use crate::{Error, PostgresFormat};
+use crate::Error;
+
+/// The encoding of a field in the result buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldFormat {
+    /// The value is encoded as text.
+    Text,
+    /// The value is encoded as binary bytes.
+    Binary,
+}
+
+/// Uniform or per-column field encodings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldFormats<'a> {
+    /// One format for all fields, with the column count read from the wire.
+    Uniform(FieldFormat),
+    /// A format per column, in result order.
+    #[cfg_attr(
+        not(any(all(feature = "postgres", unix), feature = "postgres-tcp", test)),
+        allow(dead_code)
+    )]
+    PerColumn(&'a [FieldFormat]),
+}
+
+impl From<FieldFormat> for FieldFormats<'_> {
+    fn from(format: FieldFormat) -> Self {
+        Self::Uniform(format)
+    }
+}
+
+impl FieldFormats<'_> {
+    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+    pub(crate) fn expected_count(self) -> Option<usize> {
+        match self {
+            Self::Uniform(_) => None,
+            Self::PerColumn(formats) => Some(formats.len()),
+        }
+    }
+
+    pub(crate) fn format(self, column: usize) -> FieldFormat {
+        match self {
+            Self::Uniform(format) => format,
+            Self::PerColumn(formats) => formats[column],
+        }
+    }
+}
 
 /// A nullable field borrowed from a response.
 ///
-/// Use `TryInto` to decode a value or borrow UTF-8 text or raw bytes.
+/// Use [`FromSql`] or `TryInto` to decode a value or borrow UTF-8 text or raw bytes.
 /// A plain target returns [`Error::NullField`] for SQL NULL. An `Option<T>`
 /// target returns `None` for NULL and decodes other values as `T`.
 ///
@@ -26,11 +71,24 @@ use crate::{Error, PostgresFormat};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field<'a> {
     value: Option<&'a [u8]>,
-    format: PostgresFormat,
+    format: FieldFormat,
+}
+
+/// A Rust value that can be decoded from a SQL field.
+pub trait FromSql<'row>: Sized {
+    /// Decode a value and, where supported, borrow from the row's buffer.
+    fn from_sql(field: Field<'row>) -> Result<Self, Error>;
+
+    /// Decode with a PostgreSQL type name supplied by the caller, if available.
+    ///
+    /// The default uses the field's wire format and payload alone.
+    fn from_sql_typed(field: Field<'row>, _postgres_type: &str) -> Result<Self, Error> {
+        Self::from_sql(field)
+    }
 }
 
 impl<'a> Field<'a> {
-    pub(crate) const fn new(value: Option<&'a [u8]>, format: PostgresFormat) -> Self {
+    pub(crate) const fn new(value: Option<&'a [u8]>, format: FieldFormat) -> Self {
         Self { value, format }
     }
 
@@ -40,7 +98,7 @@ impl<'a> Field<'a> {
     }
 
     /// Return the wire format used for this field.
-    pub const fn format(self) -> PostgresFormat {
+    pub const fn format(self) -> FieldFormat {
         self.format
     }
 
@@ -53,6 +111,17 @@ impl<'a> Field<'a> {
         self.value.ok_or(Error::NullField)
     }
 
+    fn optional<T>(
+        self,
+        decode: impl FnOnce(Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if self.is_null() {
+            Ok(None)
+        } else {
+            decode(self).map(Some)
+        }
+    }
+
     fn number<T: FromStr>(
         self,
         target: &'static str,
@@ -60,8 +129,8 @@ impl<'a> Field<'a> {
     ) -> Result<T, Error> {
         let bytes = self.required()?;
         match self.format {
-            PostgresFormat::Text => parse(bytes),
-            PostgresFormat::Binary => binary(bytes),
+            FieldFormat::Text => parse(bytes),
+            FieldFormat::Binary => binary(bytes),
         }
         .ok_or(Error::DecodeField { target })
     }
@@ -69,12 +138,22 @@ impl<'a> Field<'a> {
     fn postgres_char(self, target: &'static str) -> Result<u8, Error> {
         match (self.format, self.required()?) {
             (_, [value]) => Ok(*value),
-            (PostgresFormat::Text, []) => Ok(0),
-            (PostgresFormat::Text, [b'\\', a @ b'2'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
+            (FieldFormat::Text, []) => Ok(0),
+            (FieldFormat::Text, [b'\\', a @ b'2'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
                 Ok((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'))
             }
             _ => Err(Error::DecodeField { target }),
         }
+    }
+}
+
+impl<'a, T: FromSql<'a>> FromSql<'a> for Option<T> {
+    fn from_sql(field: Field<'a>) -> Result<Self, Error> {
+        field.optional(T::from_sql)
+    }
+
+    fn from_sql_typed(field: Field<'a>, postgres_type: &str) -> Result<Self, Error> {
+        field.optional(|field| T::from_sql_typed(field, postgres_type))
     }
 }
 
@@ -85,26 +164,18 @@ where
     type Error = Error;
 
     fn try_from(field: Field<'a>) -> Result<Self, Self::Error> {
-        if field.is_null() {
-            Ok(None)
-        } else {
-            T::try_from(field).map(Some)
-        }
+        field.optional(T::try_from)
     }
 }
 
-impl<'a> TryFrom<Field<'a>> for &'a [u8] {
-    type Error = Error;
-
-    fn try_from(field: Field<'a>) -> Result<Self, Self::Error> {
+impl<'a> FromSql<'a> for &'a [u8] {
+    fn from_sql(field: Field<'a>) -> Result<Self, Error> {
         field.required()
     }
 }
 
-impl<'a, const N: usize> TryFrom<Field<'a>> for &'a [u8; N] {
-    type Error = Error;
-
-    fn try_from(field: Field<'a>) -> Result<Self, Self::Error> {
+impl<'a, const N: usize> FromSql<'a> for &'a [u8; N] {
+    fn from_sql(field: Field<'a>) -> Result<Self, Error> {
         field
             .required()?
             .try_into()
@@ -112,62 +183,48 @@ impl<'a, const N: usize> TryFrom<Field<'a>> for &'a [u8; N] {
     }
 }
 
-impl<'a> TryFrom<Field<'a>> for &'a str {
-    type Error = Error;
-
-    fn try_from(field: Field<'a>) -> Result<Self, Self::Error> {
+impl<'a> FromSql<'a> for &'a str {
+    fn from_sql(field: Field<'a>) -> Result<Self, Error> {
         str::from_utf8(field.required()?).map_err(|_| Error::DecodeField { target: "&str" })
     }
 }
 
-impl TryFrom<Field<'_>> for String {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
-        <&str>::try_from(field).map(str::to_owned)
+impl FromSql<'_> for String {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
+        <&str>::from_sql(field).map(str::to_owned)
     }
 }
 
-impl TryFrom<Field<'_>> for Vec<u8> {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
-        <&[u8]>::try_from(field).map(<[u8]>::to_vec)
+impl FromSql<'_> for Vec<u8> {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
+        <&[u8]>::from_sql(field).map(<[u8]>::to_vec)
     }
 }
 
-impl TryFrom<Field<'_>> for char {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+impl FromSql<'_> for char {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
         parse(field.required()?).ok_or(Error::DecodeField { target: "char" })
     }
 }
 
-impl TryFrom<Field<'_>> for bool {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+impl FromSql<'_> for bool {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
         match (field.format, field.required()?) {
-            (PostgresFormat::Text, b"t" | b"true") | (PostgresFormat::Binary, [1]) => Ok(true),
-            (PostgresFormat::Text, b"f" | b"false") | (PostgresFormat::Binary, [0]) => Ok(false),
+            (FieldFormat::Text, b"t" | b"true") | (FieldFormat::Binary, [1]) => Ok(true),
+            (FieldFormat::Text, b"f" | b"false") | (FieldFormat::Binary, [0]) => Ok(false),
             _ => Err(Error::DecodeField { target: "bool" }),
         }
     }
 }
 
-impl TryFrom<Field<'_>> for u8 {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+impl FromSql<'_> for u8 {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
         field.postgres_char("u8")
     }
 }
 
-impl TryFrom<Field<'_>> for i8 {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+impl FromSql<'_> for i8 {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
         Ok(i8::from_be_bytes([field.postgres_char("i8")?]))
     }
 }
@@ -175,10 +232,8 @@ impl TryFrom<Field<'_>> for i8 {
 macro_rules! numeric {
     ($($kind:ty => $binary:expr),+ $(,)?) => {
         $(
-            impl TryFrom<Field<'_>> for $kind {
-                type Error = Error;
-
-                fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+            impl FromSql<'_> for $kind {
+                fn from_sql(field: Field<'_>) -> Result<Self, Error> {
                     field.number(stringify!($kind), $binary)
                 }
             }
@@ -199,18 +254,40 @@ numeric! {
     },
 }
 
-impl TryFrom<Field<'_>> for u128 {
-    type Error = Error;
-
-    fn try_from(field: Field<'_>) -> Result<Self, Self::Error> {
+impl FromSql<'_> for u128 {
+    fn from_sql(field: Field<'_>) -> Result<Self, Error> {
         let bytes = field.required()?;
         match field.format {
-            PostgresFormat::Text => uuid(bytes),
-            PostgresFormat::Binary => bytes.try_into().ok().map(u128::from_be_bytes),
+            FieldFormat::Text => uuid(bytes),
+            FieldFormat::Binary => bytes.try_into().ok().map(u128::from_be_bytes),
         }
         .ok_or(Error::DecodeField { target: "u128" })
     }
 }
+
+impl<'a, const N: usize> TryFrom<Field<'a>> for &'a [u8; N] {
+    type Error = Error;
+
+    fn try_from(field: Field<'a>) -> Result<Self, Self::Error> {
+        Self::from_sql(field)
+    }
+}
+
+macro_rules! try_from_field {
+    ($row:lifetime, $($kind:ty),+ $(,)?) => {
+        $(
+            impl<$row> TryFrom<Field<$row>> for $kind {
+                type Error = Error;
+
+                fn try_from(field: Field<$row>) -> Result<Self, Self::Error> {
+                    Self::from_sql(field)
+                }
+            }
+        )+
+    };
+}
+
+try_from_field!('a, &'a [u8], &'a str, String, Vec<u8>, char, bool, u8, i8, i16, i32, i64, u32, u64, f32, f64, u128);
 
 fn parse<T: FromStr>(bytes: &[u8]) -> Option<T> {
     str::from_utf8(bytes).ok()?.parse().ok()
@@ -256,26 +333,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_decoder_passes_type_context_through_to_a_borrowing_codec() {
+        #[derive(Debug, PartialEq)]
+        struct Text<'a>(&'a str);
+
+        impl<'a> FromSql<'a> for Text<'a> {
+            fn from_sql(field: Field<'a>) -> Result<Self, Error> {
+                <&str>::from_sql(field).map(Self)
+            }
+
+            fn from_sql_typed(field: Field<'a>, postgres_type: &str) -> Result<Self, Error> {
+                if postgres_type == "pg_catalog.text" {
+                    Self::from_sql(field)
+                } else {
+                    Err(Error::DecodeField { target: "Text" })
+                }
+            }
+        }
+
+        let bytes = *b"cat";
+        let field = Field::new(Some(&bytes), FieldFormat::Binary);
+        let value = Option::<Text<'_>>::from_sql_typed(field, "pg_catalog.text").unwrap();
+        assert_eq!(value.unwrap().0.as_ptr(), bytes.as_ptr());
+        assert!(Option::<Text<'_>>::from_sql_typed(field, "pg_catalog.uuid").is_err());
+        let null = Field::new(None, FieldFormat::Binary);
+        assert_eq!(Option::<Text<'_>>::from_sql_typed(null, "").unwrap(), None);
+    }
+
+    #[test]
     fn borrows_payloads_and_distinguishes_null_from_empty() {
         let bytes = *b"cat";
-        let value = Field::new(Some(&bytes), PostgresFormat::Binary);
+        let value = Field::new(Some(&bytes), FieldFormat::Binary);
         let text: &str = value.try_into().unwrap();
         let fixed: &[u8; 3] = value.try_into().unwrap();
         assert_eq!(text, "cat");
         assert_eq!(text.as_ptr(), bytes.as_ptr());
         assert!(std::ptr::eq(fixed, &bytes));
 
-        let empty = Field::new(Some(b""), PostgresFormat::Text);
+        let empty = Field::new(Some(b""), FieldFormat::Text);
         assert_eq!(Option::<&str>::try_from(empty).unwrap(), Some(""));
-        let null = Field::new(None, PostgresFormat::Text);
+        let null = Field::new(None, FieldFormat::Text);
         assert_eq!(Option::<&str>::try_from(null).unwrap(), None);
         assert!(matches!(<&str>::try_from(null), Err(Error::NullField)));
     }
 
     #[test]
+    fn decodes_owned_text_and_bytes() {
+        let text = Field::new(Some(b"Ada"), FieldFormat::Text);
+        assert_eq!(
+            Option::<String>::try_from(text).unwrap().as_deref(),
+            Some("Ada")
+        );
+
+        let bytes = Field::new(Some(&[0xff]), FieldFormat::Binary);
+        assert_eq!(
+            Option::<Vec<u8>>::try_from(bytes).unwrap().as_deref(),
+            Some(&[0xff][..])
+        );
+        assert!(matches!(
+            String::try_from(bytes),
+            Err(Error::DecodeField { .. })
+        ));
+
+        let empty = Field::new(Some(b""), FieldFormat::Binary);
+        assert_eq!(
+            Option::<Vec<u8>>::try_from(empty).unwrap().as_deref(),
+            Some(&[][..])
+        );
+        let null = Field::new(None, FieldFormat::Binary);
+        assert_eq!(Option::<String>::try_from(null).unwrap(), None);
+        assert_eq!(Option::<Vec<u8>>::try_from(null).unwrap(), None);
+        assert!(matches!(String::try_from(null), Err(Error::NullField)));
+        assert!(matches!(Vec::<u8>::try_from(null), Err(Error::NullField)));
+    }
+
+    #[test]
     fn checks_width_range_and_wire_format() {
-        let binary = PostgresFormat::Binary;
-        let text = PostgresFormat::Text;
+        let binary = FieldFormat::Binary;
+        let text = FieldFormat::Text;
         let small = (-321_i16).to_be_bytes();
         let wide = 65_536_i64.to_be_bytes();
         let real = 1.5_f32.to_be_bytes();
@@ -297,8 +432,8 @@ mod tests {
 
     #[test]
     fn decodes_uuid_and_character_representations() {
-        let binary = PostgresFormat::Binary;
-        let text = PostgresFormat::Text;
+        let binary = FieldFormat::Binary;
+        let text = FieldFormat::Text;
         let uuid = 0x1234_5678_90ab_4cde_8f01_2345_6789_abcd_u128;
         assert_eq!(
             u128::try_from(Field::new(Some(&uuid.to_be_bytes()), binary)).unwrap(),

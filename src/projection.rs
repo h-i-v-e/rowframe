@@ -21,6 +21,11 @@ pub trait RowSource {
     /// Borrow the rows in response order.
     fn rows(&self) -> Rows<'_>;
 
+    /// Count the rows on demand without reading their fields.
+    fn row_count(&self) -> usize {
+        self.rows().count()
+    }
+
     /// Wrap the response for typed iteration.
     fn into_typed<T: FromRow>(self) -> TypedResponse<Self, T>
     where
@@ -81,6 +86,11 @@ impl<R: RowSource, T: FromRow> TypedResponse<R, T> {
     /// Decode the rows in response order.
     pub fn rows(&self) -> TypedRows<'_, T> {
         self.response.rows().decode()
+    }
+
+    /// Count the rows on demand without running the row decoder.
+    pub fn row_count(&self) -> usize {
+        self.response.rows().count()
     }
 
     /// Check for at most one row and retain the response for a borrowing projection.
@@ -222,7 +232,7 @@ impl<T: FromRow> FusedIterator for TypedRows<'_, T> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnType, Field, ResultLayout};
+    use crate::{Field, FieldFormat};
 
     const NAME: &[u8] = b"D\0\0\0\x0d\0\x01\0\0\0\x03Ada";
     const INVALID_NAME: &[u8] = b"D\0\0\0\x0b\0\x01\0\0\0\x01\xff";
@@ -252,7 +262,7 @@ mod tests {
     }
 
     fn response(bytes: &[u8]) -> Response<'_> {
-        Response::new(bytes, ResultLayout::Declared(&[ColumnType::Text]))
+        Response::new(bytes, FieldFormat::Text.into())
     }
 
     #[test]
@@ -322,6 +332,14 @@ mod tests {
         );
 
         let bytes = [NAME, NAME].concat();
+        assert_eq!(response(&[]).row_count(), 0);
+        assert_eq!(response(&bytes).row_count(), 2);
+        assert_eq!(
+            response(&bytes)
+                .into_typed::<UnexpectedDecode>()
+                .row_count(),
+            2
+        );
         assert!(matches!(
             response(&bytes)
                 .into_typed::<UnexpectedDecode>()

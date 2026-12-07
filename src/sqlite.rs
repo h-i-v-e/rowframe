@@ -1,10 +1,179 @@
+//! SQLite connections and native result encoding.
+
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::{slice, str};
+use std::slice;
 
-use crate::{ColumnType, Error, Param};
+use crate::{Connection, Error, FieldFormat, Response, Statement, validate_sql};
+
+mod param;
+pub use param::{ToSql, Value, ValueType};
+
+/// A SQLite bind or execution error.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SqliteError {
+    /// A result code returned by SQLite.
+    Code { code: i32 },
+    /// A bound value conflicts with the declared storage class.
+    ParameterType {
+        parameter: usize,
+        expected: ValueType,
+        actual: ValueType,
+    },
+}
+
+impl fmt::Display for SqliteError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code { code } => write!(out, "SQLite error {code}"),
+            Self::ParameterType {
+                parameter,
+                expected,
+                actual,
+            } => {
+                write!(
+                    out,
+                    "expected parameter {parameter} to be {expected:?}, got {actual:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SqliteError {}
+
+impl From<SqliteError> for Error {
+    fn from(error: SqliteError) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+/// A SQLite connection with a caller-owned result buffer.
+///
+/// Result values are copied in the representation of their SQLite storage class.
+///
+/// ```compile_fail,E0599
+/// use rowframe::FieldFormat;
+/// use rowframe::sqlite::SqliteConnection;
+///
+/// fn raw_query(connection: &mut SqliteConnection<'_>) {
+///     let _ = connection.query_raw("SELECT 1", &[], FieldFormat::Binary);
+/// }
+/// ```
+#[must_use]
+pub struct SqliteConnection<'buffer> {
+    database: Database,
+    buffer: &'buffer mut Vec<u8>,
+}
+
+impl<'buffer> SqliteConnection<'buffer> {
+    /// Open or create a SQLite database. Use `:memory:` for an in-memory database.
+    pub fn open(path: impl AsRef<Path>, buffer: &'buffer mut Vec<u8>) -> Result<Self, Error> {
+        let database = Database::open(path.as_ref())?;
+        Ok(Self { database, buffer })
+    }
+
+    /// Execute a statement without result columns and return its direct change count.
+    pub fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, Error> {
+        validate_sql(sql)?;
+        let mut statement = self.database.compile(sql)?;
+        if statement.field_count()? != 0 {
+            return Err(Error::InvalidInput("SQLite command has result columns"));
+        }
+        let db = statement.database.handle.as_ptr();
+        // SAFETY: the compiled statement holds the live connection exclusively.
+        let before = unsafe { sqlite3_total_changes64(db) };
+        statement.execute(self.buffer, params, None)?;
+        // SAFETY: the command finished and the statement still owns the borrow.
+        let changed = unsafe {
+            if sqlite3_total_changes64(db) == before {
+                0
+            } else {
+                sqlite3_changes64(db)
+            }
+        };
+        // SQLite leaves its direct count unchanged after DDL. The total-change
+        // check above keeps a previous write from leaking into that result.
+        u64::try_from(changed).map_err(|_| Error::Protocol("negative SQLite change count"))
+    }
+
+    fn prepare_statement<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        parameter_types: Option<&'schema [ValueType]>,
+    ) -> Result<SqliteStatement<'conn, 'schema>, Error> {
+        validate_sql(sql)?;
+        let compiled = self.database.compile(sql)?;
+        if let Some(types) = parameter_types {
+            compiled.check_parameter_count(types.len())?;
+        }
+        Ok(SqliteStatement {
+            compiled,
+            buffer: self.buffer,
+            parameter_types,
+        })
+    }
+}
+
+impl Connection for SqliteConnection<'_> {
+    type Parameter<'a> = dyn ToSql + 'a;
+    type ParameterType = ValueType;
+
+    type Statement<'conn, 'schema>
+        = SqliteStatement<'conn, 'schema>
+    where
+        Self: 'conn;
+
+    fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Response<'_>, Error> {
+        validate_sql(sql)?;
+        let range = self
+            .database
+            .compile(sql)?
+            .execute(self.buffer, params, None)?;
+        Ok(Response::new(
+            &self.buffer[range],
+            FieldFormat::Binary.into(),
+        ))
+    }
+
+    fn prepare(&mut self, sql: &str) -> Result<SqliteStatement<'_, 'static>, Error> {
+        self.prepare_statement(sql, None)
+    }
+
+    fn prepare_typed<'conn, 'schema>(
+        &'conn mut self,
+        sql: &str,
+        parameter_types: &'schema [ValueType],
+    ) -> Result<SqliteStatement<'conn, 'schema>, Error> {
+        self.prepare_statement(sql, Some(parameter_types))
+    }
+}
+
+/// A prepared statement that borrows a SQLite connection.
+#[must_use]
+pub struct SqliteStatement<'conn, 'schema> {
+    compiled: CompiledStatement<'conn>,
+    buffer: &'conn mut Vec<u8>,
+    parameter_types: Option<&'schema [ValueType]>,
+}
+
+impl Statement for SqliteStatement<'_, '_> {
+    type Parameter<'a> = dyn ToSql + 'a;
+
+    fn query(&mut self, params: &[&dyn ToSql]) -> Result<Response<'_>, Error> {
+        let range = self
+            .compiled
+            .execute(self.buffer, params, self.parameter_types)?;
+        Ok(Response::new(
+            &self.buffer[range],
+            FieldFormat::Binary.into(),
+        ))
+    }
+}
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_NOMEM: c_int = 7;
@@ -18,12 +187,12 @@ const SQLITE_BLOB: c_int = 4;
 const SQLITE_NULL: c_int = 5;
 
 #[repr(C)]
-struct SqliteConnection {
+struct ConnectionHandle {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-struct SqliteStatement {
+struct StatementHandle {
     _private: [u8; 0],
 }
 
@@ -31,53 +200,55 @@ type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
 
 #[link(name = "sqlite3")]
 unsafe extern "C" {
-    fn sqlite3_open(filename: *const c_char, db: *mut *mut SqliteConnection) -> c_int;
-    fn sqlite3_close_v2(db: *mut SqliteConnection) -> c_int;
-    fn sqlite3_errcode(db: *mut SqliteConnection) -> c_int;
+    fn sqlite3_open(filename: *const c_char, db: *mut *mut ConnectionHandle) -> c_int;
+    fn sqlite3_close_v2(db: *mut ConnectionHandle) -> c_int;
+    fn sqlite3_errcode(db: *mut ConnectionHandle) -> c_int;
+    fn sqlite3_changes64(db: *mut ConnectionHandle) -> i64;
+    fn sqlite3_total_changes64(db: *mut ConnectionHandle) -> i64;
     fn sqlite3_prepare_v2(
-        db: *mut SqliteConnection,
+        db: *mut ConnectionHandle,
         sql: *const c_char,
         len: c_int,
-        stmt: *mut *mut SqliteStatement,
+        stmt: *mut *mut StatementHandle,
         tail: *mut *const c_char,
     ) -> c_int;
-    fn sqlite3_finalize(stmt: *mut SqliteStatement) -> c_int;
-    fn sqlite3_reset(stmt: *mut SqliteStatement) -> c_int;
-    fn sqlite3_clear_bindings(stmt: *mut SqliteStatement) -> c_int;
-    fn sqlite3_bind_parameter_count(stmt: *mut SqliteStatement) -> c_int;
-    fn sqlite3_bind_null(stmt: *mut SqliteStatement, index: c_int) -> c_int;
-    fn sqlite3_bind_int64(stmt: *mut SqliteStatement, index: c_int, value: i64) -> c_int;
-    fn sqlite3_bind_double(stmt: *mut SqliteStatement, index: c_int, value: f64) -> c_int;
+    fn sqlite3_finalize(stmt: *mut StatementHandle) -> c_int;
+    fn sqlite3_reset(stmt: *mut StatementHandle) -> c_int;
+    fn sqlite3_clear_bindings(stmt: *mut StatementHandle) -> c_int;
+    fn sqlite3_bind_parameter_count(stmt: *mut StatementHandle) -> c_int;
+    fn sqlite3_bind_null(stmt: *mut StatementHandle, index: c_int) -> c_int;
+    fn sqlite3_bind_int64(stmt: *mut StatementHandle, index: c_int, value: i64) -> c_int;
+    fn sqlite3_bind_double(stmt: *mut StatementHandle, index: c_int, value: f64) -> c_int;
     fn sqlite3_bind_text(
-        stmt: *mut SqliteStatement,
+        stmt: *mut StatementHandle,
         index: c_int,
         value: *const c_char,
         len: c_int,
         destructor: Destructor,
     ) -> c_int;
     fn sqlite3_bind_blob(
-        stmt: *mut SqliteStatement,
+        stmt: *mut StatementHandle,
         index: c_int,
         value: *const c_void,
         len: c_int,
         destructor: Destructor,
     ) -> c_int;
-    fn sqlite3_step(stmt: *mut SqliteStatement) -> c_int;
-    fn sqlite3_column_count(stmt: *mut SqliteStatement) -> c_int;
-    fn sqlite3_column_type(stmt: *mut SqliteStatement, index: c_int) -> c_int;
-    fn sqlite3_column_int64(stmt: *mut SqliteStatement, index: c_int) -> i64;
-    fn sqlite3_column_double(stmt: *mut SqliteStatement, index: c_int) -> f64;
-    fn sqlite3_column_text(stmt: *mut SqliteStatement, index: c_int) -> *const u8;
-    fn sqlite3_column_blob(stmt: *mut SqliteStatement, index: c_int) -> *const c_void;
-    fn sqlite3_column_bytes(stmt: *mut SqliteStatement, index: c_int) -> c_int;
+    fn sqlite3_step(stmt: *mut StatementHandle) -> c_int;
+    fn sqlite3_column_count(stmt: *mut StatementHandle) -> c_int;
+    fn sqlite3_column_type(stmt: *mut StatementHandle, index: c_int) -> c_int;
+    fn sqlite3_column_int64(stmt: *mut StatementHandle, index: c_int) -> i64;
+    fn sqlite3_column_double(stmt: *mut StatementHandle, index: c_int) -> f64;
+    fn sqlite3_column_text(stmt: *mut StatementHandle, index: c_int) -> *const u8;
+    fn sqlite3_column_blob(stmt: *mut StatementHandle, index: c_int) -> *const c_void;
+    fn sqlite3_column_bytes(stmt: *mut StatementHandle, index: c_int) -> c_int;
 }
 
-pub(crate) struct Database {
-    handle: NonNull<SqliteConnection>,
+struct Database {
+    handle: NonNull<ConnectionHandle>,
 }
 
 impl Database {
-    pub(crate) fn open(path: &Path) -> Result<Self, Error> {
+    fn open(path: &Path) -> Result<Self, Error> {
         let filename = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::InvalidInput("SQLite path contains NUL"))?;
         let mut handle = ptr::null_mut();
@@ -89,28 +260,7 @@ impl Database {
         database.ok_or(Error::Protocol("SQLite opened a null connection"))
     }
 
-    pub(crate) fn query(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        sql: &str,
-        params: &[Param<'_>],
-        columns: &[ColumnType],
-    ) -> Result<Range<usize>, Error> {
-        validate_params(params)?;
-        self.compile(sql)?.execute(buffer, params, columns)
-    }
-
-    pub(crate) fn prepare(
-        &mut self,
-        sql: &str,
-        parameter_count: usize,
-    ) -> Result<Statement<'_>, Error> {
-        let statement = self.compile(sql)?;
-        statement.check_parameter_count(parameter_count)?;
-        Ok(statement)
-    }
-
-    fn compile(&mut self, sql: &str) -> Result<Statement<'_>, Error> {
+    fn compile(&mut self, sql: &str) -> Result<CompiledStatement<'_>, Error> {
         let len = c_int::try_from(sql.len())
             .map_err(|_| Error::InvalidInput("SQL is too long for SQLite"))?;
         let mut handle = ptr::null_mut();
@@ -130,7 +280,7 @@ impl Database {
         let handle = NonNull::new(handle).ok_or(Error::InvalidInput(
             "SQL must contain exactly one statement",
         ))?;
-        let statement = Statement {
+        let statement = CompiledStatement {
             handle,
             database: self,
         };
@@ -155,32 +305,19 @@ impl Drop for Database {
     }
 }
 
-pub(crate) struct Statement<'db> {
-    handle: NonNull<SqliteStatement>,
+struct CompiledStatement<'db> {
+    handle: NonNull<StatementHandle>,
     database: &'db mut Database,
 }
 
-impl Statement<'_> {
-    pub(crate) fn query(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        params: &[Param<'_>],
-        columns: &[ColumnType],
-    ) -> Result<Range<usize>, Error> {
-        validate_params(params)?;
-        self.execute(buffer, params, columns)
-    }
-
+impl CompiledStatement<'_> {
     fn execute(
         &mut self,
         buffer: &mut Vec<u8>,
-        params: &[Param<'_>],
-        columns: &[ColumnType],
+        params: &[&dyn ToSql],
+        parameter_types: Option<&[ValueType]>,
     ) -> Result<Range<usize>, Error> {
         let parameter_count = self.check_parameter_count(params.len())?;
-        let field_count = i16::try_from(columns.len())
-            .map_err(|_| Error::InvalidInput("too many columns for a DataRow"))?;
-
         buffer.clear();
         let mut cleanup_code = SQLITE_OK;
         let result = Execution {
@@ -188,7 +325,7 @@ impl Statement<'_> {
             params,
             cleanup_code: &mut cleanup_code,
         }
-        .run(buffer, parameter_count, columns, field_count);
+        .run(buffer, parameter_count, parameter_types);
         if let Err(error) = result.and(check(cleanup_code)) {
             buffer.clear();
             return Err(error);
@@ -209,28 +346,19 @@ impl Statement<'_> {
         }
     }
 
-    fn check_column_count(&self, expected: usize) -> Result<(), Error> {
+    fn field_count(&self) -> Result<u16, Error> {
         // SAFETY: the statement is live for this call.
-        let actual = unsafe { sqlite3_column_count(self.handle.as_ptr()) } as usize;
-        if actual == expected {
-            Ok(())
-        } else {
-            Err(Error::ColumnCount { expected, actual })
-        }
+        let count = unsafe { sqlite3_column_count(self.handle.as_ptr()) };
+        u16::try_from(count).map_err(|_| Error::Protocol("invalid SQLite column count"))
     }
 
-    fn append_row(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        columns: &[ColumnType],
-        field_count: i16,
-    ) -> Result<(), Error> {
+    fn append_row(&mut self, buffer: &mut Vec<u8>, field_count: u16) -> Result<(), Error> {
         let row_start = buffer.len();
-        buffer.try_reserve(7 + 4 * columns.len())?;
+        buffer.try_reserve(7 + 4 * usize::from(field_count))?;
         buffer.extend_from_slice(&[b'D', 0, 0, 0, 0]);
         buffer.extend_from_slice(&field_count.to_be_bytes());
-        for (index, &expected) in columns.iter().enumerate() {
-            self.append_column(buffer, index, expected)?;
+        for index in 0..field_count {
+            self.append_column(buffer, c_int::from(index))?;
         }
         let len = i32::try_from(buffer.len() - row_start - 1)
             .map_err(|_| Error::Protocol("SQLite row is too large for a DataRow"))?;
@@ -238,43 +366,33 @@ impl Statement<'_> {
         Ok(())
     }
 
-    fn append_column(
-        &mut self,
-        buffer: &mut Vec<u8>,
-        column: usize,
-        expected: ColumnType,
-    ) -> Result<(), Error> {
+    fn append_column(&mut self, buffer: &mut Vec<u8>, index: c_int) -> Result<(), Error> {
         let stmt = self.handle.as_ptr();
-        let index = column as c_int;
-        // SAFETY: sqlite3_step returned SQLITE_ROW and the column count was checked.
+        // SAFETY: sqlite3_step returned SQLITE_ROW and index is in range.
         let storage = unsafe { sqlite3_column_type(stmt, index) };
-        match (storage, expected) {
-            (SQLITE_NULL, _) => append_field(buffer, None),
-            (SQLITE_INTEGER, ColumnType::I64) => {
+        match storage {
+            SQLITE_NULL => append_field(buffer, None),
+            SQLITE_INTEGER => {
                 // SAFETY: this is an in-range INTEGER column on the current row.
                 let value = unsafe { sqlite3_column_int64(stmt, index) };
                 append_field(buffer, Some(&value.to_be_bytes()))
             }
-            (SQLITE_FLOAT, ColumnType::F64) => {
+            SQLITE_FLOAT => {
                 // SAFETY: this is an in-range FLOAT column on the current row.
                 let value = unsafe { sqlite3_column_double(stmt, index) };
                 append_field(buffer, Some(&value.to_be_bytes()))
             }
-            (SQLITE_TEXT, ColumnType::Text) => {
+            SQLITE_TEXT => {
                 // SAFETY: this is an in-range TEXT column on the current row.
                 let data = unsafe { sqlite3_column_text(stmt, index) };
-                let bytes = self.column_bytes(index, data, false)?;
-                if bytes.contains(&0) || str::from_utf8(bytes).is_err() {
-                    return Err(Error::Protocol("SQLite TEXT must be UTF-8 without NUL"));
-                }
-                append_field(buffer, Some(bytes))
+                append_field(buffer, Some(self.column_bytes(index, data, false)?))
             }
-            (SQLITE_BLOB, ColumnType::Blob) => {
+            SQLITE_BLOB => {
                 // SAFETY: this is an in-range BLOB column on the current row.
                 let data = unsafe { sqlite3_column_blob(stmt, index) };
                 append_field(buffer, Some(self.column_bytes(index, data.cast(), true)?))
             }
-            _ => Err(Error::ColumnType { column, expected }),
+            _ => Err(Error::Protocol("invalid SQLite storage class")),
         }
     }
 
@@ -289,7 +407,7 @@ impl Statement<'_> {
             // SQLite call can replace it.
             let code = unsafe { sqlite3_errcode(self.database.handle.as_ptr()) };
             return if code == SQLITE_NOMEM {
-                Err(Error::Sqlite { code })
+                Err(SqliteError::Code { code }.into())
             } else if allow_null_pointer {
                 // SQLite returns a null pointer for an empty BLOB.
                 Ok(&[])
@@ -306,7 +424,7 @@ impl Statement<'_> {
     }
 }
 
-impl Drop for Statement<'_> {
+impl Drop for CompiledStatement<'_> {
     fn drop(&mut self) {
         // SAFETY: the owned statement is finalized once while its connection lives.
         unsafe { sqlite3_finalize(self.handle.as_ptr()) };
@@ -314,66 +432,72 @@ impl Drop for Statement<'_> {
 }
 
 struct Execution<'stmt, 'db, 'params> {
-    statement: &'stmt mut Statement<'db>,
-    params: &'params [Param<'params>],
+    statement: &'stmt mut CompiledStatement<'db>,
+    params: &'params [&'params (dyn ToSql + 'params)],
     cleanup_code: &'stmt mut c_int,
 }
 
-impl Execution<'_, '_, '_> {
+impl<'params> Execution<'_, '_, 'params> {
     fn run(
         mut self,
         buffer: &mut Vec<u8>,
         parameter_count: c_int,
-        columns: &[ColumnType],
-        field_count: i16,
+        parameter_types: Option<&[ValueType]>,
     ) -> Result<(), Error> {
-        self.bind(parameter_count)?;
+        self.bind(parameter_count, parameter_types)?;
         let stmt = self.statement.handle.as_ptr();
         // SAFETY: this statement is live, reset and fully bound.
         let mut code = unsafe { sqlite3_step(stmt) };
         if code == SQLITE_ROW {
-            // Automatic reprepare during sqlite3_step can change SELECT * arity.
-            self.statement.check_column_count(columns.len())?;
-        }
-        loop {
-            match code {
-                SQLITE_ROW => self.statement.append_row(buffer, columns, field_count)?,
-                SQLITE_DONE => return Ok(()),
-                _ => return Err(Error::Sqlite { code }),
+            // Read the count after the first step so SQLite can reprepare first.
+            let field_count = self.statement.field_count()?;
+            while code == SQLITE_ROW {
+                self.statement.append_row(buffer, field_count)?;
+                // SAFETY: the statement is live and no column data is borrowed.
+                code = unsafe { sqlite3_step(stmt) };
             }
-            // SAFETY: the statement is live and no column data is borrowed.
-            code = unsafe { sqlite3_step(stmt) };
+        }
+        match code {
+            SQLITE_DONE => Ok(()),
+            _ => Err(SqliteError::Code { code }.into()),
         }
     }
 
-    fn bind(&mut self, count: c_int) -> Result<(), Error> {
+    fn bind(&mut self, count: c_int, types: Option<&[ValueType]>) -> Result<(), Error> {
         let stmt = self.statement.handle.as_ptr();
-        for (index, param) in (1..=count).zip(self.params.iter().copied()) {
-            // SAFETY: the statement is live and reset and the index is in range.
-            // For SQLite's STATIC binding mode (None), the guard holds params
-            // until after clearing every binding, including during unwinding.
+        for (index, &param) in (1..=count).zip(self.params) {
+            let value: Value<'params> = param.to_sql();
+            let parameter = (index - 1) as usize;
+            if let Some(types) = types {
+                let expected = types[parameter];
+                let actual = value.value_type();
+                if expected != ValueType::Any && actual != ValueType::Null && expected != actual {
+                    return Err(SqliteError::ParameterType {
+                        parameter,
+                        expected,
+                        actual,
+                    }
+                    .into());
+                }
+            }
+            // SAFETY: the statement is live and the index is in range. With
+            // SQLITE_STATIC, the guard holds the inputs until bindings are cleared.
             let code = unsafe {
-                match param {
-                    Param::Null
-                    | Param::TypedText { value: None, .. }
-                    | Param::TypedBinary { value: None, .. } => sqlite3_bind_null(stmt, index),
-                    Param::I16(value) => sqlite3_bind_int64(stmt, index, i64::from(value)),
-                    Param::I32(value) => sqlite3_bind_int64(stmt, index, i64::from(value)),
-                    Param::I64(value) => sqlite3_bind_int64(stmt, index, value),
-                    Param::Bool(value) => sqlite3_bind_int64(stmt, index, i64::from(value)),
-                    Param::F32(value) => sqlite3_bind_double(stmt, index, f64::from(value)),
-                    Param::F64(value) => sqlite3_bind_double(stmt, index, value),
-                    Param::Text(value)
-                    | Param::TypedText {
-                        value: Some(value), ..
-                    } => {
+                match value {
+                    Value::Null => sqlite3_bind_null(stmt, index),
+                    Value::Integer(value) => sqlite3_bind_int64(stmt, index, value),
+                    Value::Real(value) if value.is_nan() => {
+                        return Err(Error::InvalidInput("SQLite would bind NaN as NULL"));
+                    }
+                    Value::Real(value) => sqlite3_bind_double(stmt, index, value),
+                    Value::Text(value) => {
+                        if value.as_bytes().contains(&0) {
+                            return Err(Error::InvalidInput("text parameter contains NUL"));
+                        }
                         let (data, len) = binding_bytes(value.as_bytes())?;
                         sqlite3_bind_text(stmt, index, data.cast(), len, None)
                     }
-                    Param::Blob(value)
-                    | Param::TypedBinary {
-                        value: Some(value), ..
-                    } => {
+                    Value::Blob(value) => {
                         let (data, len) = binding_bytes(value)?;
                         sqlite3_bind_blob(stmt, index, data.cast(), len, None)
                     }
@@ -392,18 +516,6 @@ impl Drop for Execution<'_, '_, '_> {
         // clear before the guard lets the statement or the parameters go.
         let (reset, clear) = unsafe { (sqlite3_reset(stmt), sqlite3_clear_bindings(stmt)) };
         *self.cleanup_code = if reset == SQLITE_OK { clear } else { reset };
-    }
-}
-
-fn validate_params(params: &[Param<'_>]) -> Result<(), Error> {
-    if params.iter().any(|param| match param {
-        Param::F32(value) => value.is_nan(),
-        Param::F64(value) => value.is_nan(),
-        _ => false,
-    }) {
-        Err(Error::InvalidInput("SQLite would bind NaN as NULL"))
-    } else {
-        Ok(())
     }
 }
 
@@ -437,7 +549,7 @@ fn check(code: c_int) -> Result<(), Error> {
     if code == SQLITE_OK {
         Ok(())
     } else {
-        Err(Error::Sqlite { code })
+        Err(SqliteError::Code { code }.into())
     }
 }
 
@@ -470,51 +582,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_trigger_body_and_trailing_comments_but_rejects_a_second_statement() {
-        let mut database = Database::open(Path::new(":memory:")).unwrap();
+    fn command_count_ignores_trigger_changes_and_earlier_writes() {
         let mut buffer = Vec::new();
+        let mut db = SqliteConnection::open(":memory:", &mut buffer).unwrap();
+        db.execute("CREATE TABLE item (id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        db.execute(
+            concat!(
+                "CREATE TRIGGER extra_item AFTER INSERT ON item WHEN NEW.id = 1 ",
+                "BEGIN INSERT INTO item VALUES (2); END"
+            ),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(db.execute("INSERT INTO item VALUES (1)", &[]).unwrap(), 1);
+        assert_eq!(
+            db.execute("CREATE TABLE auxiliary (id INTEGER)", &[])
+                .unwrap(),
+            0
+        );
+        assert_eq!(db.execute("DELETE FROM item WHERE id = 3", &[]).unwrap(), 0);
+        assert!(db.execute("DELETE FROM item RETURNING id", &[]).is_err());
+        assert_eq!(db.execute("DELETE FROM item", &[]).unwrap(), 2);
+    }
+
+    #[test]
+    fn accepts_trigger_body_and_trailing_comments_but_rejects_a_second_statement() {
+        let mut buffer = Vec::new();
+        let mut database = SqliteConnection::open(":memory:", &mut buffer).unwrap();
         database
-            .query(&mut buffer, "CREATE TABLE events (value INTEGER)", &[], &[])
+            .query("CREATE TABLE events (value INTEGER)", &[])
             .unwrap();
         database
             .query(
-                &mut buffer,
                 "CREATE TRIGGER follow_up AFTER INSERT ON events WHEN NEW.value = 1 \
                  BEGIN INSERT INTO events VALUES (2); END; /* comment ; */ -- trailing",
-                &[],
                 &[],
             )
             .unwrap();
         assert!(matches!(
-            database.query(
-                &mut buffer,
-                "INSERT INTO events VALUES (1); DELETE FROM events",
-                &[],
-                &[],
-            ),
+            database.query("INSERT INTO events VALUES (1); DELETE FROM events", &[]),
             Err(Error::InvalidInput(_)),
         ));
-        database
-            .query(
-                &mut buffer,
-                "SELECT COUNT(*) FROM events",
-                &[],
-                &[ColumnType::I64],
+        let count = |database: &mut SqliteConnection<'_>| {
+            let response = database.query("SELECT COUNT(*) FROM events", &[]).unwrap();
+            i64::try_from(
+                response
+                    .rows()
+                    .next()
+                    .unwrap()
+                    .fields()
+                    .next()
+                    .unwrap()
+                    .unwrap(),
             )
-            .unwrap();
-        assert_eq!(&buffer[11..], &0_i64.to_be_bytes());
-
+            .unwrap()
+        };
+        assert_eq!(count(&mut database), 0);
         database
-            .query(&mut buffer, "INSERT INTO events VALUES (1)", &[], &[])
+            .query("INSERT INTO events VALUES (1)", &[])
             .unwrap();
-        database
-            .query(
-                &mut buffer,
-                "SELECT COUNT(*) FROM events",
-                &[],
-                &[ColumnType::I64],
-            )
-            .unwrap();
-        assert_eq!(&buffer[11..], &2_i64.to_be_bytes());
+        assert_eq!(count(&mut database), 2);
     }
 }

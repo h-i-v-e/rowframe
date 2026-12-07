@@ -5,24 +5,26 @@ use std::cell::Cell;
 use std::env;
 use std::ops::Range;
 
-#[cfg(feature = "postgres-async")]
-use rowframe::AsyncPostgresConnection;
-use rowframe::Connection;
 #[cfg(feature = "postgres-tls")]
-use rowframe::PostgresTlsConfig;
-use rowframe::{
-    Error, Field, Param, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, Response,
+use rowframe::postgres::PostgresTlsConfig;
+#[cfg(feature = "postgres-async")]
+use rowframe::postgres::{AsyncPostgresConnection, PostgresListener};
+use rowframe::postgres::{
+    Param, ParamType, PostgresConnection, PostgresCredentials, PostgresError, PostgresFormat,
+    PostgresFormats, ToSql, types as pg_types,
 };
+use rowframe::{Error, Field, Response, Statement};
 #[cfg(feature = "postgres-async")]
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use PostgresFormat::{Binary, Text};
 
 const QUERY: &str = "SELECT $1, $2, $3";
-const TYPES: [ParamType; 3] = [ParamType::Numeric, ParamType::Bytea, ParamType::Uuid];
+const TYPES: [ParamType; 3] = [pg_types::Numeric, pg_types::Bytea, pg_types::Uuid];
 const FORMATS: PostgresFormats<'_> = PostgresFormats::PerColumn(&[Text, Binary, Text]);
 const CHECK_TLS: &str =
     "SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()";
+const NULL_UUID: Param<'_> = Param::Null(pg_types::Uuid);
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -143,7 +145,7 @@ impl LiveTls {
 fn assert_certificate_rejected(error: Option<Error>) {
     let error = error.expect("TLS accepted an invalid server certificate");
     let cause = match &error {
-        Error::Tls(error) => Some(error),
+        Error::Postgres(PostgresError::Tls(error)) => Some(error),
         Error::Io(error) => error.get_ref().and_then(|cause| cause.downcast_ref()),
         _ => None,
     };
@@ -153,18 +155,8 @@ fn assert_certificate_rejected(error: Option<Error>) {
     );
 }
 
-fn params<'a>(number: &'a str, payload: &'a [u8]) -> [Param<'a>; 3] {
-    [
-        Param::TypedText {
-            ty: ParamType::Numeric,
-            value: Some(number),
-        },
-        Param::Blob(payload),
-        Param::TypedText {
-            ty: ParamType::Uuid,
-            value: None,
-        },
-    ]
+fn numeric(number: &str) -> Param<'_> {
+    Param::Text(pg_types::Numeric, number)
 }
 
 fn response_buffer() -> (Vec<u8>, Range<usize>) {
@@ -224,9 +216,11 @@ fn assert_tls(response: Response<'_>, expected: bool) {
     assert!(rows.next().is_none());
 }
 
-fn check_sync(connection: &mut Connection<'_>, addresses: &Range<usize>, tls: bool) {
+fn check_sync(connection: &mut PostgresConnection<'_>, addresses: &Range<usize>, tls: bool) {
     let payload = vec![0xa5; 96 * 1024];
-    let first = params("0001.2500", &payload);
+    let number = numeric("0001.2500");
+    let bytes = payload.as_slice();
+    let first: [&dyn ToSql; 3] = [&number, &bytes, &NULL_UUID];
     assert_result(
         connection.query_raw(QUERY, &first, FORMATS).unwrap(),
         "1.2500",
@@ -238,24 +232,69 @@ fn check_sync(connection: &mut Connection<'_>, addresses: &Range<usize>, tls: bo
     assert_warmed_result(response, &payload, addresses, counter);
 
     let result = connection.query_raw("SELECT 1 / 0", &[], Binary);
-    assert!(matches!(result, Err(Error::Postgres { sqlstate: Some(code) }) if code == *b"22012"));
+    assert!(
+        matches!(result, Err(Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. })) if code == *b"22012")
+    );
 
     {
-        let mut statement = connection.prepare_raw(QUERY, &TYPES, FORMATS).unwrap();
+        let mut statement = connection
+            .prepare_typed_raw(QUERY, &TYPES, FORMATS)
+            .unwrap();
         assert_result(
             statement.query(&first).unwrap(),
             "1.2500",
             &payload,
             addresses,
         );
-        let second = b"\0\xff";
+        let second: &[u8] = b"\0\xff";
         assert_result(
-            statement.query(&params("-0.125", second)).unwrap(),
+            statement
+                .query(&[&numeric("-0.125"), &second, &NULL_UUID])
+                .unwrap(),
             "-0.125",
             second,
             addresses,
         );
     }
+
+    assert_eq!(
+        connection
+            .execute(
+                "CREATE TEMP TABLE rowframe_execute (id int PRIMARY KEY)",
+                &[]
+            )
+            .unwrap()
+            .rows_affected(),
+        0,
+    );
+    {
+        let mut statement = connection
+            .prepare_typed_raw(
+                "INSERT INTO rowframe_execute VALUES ($1), ($2)",
+                &[ParamType::Integer; 2],
+                Binary,
+            )
+            .unwrap();
+        assert_eq!(
+            statement
+                .execute(&[&1_i32, &2_i32])
+                .unwrap()
+                .rows_affected(),
+            2
+        );
+        let Err(Error::Postgres(error)) = statement.execute(&[&1_i32, &3_i32]) else {
+            panic!("expected primary-key error");
+        };
+        assert_eq!(error.sqlstate(), Some("23505"));
+        assert_eq!(error.constraint(), Some("rowframe_execute_pkey"));
+    }
+    assert_eq!(
+        connection
+            .execute("DELETE FROM rowframe_execute WHERE id > 2", &[])
+            .unwrap()
+            .rows_affected(),
+        0,
+    );
 
     assert_tls(connection.query_raw(CHECK_TLS, &[], Binary).unwrap(), tls);
 }
@@ -266,7 +305,8 @@ fn postgres_tcp_results() {
     let pg = LivePostgres::from_env();
     let (mut buffer, addresses) = response_buffer();
     let mut connection =
-        Connection::postgres_tcp(pg.address.as_str(), pg.credentials(), &mut buffer).unwrap();
+        PostgresConnection::connect_tcp(pg.address.as_str(), pg.credentials(), &mut buffer)
+            .unwrap();
     check_sync(&mut connection, &addresses, false);
 }
 
@@ -280,14 +320,19 @@ fn postgres_tls_results_and_verification() {
     let addr = pg.address.as_str();
 
     {
-        let mut connection =
-            Connection::postgres_tls(addr, &tls.name, pg.credentials(), &tls.config, &mut buffer)
-                .unwrap();
+        let mut connection = PostgresConnection::connect_tls(
+            addr,
+            &tls.name,
+            pg.credentials(),
+            &tls.config,
+            &mut buffer,
+        )
+        .unwrap();
         check_sync(&mut connection, &addresses, true);
     }
 
     assert_certificate_rejected(
-        Connection::postgres_tls(
+        PostgresConnection::connect_tls(
             addr,
             "does-not-match.invalid",
             pg.credentials(),
@@ -298,8 +343,14 @@ fn postgres_tls_results_and_verification() {
     );
     if let Some(wrong_roots) = &tls.wrong_roots {
         assert_certificate_rejected(
-            Connection::postgres_tls(addr, &tls.name, pg.credentials(), wrong_roots, &mut buffer)
-                .err(),
+            PostgresConnection::connect_tls(
+                addr,
+                &tls.name,
+                pg.credentials(),
+                wrong_roots,
+                &mut buffer,
+            )
+            .err(),
         );
     }
 }
@@ -320,7 +371,9 @@ async fn check_async<S: AsyncRead + AsyncWrite + Unpin>(
     tls: bool,
 ) {
     let payload = vec![0xa5; 96 * 1024];
-    let first = params("0001.2500", &payload);
+    let number = numeric("0001.2500");
+    let bytes = payload.as_slice();
+    let first: [&(dyn ToSql + Sync); 3] = [&number, &bytes, &NULL_UUID];
     assert_result(
         connection.query_raw(QUERY, &first, FORMATS).await.unwrap(),
         "1.2500",
@@ -333,11 +386,13 @@ async fn check_async<S: AsyncRead + AsyncWrite + Unpin>(
     assert_warmed_result(response, &payload, addresses, counter);
 
     let result = connection.query_raw("SELECT 1 / 0", &[], Binary).await;
-    assert!(matches!(result, Err(Error::Postgres { sqlstate: Some(code) }) if code == *b"22012"));
+    assert!(
+        matches!(result, Err(Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. })) if code == *b"22012")
+    );
 
     {
         let mut statement = connection
-            .prepare_raw(QUERY, &TYPES, FORMATS)
+            .prepare_raw("SELECT $1::numeric, $2::bytea, $3::uuid", FORMATS)
             .await
             .unwrap();
         assert_result(
@@ -346,13 +401,17 @@ async fn check_async<S: AsyncRead + AsyncWrite + Unpin>(
             &payload,
             addresses,
         );
-        let second = b"\0\xff";
+        let second: &[u8] = b"\0\xff";
         assert_result(
-            statement.query(&params("-0.125", second)).await.unwrap(),
+            statement
+                .query(&[&numeric("-0.125"), &second, &NULL_UUID])
+                .await
+                .unwrap(),
             "-0.125",
             second,
             addresses,
         );
+        assert_eq!(statement.execute(&first).await.unwrap().rows_affected(), 1);
     }
 
     assert_tls(
@@ -379,6 +438,146 @@ fn postgres_async_tcp_results() {
     });
 }
 
+#[cfg(feature = "postgres-async")]
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and ROWFRAME_PG_TCP, ROWFRAME_PG_USER, ROWFRAME_PG_DATABASE, ROWFRAME_PG_PASSWORD"]
+fn postgres_async_listener_delivers_committed_notifications() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let pg = LivePostgres::from_env();
+    runtime().block_on(async {
+        let mut receive = Vec::new();
+        let mut sender =
+            AsyncPostgresConnection::connect_tcp(&pg.address[..], pg.credentials(), &mut receive)
+                .await
+                .unwrap();
+        let mut listener = PostgresListener::connect_tcp(&pg.address[..], pg.credentials())
+            .await
+            .unwrap();
+        let channel = format!("Rowframe \"worker\"; {}", std::process::id());
+        let other = format!("rowframe_other_{}", std::process::id());
+        listener.listen(&channel).await.unwrap();
+        listener.listen(&other).await.unwrap();
+        assert!(matches!(
+            listener.listen("a\0b").await,
+            Err(Error::InvalidInput(_))
+        ));
+
+        let pid = sender.query("SELECT pg_backend_pid()", &[]).await.unwrap();
+        let pid =
+            i32::try_from(pid.rows().next().unwrap().fields().next().unwrap().unwrap()).unwrap();
+        let mut tx = sender.begin().await.unwrap();
+        tx.execute(
+            "SELECT pg_notify($1, $2)",
+            &[&channel.as_str(), &"rolled back"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(40), listener.recv())
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+
+        let mut tx = sender.begin().await.unwrap();
+        tx.execute(
+            "SELECT pg_notify($1, $2)",
+            &[&channel.as_str(), &"approved é"],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let received = timeout(Duration::from_secs(5), listener.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.process_id(), pid);
+        assert_eq!(received.channel(), channel);
+        assert_eq!(received.payload(), "approved é");
+
+        listener.unlisten(&channel).await.unwrap();
+        sender
+            .execute(
+                "SELECT pg_notify($1, $2)",
+                &[&channel.as_str(), &"unsubscribed"],
+            )
+            .await
+            .unwrap();
+        sender
+            .execute("SELECT pg_notify($1, $2)", &[&other.as_str(), &""])
+            .await
+            .unwrap();
+        let received = timeout(Duration::from_secs(5), listener.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.channel(), other);
+        assert_eq!(received.payload(), "");
+
+        listener.unlisten_all().await.unwrap();
+        sender
+            .execute(
+                "SELECT pg_notify($1, $2)",
+                &[&other.as_str(), &"unsubscribed"],
+            )
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(40), listener.recv())
+                .await
+                .is_err()
+        );
+        assert!(!listener.is_closed());
+    });
+}
+
+#[cfg(feature = "postgres-async")]
+#[test]
+#[ignore = "requires a disposable TCP PostgreSQL server and ROWFRAME_PG_* test settings"]
+fn postgres_async_listener_reports_disconnect_and_can_resubscribe() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let pg = LivePostgres::from_env();
+    runtime().block_on(async {
+        let mut buffer = Vec::new();
+        let mut control =
+            AsyncPostgresConnection::connect_tcp(&pg.address[..], pg.credentials(), &mut buffer)
+                .await
+                .unwrap();
+        let mut listener = PostgresListener::connect_tcp(&pg.address[..], pg.credentials())
+            .await
+            .unwrap();
+        let channel = format!("rowframe_reconnect_{}", std::process::id());
+        listener.listen(&channel).await.unwrap();
+        let listen_command = format!("LISTEN \"{channel}\"");
+        let result = control.query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND usename = current_user
+               AND query = $1 AND pid <> pg_backend_pid()",
+            &[&listen_command.as_str()],
+        ).await.unwrap();
+        let mut rows = result.rows();
+        assert!(bool::try_from(rows.next().unwrap().fields().next().unwrap().unwrap()).unwrap());
+        assert!(rows.next().is_none());
+
+        let error = timeout(Duration::from_secs(5), listener.recv()).await.unwrap().unwrap_err();
+        assert!(matches!(error, Error::Postgres(PostgresError::Server { sqlstate: Some(code), .. }) if code == *b"57P01"));
+        assert!(listener.is_closed());
+        let mut listener = PostgresListener::connect_tcp(&pg.address[..], pg.credentials())
+            .await
+            .unwrap();
+        listener.listen(&channel).await.unwrap();
+        control.execute("SELECT pg_notify($1, $2)", &[&channel.as_str(), &"reconnected"])
+            .await
+            .unwrap();
+        let received = timeout(Duration::from_secs(5), listener.recv()).await.unwrap().unwrap();
+        assert_eq!(received.payload(), "reconnected");
+    });
+}
+
 #[cfg(feature = "postgres-async-tls")]
 #[test]
 #[ignore = "requires a TLS PostgreSQL server and ROWFRAME_PG_TCP, ROWFRAME_PG_USER, ROWFRAME_PG_DATABASE, ROWFRAME_PG_PASSWORD, ROWFRAME_PG_TLS_NAME, ROWFRAME_PG_CA"]
@@ -400,6 +599,25 @@ fn postgres_async_tls_results_and_verification() {
             .await
             .unwrap();
             check_async(&mut connection, &addresses, true).await;
+
+            let mut listener =
+                PostgresListener::connect_tls(addr, &tls.name, pg.credentials(), &tls.config)
+                    .await
+                    .unwrap();
+            let channel = format!("rowframe_tls_listener_{}", std::process::id());
+            listener.listen(&channel).await.unwrap();
+            connection
+                .execute(
+                    "SELECT pg_notify($1, $2)",
+                    &[&channel.as_str(), &"over TLS"],
+                )
+                .await
+                .unwrap();
+            let received = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.payload(), "over TLS");
         }
 
         assert_certificate_rejected(
@@ -503,7 +721,7 @@ fn postgres_async_dropped_query_closes_socket() {
 #[test]
 #[ignore = "requires a TLS PostgreSQL server and the ROWFRAME_PG_* TLS test settings"]
 fn postgres_async_tls_pooled_results() {
-    use rowframe::{BufferPool, PooledPostgresConnection};
+    use rowframe::postgres::{BufferPool, PooledPostgresConnection};
 
     let pg = LivePostgres::from_env();
     let tls = LiveTls::from_env();
@@ -517,13 +735,15 @@ fn postgres_async_tls_pooled_results() {
         )
         .await
         .unwrap();
-        let first = db.query_raw("SELECT 7::bigint", &[], Binary).await.unwrap();
-        let mut stmt = db
-            .prepare_raw("SELECT $1", &[ParamType::BigInt], Binary)
+        let first = db
+            .query_raw("SELECT 7::bigint", &[], Binary)
             .await
+            .unwrap()
+            .take_buffer()
             .unwrap();
-        let second = stmt.query(&[Param::I64(8)]).await.unwrap();
-        let third = stmt.query(&[Param::I64(9)]).await.unwrap();
+        let mut stmt = db.prepare("SELECT $1::bigint").await.unwrap();
+        let second = stmt.query(&[&8_i64]).await.unwrap().take_buffer().unwrap();
+        let third = stmt.query(&[&9_i64]).await.unwrap().take_buffer().unwrap();
         drop(db);
 
         let allocations = AllocationCounter::start();
@@ -543,8 +763,8 @@ fn postgres_async_tls_deadpool_recycling() {
     use std::sync::Arc;
 
     use deadpool::managed::{Object, Pool};
-    use rowframe::deadpool::{PostgresManager, Recycling};
-    use rowframe::{BufferPool, PooledPostgresConnection, PostgresTransactionStatus};
+    use rowframe::postgres::deadpool::{PostgresManager, Recycling};
+    use rowframe::postgres::{BufferPool, PooledPostgresConnection, PostgresTransactionStatus};
 
     let settings = Arc::new((LivePostgres::from_env(), LiveTls::from_env()));
     let buffers = BufferPool::with_capacity_limit(2, 8192, 16 * 1024);
@@ -571,16 +791,12 @@ fn postgres_async_tls_deadpool_recycling() {
             let (id, result) = {
                 let mut conn = pool.get().await.unwrap();
                 let id = Object::id(&conn);
-                drop(
-                    conn.query("SET application_name = 'rowframe_pool'", &[], &[])
-                        .await
-                        .unwrap(),
-                );
-                let mut stmt = conn
-                    .prepare_raw("SELECT 42::bigint", &[], Binary)
+                let _ = conn
+                    .query("SET application_name = 'rowframe_pool'", &[])
                     .await
                     .unwrap();
-                (id, stmt.query(&[]).await.unwrap())
+                let mut stmt = conn.prepare_raw("SELECT 42::bigint", Binary).await.unwrap();
+                (id, stmt.query(&[]).await.unwrap().take_buffer().unwrap())
             };
 
             let mut conn = pool.get().await.unwrap();
@@ -619,8 +835,8 @@ fn postgres_async_tls_deadpool_recycling() {
                 recycling == Recycling::Fast
             );
 
-            drop(conn.query("BEGIN", &[], &[]).await.unwrap());
-            drop(conn.query("ROLLBACK", &[], &[]).await.unwrap());
+            let _ = conn.query("BEGIN", &[]).await.unwrap();
+            let _ = conn.query("ROLLBACK", &[]).await.unwrap();
             assert_eq!(
                 conn.transaction_status(),
                 Some(PostgresTransactionStatus::Idle)
@@ -629,7 +845,7 @@ fn postgres_async_tls_deadpool_recycling() {
             let mut conn = pool.get().await.unwrap();
             assert_eq!(Object::id(&conn), id);
 
-            drop(conn.query("BEGIN", &[], &[]).await.unwrap());
+            let _ = conn.query("BEGIN", &[]).await.unwrap();
             assert_eq!(
                 conn.transaction_status(),
                 Some(PostgresTransactionStatus::InTransaction)
@@ -639,10 +855,10 @@ fn postgres_async_tls_deadpool_recycling() {
             let replacement_id = Object::id(&conn);
             assert_ne!(replacement_id, id);
 
-            drop(conn.query("BEGIN", &[], &[]).await.unwrap());
+            let _ = conn.query("BEGIN", &[]).await.unwrap();
             assert!(matches!(
                 conn.query_raw("SELECT 1 / 0", &[], Binary).await,
-                Err(Error::Postgres { .. })
+                Err(Error::Postgres(PostgresError::Server { .. }))
             ));
             assert_eq!(
                 conn.transaction_status(),
