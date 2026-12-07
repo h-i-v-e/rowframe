@@ -2,9 +2,9 @@ use std::{array, future::Future};
 
 use rowframe::postgres::{
     self, AsyncPostgresConnection, EncodedParameter, ExecuteResult, ParamType, ParameterBuffer,
-    PooledPostgresConnection, PooledResponse, Transaction, TransactionConnection,
+    PooledPostgresConnection, PooledResponse, PostgresTypeOids, Transaction, TransactionConnection,
 };
-use rowframe::{Error, FromSql, Response, RowSource};
+use rowframe::{Error, Response, RowSource};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[doc(hidden)]
@@ -117,7 +117,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
         params: [&dyn Parameter; N],
     ) -> Result<Self::Response<'conn>, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
-        self.query(sql, &params).await
+        self.query_cached(sql, &params).await
     }
 
     async fn execute_with_types<'conn, const N: usize>(
@@ -129,7 +129,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     ) -> Result<Self::Response<'conn>, Error> {
         let types = resolve_types(self, types).await?;
         let params = resolved_parameters(params, types);
-        self.query(sql, &parameter_refs(&params)).await
+        self.query_cached(sql, &parameter_refs(&params)).await
     }
 
     async fn execute_command<const N: usize>(
@@ -139,7 +139,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
         params: [&dyn Parameter; N],
     ) -> Result<ExecuteResult, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
-        self.execute(sql, &params).await
+        self.execute_cached(sql, &params).await
     }
 
     async fn execute_command_with_types<const N: usize>(
@@ -151,7 +151,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
     ) -> Result<ExecuteResult, Error> {
         let types = resolve_types(self, types).await?;
         let params = resolved_parameters(params, types);
-        self.execute(sql, &parameter_refs(&params)).await
+        self.execute_cached(sql, &parameter_refs(&params)).await
     }
 }
 
@@ -168,7 +168,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
         params: [&dyn Parameter; N],
     ) -> Result<Self::Response<'conn>, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
-        self.query(sql, &params).await?.take_buffer()
+        self.query_cached(sql, &params).await?.take_buffer()
     }
 
     async fn execute_with_types<'conn, const N: usize>(
@@ -180,7 +180,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
     ) -> Result<Self::Response<'conn>, Error> {
         let types = resolve_types(self, types).await?;
         let params = resolved_parameters(params, types);
-        self.query(sql, &parameter_refs(&params))
+        self.query_cached(sql, &parameter_refs(&params))
             .await?
             .take_buffer()
     }
@@ -192,7 +192,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
         params: [&dyn Parameter; N],
     ) -> Result<ExecuteResult, Error> {
         let params = params.map(|param| param as &(dyn postgres::ToSql + Sync));
-        self.execute(sql, &params).await
+        self.execute_cached(sql, &params).await
     }
 
     async fn execute_command_with_types<const N: usize>(
@@ -204,7 +204,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
     ) -> Result<ExecuteResult, Error> {
         let types = resolve_types(self, types).await?;
         let params = resolved_parameters(params, types);
-        self.execute(sql, &parameter_refs(&params)).await
+        self.execute_cached(sql, &parameter_refs(&params)).await
     }
 }
 
@@ -256,8 +256,36 @@ impl<C: TransactionConnection + QueryExecutor> QueryExecutor for Transaction<'_,
     }
 }
 
+trait TypeResolver {
+    fn type_oids(
+        &mut self,
+        schema: &'static str,
+        name: &'static str,
+    ) -> impl Future<Output = Result<PostgresTypeOids, Error>> + Send;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> TypeResolver for AsyncPostgresConnection<'_, S> {
+    fn type_oids(
+        &mut self,
+        schema: &'static str,
+        name: &'static str,
+    ) -> impl Future<Output = Result<PostgresTypeOids, Error>> + Send {
+        self.resolve_type_oids(schema, name)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> TypeResolver for PooledPostgresConnection<S> {
+    fn type_oids(
+        &mut self,
+        schema: &'static str,
+        name: &'static str,
+    ) -> impl Future<Output = Result<PostgresTypeOids, Error>> + Send {
+        self.resolve_type_oids(schema, name)
+    }
+}
+
 async fn resolve_types<const N: usize>(
-    executor: &mut (impl QueryExecutor + Send),
+    executor: &mut (impl TypeResolver + Send),
     types: [SqlParameterType; N],
 ) -> Result<[ResolvedType; N], Error> {
     let inferred = ResolvedType::Scalar(ParamType::Infer);
@@ -277,7 +305,7 @@ async fn resolve_types<const N: usize>(
             continue;
         }
 
-        let found = resolve_named_type(executor, schema, name).await?;
+        let found = executor.type_oids(schema, name).await?;
         let scalar = SqlParameterType::Named { schema, name };
         #[cfg(feature = "postgres-array")]
         let array = SqlParameterType::NamedArray { schema, name };
@@ -288,56 +316,17 @@ async fn resolve_types<const N: usize>(
             }
             #[cfg(feature = "postgres-array")]
             if *requested == array {
-                if found.array == ParamType::Infer {
-                    return Err(Error::InvalidInput(
-                        "registered PostgreSQL type has no array type",
-                    ));
-                }
+                let array = found.array.ok_or(Error::InvalidInput(
+                    "registered PostgreSQL type has no array type",
+                ))?;
                 *slot = ResolvedType::Array {
-                    array: found.array,
+                    array,
                     element: found.scalar,
                 };
             }
         }
     }
     Ok(resolved)
-}
-
-struct NamedType {
-    scalar: ParamType,
-    #[cfg(feature = "postgres-array")]
-    array: ParamType,
-}
-
-async fn resolve_named_type(
-    executor: &mut (impl QueryExecutor + Send),
-    schema: &str,
-    name: &str,
-) -> Result<NamedType, Error> {
-    const LOOKUP: &str = "SELECT t.oid, t.typarray FROM pg_catalog.pg_type AS t \
-        JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace \
-        WHERE n.nspname = $1 AND t.typname = $2";
-    let result = executor.execute(LOOKUP, None, [&schema, &name]).await?;
-    let mut rows = result.rows();
-    let row = rows.next().ok_or(Error::InvalidInput(
-        "registered PostgreSQL type was not found",
-    ))?;
-    if rows.next().is_some() {
-        return Err(Error::TooManyRows);
-    }
-    let mut fields = row.fields();
-    let scalar = fields
-        .next()
-        .ok_or(Error::Protocol("PostgreSQL type lookup returned no OID"))??;
-    #[cfg(feature = "postgres-array")]
-    let array = fields.next().ok_or(Error::Protocol(
-        "PostgreSQL type lookup returned no array OID",
-    ))??;
-    Ok(NamedType {
-        scalar: postgres::types::from_oid(u32::from_sql(scalar)?),
-        #[cfg(feature = "postgres-array")]
-        array: postgres::types::from_oid(u32::from_sql(array)?),
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

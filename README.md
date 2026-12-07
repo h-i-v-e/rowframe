@@ -131,11 +131,11 @@ pub struct Booking;
 ```
 
 The macro checks the SQL type against the schema, and Rust checks that the
-argument field uses the mapped codec. PostgreSQL's local OID for a custom
-argument type is resolved by schema and name on the execution connection.
+argument field uses the mapped codec. The executor resolves a custom PostgreSQL
+type by schema and name and caches its scalar and array OIDs on the physical
+connection. Lookups in an open transaction use its current catalog because
+transaction-local types can disappear on rollback.
 For custom arrays, map the element type, such as `types("public.role_type" => Role)`.
-The executor resolves both OIDs from that type's catalog entry on the connection
-that runs the query.
 For a PostGIS point, use `types("public.geography" => GeographyPoint)` with the
 schema where PostGIS is installed. A nullable column projects as `Option<GeographyPoint>`.
 Queries that bind PostgreSQL-specific codecs use a PostgreSQL executor.
@@ -286,6 +286,13 @@ serialized keys at compile time. These options configure serialization only.
   while the response is live. Pass a Deadpool checkout as `&mut *checkout`.
 - The `postgres-async-tls` and `postgres-deadpool` features enable the
   corresponding transports and pool integration in `rowframe`.
+
+Generated PostgreSQL queries reuse prepared statements on their physical
+connection. The caches are bounded and `DISCARD ALL` clears the session's
+cached statements and types. Retire pooled connections after committing a
+migration on another session that replaces custom types or changes a query's
+result shape. Keep generated relation and type names schema-qualified when
+the application changes its search path.
 
 ## SQLite unit tests
 
