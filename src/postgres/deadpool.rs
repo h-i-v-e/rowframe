@@ -1,4 +1,4 @@
-//! A Deadpool manager for connections with independently pooled result buffers.
+//! A Deadpool manager for PostgreSQL connections with detachable result buffers.
 
 use std::future::Future;
 

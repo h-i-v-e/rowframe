@@ -1,5 +1,7 @@
+#[cfg(feature = "postgres-buffer-pool")]
 use std::mem;
 use std::ops::Range;
+#[cfg(feature = "postgres-buffer-pool")]
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::PostgresFormats;
@@ -7,20 +9,25 @@ use crate::{Error, Response, RowSource, Rows};
 
 /// Receive-buffer cache settings and limits shared by pooled PostgreSQL connections.
 ///
-/// A physical connection has one reusable buffer slot. Clones share its
-/// cache group's limits. The buffers themselves stay with their connections.
+/// With `postgres-buffer-pool`, a physical connection can cache one detached
+/// buffer. Clones share the cache group's limits. The buffers themselves stay
+/// with their connections. Without the feature, this handle only sets the
+/// initial capacity of new buffers.
 #[derive(Clone)]
 pub struct BufferPool {
-    inner: Arc<BufferPoolInner>,
+    initial_capacity: usize,
+    #[cfg(feature = "postgres-buffer-pool")]
+    inner: Option<Arc<BufferPoolInner>>,
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 struct BufferPoolInner {
     budget: Mutex<IdleBudget>,
     max_idle: usize,
-    initial_capacity: usize,
     max_idle_capacity: usize,
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 #[derive(Default)]
 struct IdleBudget {
     slots: usize,
@@ -35,7 +42,8 @@ impl BufferPool {
         Self::with_capacity_limit(max_idle, initial_capacity, usize::MAX)
     }
 
-    /// Bound the number of cached slots and their combined capacity in bytes.
+    /// Bound the number of cached slots and their combined capacity in bytes
+    /// when `postgres-buffer-pool` is enabled.
     ///
     /// A slot keeps its budget reservation while its buffer is checked out.
     /// The reservation is released when the connection drops. A response can
@@ -46,34 +54,40 @@ impl BufferPool {
         initial_capacity: usize,
         max_idle_capacity: usize,
     ) -> Self {
+        #[cfg(feature = "postgres-buffer-pool")]
+        let inner =
+            (max_idle != 0 && max_idle_capacity != 0 && initial_capacity <= max_idle_capacity)
+                .then(|| {
+                    Arc::new(BufferPoolInner {
+                        budget: Mutex::new(IdleBudget::default()),
+                        max_idle,
+                        max_idle_capacity,
+                    })
+                });
+        #[cfg(not(feature = "postgres-buffer-pool"))]
+        let _ = (max_idle, max_idle_capacity);
         Self {
-            inner: Arc::new(BufferPoolInner {
-                budget: Mutex::new(IdleBudget::default()),
-                max_idle,
-                initial_capacity,
-                max_idle_capacity,
-            }),
+            initial_capacity,
+            #[cfg(feature = "postgres-buffer-pool")]
+            inner,
         }
     }
 
     pub(super) fn for_connection(self) -> ConnectionBufferCache {
-        let initial_capacity = self.inner.initial_capacity;
-        let cacheable = self.inner.max_idle != 0
-            && self.inner.max_idle_capacity != 0
-            && initial_capacity <= self.inner.max_idle_capacity;
-        let cache = cacheable.then(|| {
-            Arc::new(ConnectionBufferSlot {
-                pool: self.inner,
-                idle: Mutex::new(IdleBuffer::default()),
-            })
-        });
         ConnectionBufferCache {
-            initial_capacity,
-            cache,
+            initial_capacity: self.initial_capacity,
+            #[cfg(feature = "postgres-buffer-pool")]
+            cache: self.inner.map(|pool| {
+                Arc::new(ConnectionBufferSlot {
+                    pool,
+                    idle: Mutex::new(IdleBuffer::default()),
+                })
+            }),
         }
     }
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 impl BufferPoolInner {
     fn reserve(&self, previous: Option<usize>, capacity: usize) -> bool {
         let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
@@ -100,33 +114,43 @@ impl BufferPoolInner {
 
 pub(super) struct ConnectionBufferCache {
     initial_capacity: usize,
+    #[cfg(feature = "postgres-buffer-pool")]
     cache: Option<Arc<ConnectionBufferSlot>>,
 }
 
 impl ConnectionBufferCache {
     pub(super) fn acquire(&self) -> Result<BufferLease, Error> {
-        let available = self.cache.as_ref().and_then(|cache| {
-            cache
+        #[cfg(feature = "postgres-buffer-pool")]
+        if let Some(cache) = &self.cache {
+            let available = cache
                 .idle
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .buffer
-                .take()
-        });
-        let buffer = match available {
-            Some(buffer) => buffer,
-            None => {
-                let mut buffer = Vec::new();
-                buffer.try_reserve_exact(self.initial_capacity)?;
-                buffer
+                .take();
+            if let Some(buffer) = available {
+                return Ok(BufferLease {
+                    return_to: Some(Arc::clone(cache)),
+                    buffer,
+                });
             }
-        };
+        }
+        self.allocate()
+    }
+
+    /// Create a buffer without checking the cache. A new connection has an
+    /// empty slot and can use this directly.
+    pub(super) fn allocate(&self) -> Result<BufferLease, Error> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(self.initial_capacity)?;
         Ok(BufferLease {
+            #[cfg(feature = "postgres-buffer-pool")]
             return_to: self.cache.clone(),
             buffer,
         })
     }
 
+    #[cfg(feature = "postgres-buffer-pool")]
     pub(super) fn close(&mut self) {
         if let Some(cache) = self.cache.take() {
             let mut idle = cache.idle.lock().unwrap_or_else(PoisonError::into_inner);
@@ -139,17 +163,20 @@ impl ConnectionBufferCache {
     }
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 impl Drop for ConnectionBufferCache {
     fn drop(&mut self) {
         self.close();
     }
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 struct ConnectionBufferSlot {
     pool: Arc<BufferPoolInner>,
     idle: Mutex<IdleBuffer>,
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 #[derive(Default)]
 struct IdleBuffer {
     closed: bool,
@@ -157,6 +184,7 @@ struct IdleBuffer {
     reserved_capacity: Option<usize>,
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 impl ConnectionBufferSlot {
     fn put(&self, buffer: &mut Vec<u8>) {
         let capacity = buffer.capacity();
@@ -178,10 +206,12 @@ impl ConnectionBufferSlot {
 }
 
 pub(super) struct BufferLease {
+    #[cfg(feature = "postgres-buffer-pool")]
     return_to: Option<Arc<ConnectionBufferSlot>>,
     pub(super) buffer: Vec<u8>,
 }
 
+#[cfg(feature = "postgres-buffer-pool")]
 impl Drop for BufferLease {
     fn drop(&mut self) {
         if let Some(cache) = &self.return_to {
@@ -242,12 +272,15 @@ impl RowSource for PooledResponse<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres-buffer-pool"))]
 mod tests {
     use super::*;
 
     fn budget(pool: &BufferPool) -> (usize, usize) {
-        let budget = pool.inner.budget.lock().unwrap();
+        let Some(inner) = &pool.inner else {
+            return (0, 0);
+        };
+        let budget = inner.budget.lock().unwrap();
         (budget.slots, budget.capacity)
     }
 
@@ -347,9 +380,31 @@ mod tests {
     #[test]
     fn disabling_reuse_skips_allocating_a_slot() {
         let pool = BufferPool::new(0, 64);
+        assert!(pool.inner.is_none());
         let cache = pool.clone().for_connection();
         assert!(cache.cache.is_none());
         assert!(cache.acquire().unwrap().return_to.is_none());
         assert_eq!(budget(&pool), (0, 0));
+    }
+}
+
+#[cfg(all(test, not(feature = "postgres-buffer-pool")))]
+mod unpooled_tests {
+    use super::*;
+
+    #[test]
+    fn detached_buffers_are_freed_and_the_storage_has_no_cache_state() {
+        assert_eq!(size_of::<BufferPool>(), size_of::<usize>());
+        assert_eq!(size_of::<ConnectionBufferCache>(), size_of::<usize>());
+        assert_eq!(size_of::<BufferLease>(), size_of::<Vec<u8>>());
+        assert!(!std::mem::needs_drop::<ConnectionBufferCache>());
+
+        let cache = BufferPool::with_capacity_limit(4, 64, 4096).for_connection();
+        let mut lease = cache.acquire().unwrap();
+        lease.buffer.resize(1024, 1);
+        drop(lease);
+        let replacement = cache.acquire().unwrap();
+        assert!(replacement.buffer.is_empty());
+        assert_eq!(replacement.buffer.capacity(), 64);
     }
 }

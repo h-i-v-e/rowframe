@@ -5,8 +5,9 @@ edition = "2024"
 description = "Low-level PostgreSQL and SQLite queries with borrowed rows and reusable result buffers"
 
 [features]
-default = ["postgres", "sqlite"]
+default = ["postgres", "postgres-buffer-pool", "sqlite"]
 postgres = []
+postgres-buffer-pool = []
 sqlite = []
 postgres-tcp = ["postgres", "dep:postgres-protocol"]
 postgres-async = ["postgres-tcp", "dep:tokio"]

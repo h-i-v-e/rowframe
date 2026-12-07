@@ -29,11 +29,12 @@ use super::{Transaction, TransactionConnection, TransactionOptions};
 use super::{prepare_message, query_message};
 use crate::{Error, FromSql, Response, RowSource, Rows, projection};
 
-/// A Tokio PostgreSQL connection with its own receive-buffer cache.
+/// A Tokio PostgreSQL connection with its own receive buffer.
 ///
 /// The connection reuses its buffer until a response takes it with
 /// [`PooledResponseRef::take_buffer`]. When the response drops, its storage
-/// can return to this connection under the limits set by [`BufferPool`].
+/// can return to this connection under the limits set by [`BufferPool`] when
+/// the `postgres-buffer-pool` feature is enabled.
 /// A dropped in-flight exchange closes the connection.
 #[must_use]
 pub struct PooledPostgresConnection<S> {
@@ -56,7 +57,7 @@ impl PooledPostgresConnection<TcpStream> {
         buffers: BufferPool,
     ) -> Result<Self, Error> {
         let cache = buffers.for_connection();
-        let mut lease = cache.acquire()?;
+        let mut lease = cache.allocate()?;
         let db = AsyncPostgresConnection::connect_tcp(addr, credentials, &mut lease.buffer).await?;
         Ok(Self::from_connected(db.database, cache, lease))
     }
@@ -71,7 +72,7 @@ impl PooledPostgresConnection<UnixStream> {
         buffers: BufferPool,
     ) -> Result<Self, Error> {
         let cache = buffers.for_connection();
-        let mut lease = cache.acquire()?;
+        let mut lease = cache.allocate()?;
         let db =
             AsyncPostgresConnection::connect_unix(path, credentials, &mut lease.buffer).await?;
         Ok(Self::from_connected(db.database, cache, lease))
@@ -89,7 +90,7 @@ impl PooledPostgresConnection<TlsStream<TcpStream>> {
         buffers: BufferPool,
     ) -> Result<Self, Error> {
         let cache = buffers.for_connection();
-        let mut lease = cache.acquire()?;
+        let mut lease = cache.allocate()?;
         let db = AsyncPostgresConnection::connect_tls(
             addr,
             server_name,
@@ -424,6 +425,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
 
 impl ReceiveBuffers {
     pub(super) fn discard(&mut self) {
+        #[cfg(feature = "postgres-buffer-pool")]
         self.cache.close();
         self.lease = None;
         self.read_ahead.clear();
@@ -464,9 +466,10 @@ impl ReceiveBuffers {
             .await;
         if database.stream.is_some() {
             self.lease = Some(lease);
-        } else {
-            self.cache.close();
+            return result;
         }
+        #[cfg(feature = "postgres-buffer-pool")]
+        self.cache.close();
         result
     }
 
@@ -627,7 +630,7 @@ mod tests {
         buffers: BufferPool,
     ) -> PooledPostgresConnection<DuplexStream> {
         let cache = buffers.for_connection();
-        let lease = cache.acquire().unwrap();
+        let lease = cache.allocate().unwrap();
         PooledPostgresConnection::from_connected(
             Database::new(stream, 0..0, PostgresTransactionStatus::Idle),
             cache,
@@ -981,6 +984,7 @@ mod tests {
                 .into_typed::<WireNumber>();
             let third_field = third.rows().next().unwrap().unwrap();
             assert_eq!(i64::from_be_bytes(*third_field), 33);
+            #[cfg(feature = "postgres-buffer-pool")]
             assert_eq!(third_field.as_ptr(), address);
             let mut statement = database.prepare("SELECT $1::bigint").await.unwrap();
             let fourth = statement.query(&[&44_i64]).await.unwrap();
@@ -1015,6 +1019,7 @@ mod tests {
         runtime().block_on(async {
             let (client, _server) = duplex(1024);
             let mut database = connection(client, BufferPool::new(1, 256));
+            #[cfg(feature = "postgres-buffer-pool")]
             let storage = database.receive.lease.as_ref().unwrap().buffer.as_ptr();
             {
                 let mut query =
@@ -1027,6 +1032,8 @@ mod tests {
             }
             assert!(database.is_closed());
             assert_eq!(database.transaction_status(), None);
+            assert!(database.receive.lease.is_none());
+            #[cfg(feature = "postgres-buffer-pool")]
             assert_eq!(
                 database.receive.cache.acquire().unwrap().buffer.as_ptr(),
                 storage

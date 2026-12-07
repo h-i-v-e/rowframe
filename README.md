@@ -286,7 +286,18 @@ The blocking PostgreSQL connection provides the same method without
 
 ## Pooled result buffers
 
-Async PostgreSQL connections can take a `BufferPool` in place of a borrowed `Vec<u8>`. Each physical connection has its own reusable receive buffer, and its direct and prepared queries return a `PooledResponseRef` that borrows it. Call `take_buffer()?` to move the buffer into a `PooledResponse` without copying rows. You can keep reading that response after the connection runs another query or closes. When the response drops, its buffer can return to the connection that received it.
+Async PostgreSQL connections can take a `BufferPool` in place of a borrowed
+`Vec<u8>`. Each physical connection reuses its receive buffer while results
+borrow it. Call `take_buffer()?` to move the buffer into a `PooledResponse`
+without copying rows. You can keep reading that response after the connection
+runs another query or closes.
+
+The default `postgres-buffer-pool` feature lets dropped responses return
+their storage to the connection that received them. With
+`default-features = false`, add `postgres-buffer-pool` explicitly to enable
+recycling. Without it, detached buffers are freed on drop and the connection
+allocates a replacement when needed. `BufferPool` then supplies just the
+initial capacity. Deadpool and detached results work in either configuration.
 
 ```rust
 use rowframe::postgres::{BufferPool, PooledPostgresConnection, PostgresFormat};
@@ -303,11 +314,21 @@ assert_eq!(value, 1);
 drop(first); // Its buffer can now be reused by this connection.
 ```
 
-The example lets connections sharing the handle cache up to eight buffers with a combined capacity of 512 KiB. Each connection has one slot. New buffers start at 64 KiB. A slot keeps its budget reservation while its buffer is in use so it can take the buffer back without consulting the shared limits. When a buffer grows and its new capacity would exceed the budget, Rowframe frees it on return. Live results can grow to fit their queries. `BufferPool::new` applies only the count limit. A zero count disables detached buffer caching.
+With recycling enabled, the example lets connections sharing the handle cache
+up to eight buffers with a combined capacity of 512 KiB. Each connection has
+one slot. New buffers start at 64 KiB. A slot keeps its budget reservation
+while its buffer is in use so it can take the buffer back without consulting
+the shared limits. When a buffer grows and its new capacity would exceed the
+budget, Rowframe frees it on return. Live results can grow to fit their
+queries. `BufferPool::new` applies only the count limit. A zero count disables
+detached buffer caching.
 
 ## Deadpool connections
 
-Enable `postgres-deadpool` and add `deadpool = "0.13"` to your application's dependencies. For TLS, also enable `postgres-async-tls`. The factory opens a new physical connection with its own buffer slot and uses a cloned `BufferPool` handle to share the cache budget.
+Enable `postgres-deadpool` and add `deadpool = "0.13"` to your application's
+dependencies. For TLS, also enable `postgres-async-tls`. The factory opens
+each physical connection with its own receive buffer. With recycling enabled,
+a cloned `BufferPool` handle shares the cache budget across connections.
 
 ```rust
 use deadpool::managed::Pool;
@@ -339,7 +360,12 @@ Set `manager.with_recycling(Recycling::Reset)` to run `DISCARD ALL` on reused co
 
 ## Build and test
 
-The `postgres` and `sqlite` Cargo features are enabled by default. The local blocking PostgreSQL constructor uses a Unix socket with peer or trust authentication. SQLite links the system `libsqlite3`. Enable just one backend with `--no-default-features --features postgres` or `--no-default-features --features sqlite`.
+The `postgres`, `sqlite`, and `postgres-buffer-pool` Cargo features are
+enabled by default. The buffer pool applies to async PostgreSQL connections.
+The local blocking PostgreSQL constructor uses a Unix socket with peer or
+trust authentication. SQLite links the system `libsqlite3`. Enable just one
+backend with `--no-default-features --features postgres` or
+`--no-default-features --features sqlite`.
 
 ```sh
 cargo test --all-features
