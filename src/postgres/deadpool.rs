@@ -23,7 +23,7 @@ pub enum Recycling {
 /// Creates pooled rowframe connections for Deadpool.
 ///
 /// The factory runs when a physical connection is opened. It can select its
-/// transport, obtain fresh credentials, and share a single `BufferPool`.
+/// transport, obtain fresh credentials, and share the limits of a `BufferPool`.
 pub struct PostgresManager<F> {
     connect: F,
     recycling: Recycling,

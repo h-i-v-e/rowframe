@@ -206,7 +206,7 @@ acknowledgment is reported as `PostgresError::CommitOutcomeUnknown`.
 
 ## Pooled result buffers
 
-Async PostgreSQL connections can take a shared `BufferPool` in place of a borrowed `Vec<u8>`. Each connection reuses its receive buffer, and its direct and prepared queries return a `PooledResponseRef` that borrows it. Call `take_buffer()?` to move the buffer into a `PooledResponse` without copying rows. The connection acquires another buffer from the pool on its next exchange. You can keep reading the owned response after the connection runs another query or closes.
+Async PostgreSQL connections can take a `BufferPool` in place of a borrowed `Vec<u8>`. Each physical connection has its own reusable receive buffer, and its direct and prepared queries return a `PooledResponseRef` that borrows it. Call `take_buffer()?` to move the buffer into a `PooledResponse` without copying rows. You can keep reading that response after the connection runs another query or closes. When the response drops, its buffer can return to the connection that received it.
 
 ```rust
 use rowframe::postgres::{BufferPool, PooledPostgresConnection, PostgresFormat};
@@ -220,14 +220,14 @@ let first = db.query_raw("SELECT 1::bigint", &[], PostgresFormat::Binary).await?
 let _second = db.query_raw("SELECT 2::bigint", &[], PostgresFormat::Binary).await?;
 let value: i64 = first.rows().next().unwrap().fields().next().unwrap()?.try_into()?;
 assert_eq!(value, 1);
-drop(first); // Its buffer can now be used by another query.
+drop(first); // Its buffer can now be reused by this connection.
 ```
 
-The example caches up to eight idle buffers with a combined capacity of 512 KiB. New buffers start at 64 KiB. If keeping a returned buffer would exceed either limit, the pool frees it. The byte budget applies to idle storage, so live results can grow to fit their queries. `BufferPool::new` applies only the count limit. Clone the pool handle to share it across connections.
+The example lets connections sharing the handle cache up to eight buffers with a combined capacity of 512 KiB. Each connection has one slot. New buffers start at 64 KiB. A slot keeps its budget reservation while its buffer is in use so it can take the buffer back without consulting the shared limits. When a buffer grows and its new capacity would exceed the budget, Rowframe frees it on return. Live results can grow to fit their queries. `BufferPool::new` applies only the count limit. A zero count disables detached buffer caching.
 
 ## Deadpool connections
 
-Enable `postgres-deadpool` and add `deadpool = "0.13"` to your application's dependencies. For TLS, also enable `postgres-async-tls`. The factory opens a new physical connection and shares the same result buffer pool across sockets.
+Enable `postgres-deadpool` and add `deadpool = "0.13"` to your application's dependencies. For TLS, also enable `postgres-async-tls`. The factory opens a new physical connection with its own buffer slot and uses a cloned `BufferPool` handle to share the cache budget.
 
 ```rust
 use deadpool::managed::Pool;

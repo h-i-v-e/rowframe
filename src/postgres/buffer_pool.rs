@@ -5,40 +5,42 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::PostgresFormats;
 use crate::{Error, Response, RowSource, Rows};
 
-/// A shared cache of receive buffers for pooled PostgreSQL connections.
+/// Receive-buffer cache settings and limits shared by pooled PostgreSQL connections.
 ///
-/// Connections reuse their buffer until a response takes it. The response
-/// holds that buffer until drop, and the connection acquires another on its
-/// next exchange. When no idle buffer is available, the pool creates one on
-/// demand. Limits apply to idle buffers.
+/// A physical connection has one reusable buffer slot. Clones share its
+/// cache group's limits. The buffers themselves stay with their connections.
 #[derive(Clone)]
 pub struct BufferPool {
     inner: Arc<BufferPoolInner>,
 }
 
 struct BufferPoolInner {
-    idle: Mutex<IdleBuffers>,
+    budget: Mutex<IdleBudget>,
     max_idle: usize,
     initial_capacity: usize,
     max_idle_capacity: usize,
 }
 
-struct IdleBuffers {
-    buffers: Vec<Vec<u8>>,
-    total_capacity: usize,
+#[derive(Default)]
+struct IdleBudget {
+    slots: usize,
+    capacity: usize,
 }
 
 impl BufferPool {
-    /// Cache up to `max_idle` idle buffers, with `initial_capacity` bytes for
-    /// each newly acquired buffer. A zero cache limit discards returned buffers.
+    /// Allow up to `max_idle` cached slots across connections that share this
+    /// handle. New buffers start at `initial_capacity` bytes. A zero slot
+    /// limit disables detached buffer caching.
     pub fn new(max_idle: usize, initial_capacity: usize) -> Self {
         Self::with_capacity_limit(max_idle, initial_capacity, usize::MAX)
     }
 
-    /// Bound the number of idle buffers and their combined capacity in bytes.
+    /// Bound the number of cached slots and their combined capacity in bytes.
     ///
-    /// A returned buffer is freed if keeping it would exceed either limit.
-    /// Checked-out buffers can grow to fit their responses.
+    /// A slot keeps its budget reservation while its buffer is checked out.
+    /// The reservation is released when the connection drops. A response can
+    /// grow to fit its query. If the enlarged buffer cannot fit the cache's
+    /// budget on return, it is freed.
     pub fn with_capacity_limit(
         max_idle: usize,
         initial_capacity: usize,
@@ -46,10 +48,7 @@ impl BufferPool {
     ) -> Self {
         Self {
             inner: Arc::new(BufferPoolInner {
-                idle: Mutex::new(IdleBuffers {
-                    buffers: Vec::with_capacity(max_idle),
-                    total_capacity: 0,
-                }),
+                budget: Mutex::new(IdleBudget::default()),
                 max_idle,
                 initial_capacity,
                 max_idle_capacity,
@@ -57,52 +56,136 @@ impl BufferPool {
         }
     }
 
-    pub(crate) fn acquire(&self) -> Result<BufferLease, Error> {
-        let available = {
-            let mut idle = self
-                .inner
+    pub(super) fn for_connection(self) -> ConnectionBufferCache {
+        let initial_capacity = self.inner.initial_capacity;
+        let cacheable = self.inner.max_idle != 0
+            && self.inner.max_idle_capacity != 0
+            && initial_capacity <= self.inner.max_idle_capacity;
+        let cache = cacheable.then(|| {
+            Arc::new(ConnectionBufferSlot {
+                pool: self.inner,
+                idle: Mutex::new(IdleBuffer::default()),
+            })
+        });
+        ConnectionBufferCache {
+            initial_capacity,
+            cache,
+        }
+    }
+}
+
+impl BufferPoolInner {
+    fn reserve(&self, previous: Option<usize>, capacity: usize) -> bool {
+        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        let other_capacity = budget.capacity - previous.unwrap_or_default();
+        if (previous.is_none() && budget.slots == self.max_idle)
+            || capacity > self.max_idle_capacity - other_capacity
+        {
+            // The slot has no reusable buffer, so it no longer needs its old reservation.
+            budget.slots -= usize::from(previous.is_some());
+            budget.capacity = other_capacity;
+            return false;
+        }
+        budget.slots += usize::from(previous.is_none());
+        budget.capacity = other_capacity + capacity;
+        true
+    }
+
+    fn release(&self, capacity: usize) {
+        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.slots -= 1;
+        budget.capacity -= capacity;
+    }
+}
+
+pub(super) struct ConnectionBufferCache {
+    initial_capacity: usize,
+    cache: Option<Arc<ConnectionBufferSlot>>,
+}
+
+impl ConnectionBufferCache {
+    pub(super) fn acquire(&self) -> Result<BufferLease, Error> {
+        let available = self.cache.as_ref().and_then(|cache| {
+            cache
                 .idle
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let buffer = idle.buffers.pop();
-            if let Some(buffer) = &buffer {
-                idle.total_capacity -= buffer.capacity();
-            }
-            buffer
-        };
+                .unwrap_or_else(PoisonError::into_inner)
+                .buffer
+                .take()
+        });
         let buffer = match available {
             Some(buffer) => buffer,
             None => {
                 let mut buffer = Vec::new();
-                buffer.try_reserve_exact(self.inner.initial_capacity)?;
+                buffer.try_reserve_exact(self.initial_capacity)?;
                 buffer
             }
         };
         Ok(BufferLease {
-            pool: self.clone(),
+            return_to: self.cache.clone(),
             buffer,
         })
     }
+
+    pub(super) fn close(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            let mut idle = cache.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.closed = true;
+            idle.buffer = None;
+            if let Some(capacity) = idle.reserved_capacity.take() {
+                cache.pool.release(capacity);
+            }
+        }
+    }
 }
 
-pub(crate) struct BufferLease {
-    pool: BufferPool,
-    pub(crate) buffer: Vec<u8>,
+impl Drop for ConnectionBufferCache {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct ConnectionBufferSlot {
+    pool: Arc<BufferPoolInner>,
+    idle: Mutex<IdleBuffer>,
+}
+
+#[derive(Default)]
+struct IdleBuffer {
+    closed: bool,
+    buffer: Option<Vec<u8>>,
+    reserved_capacity: Option<usize>,
+}
+
+impl ConnectionBufferSlot {
+    fn put(&self, buffer: &mut Vec<u8>) {
+        let capacity = buffer.capacity();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.closed || idle.buffer.is_some() {
+            return;
+        }
+        // Returning a buffer of the reserved size only takes the connection's lock.
+        if idle.reserved_capacity != Some(capacity) {
+            idle.reserved_capacity = self
+                .pool
+                .reserve(idle.reserved_capacity, capacity)
+                .then_some(capacity);
+        }
+        if idle.reserved_capacity.is_some() {
+            idle.buffer = Some(mem::take(buffer));
+        }
+    }
+}
+
+pub(super) struct BufferLease {
+    return_to: Option<Arc<ConnectionBufferSlot>>,
+    pub(super) buffer: Vec<u8>,
 }
 
 impl Drop for BufferLease {
     fn drop(&mut self) {
-        let pool = &self.pool.inner;
-        let capacity = self.buffer.capacity();
-        if pool.max_idle == 0 || capacity > pool.max_idle_capacity {
-            return;
-        }
-        let mut idle = pool.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.buffers.len() < pool.max_idle
-            && capacity <= pool.max_idle_capacity - idle.total_capacity
-        {
-            idle.total_capacity += capacity;
-            idle.buffers.push(mem::take(&mut self.buffer));
+        if let Some(cache) = &self.return_to {
+            cache.put(&mut self.buffer);
         }
     }
 }
@@ -130,7 +213,7 @@ pub struct PooledResponse<'schema> {
 }
 
 impl<'schema> PooledResponse<'schema> {
-    pub(crate) fn new(
+    pub(super) fn new(
         lease: BufferLease,
         range: Range<usize>,
         formats: PostgresFormats<'schema>,
@@ -163,52 +246,110 @@ impl RowSource for PooledResponse<'_> {
 mod tests {
     use super::*;
 
+    fn budget(pool: &BufferPool) -> (usize, usize) {
+        let budget = pool.inner.budget.lock().unwrap();
+        (budget.slots, budget.capacity)
+    }
+
     #[test]
-    fn returns_storage_to_the_bounded_pool() {
-        let pool = BufferPool::new(1, 64);
-        let mut first = pool.acquire().unwrap();
-        first.buffer.extend_from_slice(b"retained storage");
+    fn each_connection_reuses_only_its_own_buffer() {
+        let pool = BufferPool::new(2, 64);
+        let first = pool.clone().for_connection();
+        let second = pool.for_connection();
+        let mut lease = first.acquire().unwrap();
+        lease.buffer.extend_from_slice(b"first connection");
+        let storage = lease.buffer.as_ptr();
+        drop(lease);
+
+        let other = second.acquire().unwrap();
+        assert_ne!(other.buffer.as_ptr(), storage);
+        assert_eq!(first.acquire().unwrap().buffer.as_ptr(), storage);
+    }
+
+    #[test]
+    fn returned_buffers_share_one_slot_per_connection() {
+        let cache = BufferPool::new(3, 64).for_connection();
+        let first = cache.acquire().unwrap();
+        let second = cache.acquire().unwrap();
         let storage = first.buffer.as_ptr();
-        let second = pool.acquire().unwrap();
         assert_ne!(second.buffer.as_ptr(), storage);
         drop(first);
         drop(second);
-        assert_eq!(pool.inner.idle.lock().unwrap().buffers.len(), 1);
-        assert_eq!(pool.acquire().unwrap().buffer.as_ptr(), storage);
+        assert_eq!(cache.acquire().unwrap().buffer.as_ptr(), storage);
     }
 
     #[test]
-    fn discards_a_result_buffer_that_grew_past_the_capacity_limit() {
+    fn an_oversized_return_does_not_consume_the_budget() {
         let pool = BufferPool::with_capacity_limit(2, 32, 128);
-        let mut lease = pool.acquire().unwrap();
+        let cache = pool.clone().for_connection();
+        drop(cache.acquire().unwrap());
+        assert_eq!(budget(&pool), (1, 32));
+        let mut lease = cache.acquire().unwrap();
         lease.buffer.resize(1024, 0);
-        let response =
-            PooledResponse::new(lease, 0..0, super::super::PostgresFormat::Binary.into());
-        drop(response);
+        drop(lease);
 
-        let idle = pool.inner.idle.lock().unwrap();
-        assert!(idle.buffers.is_empty());
-        assert_eq!(idle.total_capacity, 0);
+        assert_eq!(budget(&pool), (0, 0));
+        assert_eq!(cache.acquire().unwrap().buffer.capacity(), 32);
     }
 
     #[test]
-    fn tracks_combined_idle_capacity_across_checkouts() {
-        let pool = BufferPool::with_capacity_limit(3, 64, 128);
-        let first = pool.acquire().unwrap();
-        let second = pool.acquire().unwrap();
-        let third = pool.acquire().unwrap();
-        drop(first);
-        drop(second);
-        drop(third);
+    fn connection_and_byte_limits_apply_across_clones() {
+        for pool in [
+            BufferPool::new(1, 64),
+            BufferPool::with_capacity_limit(2, 64, 64),
+        ] {
+            let first = pool.clone().for_connection();
+            let second = pool.clone().for_connection();
 
-        {
-            let idle = pool.inner.idle.lock().unwrap();
-            assert_eq!(idle.buffers.len(), 2);
-            assert_eq!(idle.total_capacity, 128);
+            drop(first.acquire().unwrap());
+            let detached = first.acquire().unwrap();
+            drop(second.acquire().unwrap());
+            assert_eq!(budget(&pool), (1, 64));
+            assert!(
+                second
+                    .cache
+                    .as_ref()
+                    .unwrap()
+                    .idle
+                    .lock()
+                    .unwrap()
+                    .buffer
+                    .is_none()
+            );
+
+            drop(first);
+            assert_eq!(budget(&pool), (0, 0));
+            drop(second.acquire().unwrap());
+            drop(detached);
+            assert_eq!(budget(&pool), (1, 64));
         }
-        let lease = pool.acquire().unwrap();
-        assert_eq!(pool.inner.idle.lock().unwrap().total_capacity, 64);
-        drop(lease);
-        assert_eq!(pool.inner.idle.lock().unwrap().total_capacity, 128);
+    }
+
+    #[test]
+    fn a_slot_adjusts_its_reservation_when_the_returned_buffer_changes_size() {
+        let pool = BufferPool::with_capacity_limit(2, 64, 256);
+        let cache = pool.clone().for_connection();
+        drop(cache.acquire().unwrap());
+        let mut grown = cache.acquire().unwrap();
+        let small = cache.acquire().unwrap();
+        grown.buffer.resize(128, 0);
+        let capacity = grown.buffer.capacity();
+        drop(grown);
+        assert_eq!(budget(&pool), (1, capacity));
+
+        let grown = cache.acquire().unwrap();
+        drop(small);
+        assert_eq!(budget(&pool), (1, 64));
+        drop(grown);
+        assert_eq!(budget(&pool), (1, 64));
+    }
+
+    #[test]
+    fn disabling_reuse_skips_allocating_a_slot() {
+        let pool = BufferPool::new(0, 64);
+        let cache = pool.clone().for_connection();
+        assert!(cache.cache.is_none());
+        assert!(cache.acquire().unwrap().return_to.is_none());
+        assert_eq!(budget(&pool), (0, 0));
     }
 }

@@ -10,7 +10,7 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio_rustls::client::TlsStream;
 
 use super::asynchronous::{AsyncPostgresConnection, Database};
-use super::buffer_pool::BufferLease;
+use super::buffer_pool::{BufferLease, ConnectionBufferCache};
 use super::encode::{self, Part};
 use super::param::Parameters;
 use super::receive::{ExchangeOutput, Phase, PostgresTransactionStatus, ResultMode};
@@ -26,12 +26,12 @@ use super::{Transaction, TransactionConnection};
 use super::{prepare_message, query_message};
 use crate::{Error, Response, RowSource, Rows};
 
-/// A Tokio PostgreSQL connection that leases receive buffers from a [`BufferPool`].
+/// A Tokio PostgreSQL connection with its own receive-buffer cache.
 ///
 /// The connection reuses its buffer until a response takes it with
-/// [`PooledResponseRef::take_buffer`]. The next exchange acquires another
-/// lease from the pool. A dropped in-flight exchange closes the connection
-/// and returns its lease.
+/// [`PooledResponseRef::take_buffer`]. When the response drops, its storage
+/// can return to this connection under the limits set by [`BufferPool`].
+/// A dropped in-flight exchange closes the connection.
 #[must_use]
 pub struct PooledPostgresConnection<S> {
     pub(super) database: Database<S>,
@@ -40,7 +40,7 @@ pub struct PooledPostgresConnection<S> {
 }
 
 struct ReceiveBuffers {
-    buffers: BufferPool,
+    cache: ConnectionBufferCache,
     lease: Option<BufferLease>,
     read_ahead: Vec<u8>,
 }
@@ -52,9 +52,10 @@ impl PooledPostgresConnection<TcpStream> {
         credentials: PostgresCredentials<'_>,
         buffers: BufferPool,
     ) -> Result<Self, Error> {
-        let mut lease = buffers.acquire()?;
+        let cache = buffers.for_connection();
+        let mut lease = cache.acquire()?;
         let db = AsyncPostgresConnection::connect_tcp(addr, credentials, &mut lease.buffer).await?;
-        Ok(Self::from_connected(db.database, buffers, lease))
+        Ok(Self::from_connected(db.database, cache, lease))
     }
 }
 
@@ -66,10 +67,11 @@ impl PooledPostgresConnection<UnixStream> {
         credentials: PostgresCredentials<'_>,
         buffers: BufferPool,
     ) -> Result<Self, Error> {
-        let mut lease = buffers.acquire()?;
+        let cache = buffers.for_connection();
+        let mut lease = cache.acquire()?;
         let db =
             AsyncPostgresConnection::connect_unix(path, credentials, &mut lease.buffer).await?;
-        Ok(Self::from_connected(db.database, buffers, lease))
+        Ok(Self::from_connected(db.database, cache, lease))
     }
 }
 
@@ -83,7 +85,8 @@ impl PooledPostgresConnection<TlsStream<TcpStream>> {
         tls_config: &PostgresTlsConfig,
         buffers: BufferPool,
     ) -> Result<Self, Error> {
-        let mut lease = buffers.acquire()?;
+        let cache = buffers.for_connection();
+        let mut lease = cache.acquire()?;
         let db = AsyncPostgresConnection::connect_tls(
             addr,
             server_name,
@@ -92,7 +95,7 @@ impl PooledPostgresConnection<TlsStream<TcpStream>> {
             &mut lease.buffer,
         )
         .await?;
-        Ok(Self::from_connected(db.database, buffers, lease))
+        Ok(Self::from_connected(db.database, cache, lease))
     }
 }
 
@@ -115,6 +118,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session for PooledPostgresConnect
 
     fn discard(&mut self) {
         self.database.discard();
+        self.receive.cache.close();
         self.receive.lease = None;
         self.receive.read_ahead.clear();
     }
@@ -125,11 +129,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session for PooledPostgresConnect
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
-    fn from_connected(database: Database<S>, buffers: BufferPool, lease: BufferLease) -> Self {
+    fn from_connected(
+        database: Database<S>,
+        cache: ConnectionBufferCache,
+        lease: BufferLease,
+    ) -> Self {
         Self {
             database,
             receive: ReceiveBuffers {
-                buffers,
+                cache,
                 lease: Some(lease),
                 read_ahead: Vec::new(),
             },
@@ -356,7 +364,7 @@ impl ReceiveBuffers {
         if database.stream.is_none() {
             return Err(Error::Protocol("PostgreSQL connection is closed"));
         }
-        // Keep the lease in the future so cancellation returns it to the pool.
+        // Keep the lease in the future so cancellation releases its buffer.
         let mut lease = match self.lease.take() {
             Some(lease) => lease,
             None => self.acquire_buffer(&mut database.unread)?,
@@ -366,12 +374,14 @@ impl ReceiveBuffers {
             .await;
         if database.stream.is_some() {
             self.lease = Some(lease);
+        } else {
+            self.cache.close();
         }
         result
     }
 
     fn acquire_buffer(&mut self, unread: &mut Range<usize>) -> Result<BufferLease, Error> {
-        let mut lease = self.buffers.acquire()?;
+        let mut lease = self.cache.acquire()?;
         let buffer = &mut lease.buffer;
         let pending = self.read_ahead.len();
         if pending > buffer.len() {
@@ -509,10 +519,11 @@ mod tests {
         stream: DuplexStream,
         buffers: BufferPool,
     ) -> PooledPostgresConnection<DuplexStream> {
-        let lease = buffers.acquire().unwrap();
+        let cache = buffers.for_connection();
+        let lease = cache.acquire().unwrap();
         PooledPostgresConnection::from_connected(
             Database::new(stream, 0..0, PostgresTransactionStatus::Idle),
-            buffers,
+            cache,
             lease,
         )
     }
@@ -770,9 +781,8 @@ mod tests {
     fn cancellation_returns_the_lease_and_closes_the_connection() {
         runtime().block_on(async {
             let (client, _server) = duplex(1024);
-            let buffers = BufferPool::new(1, 256);
-            let storage = buffers.acquire().unwrap().buffer.as_ptr();
-            let mut database = connection(client, buffers.clone());
+            let mut database = connection(client, BufferPool::new(1, 256));
+            let storage = database.receive.lease.as_ref().unwrap().buffer.as_ptr();
             {
                 let mut query =
                     std::pin::pin!(database.query_raw("SELECT 1", &[], PostgresFormat::Binary));
@@ -784,7 +794,10 @@ mod tests {
             }
             assert!(database.is_closed());
             assert_eq!(database.transaction_status(), None);
-            assert_eq!(buffers.acquire().unwrap().buffer.as_ptr(), storage);
+            assert_eq!(
+                database.receive.cache.acquire().unwrap().buffer.as_ptr(),
+                storage
+            );
         });
     }
 
@@ -902,12 +915,10 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_transaction_closes_the_socket_and_returns_the_lease() {
+    fn dropping_a_transaction_closes_the_socket_and_releases_the_lease() {
         runtime().block_on(async {
             let (client, mut server) = duplex(1024);
-            let buffers = BufferPool::new(1, 256);
-            let storage = buffers.acquire().unwrap().buffer.as_ptr();
-            let mut database = connection(client, buffers.clone());
+            let mut database = connection(client, BufferPool::new(1, 256));
             let server = tokio::spawn(async move {
                 control_reply(&mut server, "BEGIN", BEGUN).await;
                 assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
@@ -916,7 +927,7 @@ mod tests {
             drop(database.begin().await.unwrap());
             assert_eq!(database.transaction_status(), None);
             assert!(database.is_closed());
-            assert_eq!(buffers.acquire().unwrap().buffer.as_ptr(), storage);
+            assert!(database.receive.lease.is_none());
             server.await.unwrap();
         });
     }
