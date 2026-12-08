@@ -753,6 +753,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "deadpool",
+ "futures-core",
  "postgres-protocol",
  "rust_decimal",
  "rustls",

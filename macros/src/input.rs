@@ -33,7 +33,7 @@ pub(crate) struct QueryRow {
     pub owned: bool,
     pub fragments: SqlFragments,
     pub queries: Punctuated<Query, Token![,]>,
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
     pub types: Punctuated<TypeMapping, Token![,]>,
     pub(crate) serde: SerdeOptions,
@@ -112,9 +112,9 @@ impl Parse for QueryRow {
                 let option = input.parse::<kw::sqlite_queries>()?;
                 let content;
                 parenthesized!(content in input);
-                #[cfg(feature = "sqlite-test")]
+                #[cfg(feature = "sqlite")]
                 let value = content.parse_terminated(SqliteQuery::parse, Token![,])?;
-                #[cfg(not(feature = "sqlite-test"))]
+                #[cfg(not(feature = "sqlite"))]
                 let value = content.parse::<TokenStream>()?;
                 set_once(&mut sqlite_queries, value, option.span, "sqlite_queries")?;
             } else if option.peek(kw::types) {
@@ -151,7 +151,7 @@ impl Parse for QueryRow {
             owned: owned.is_some(),
             fragments: fragments.unwrap_or_default(),
             queries,
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             sqlite_queries: sqlite_queries.unwrap_or_default(),
             types: types.unwrap_or_default(),
             serde: SerdeOptions { omit_null, rename },
@@ -217,13 +217,13 @@ impl Parse for Param {
     }
 }
 
-#[cfg(feature = "sqlite-test")]
+#[cfg(feature = "sqlite")]
 pub(crate) struct SqliteQuery {
     pub name: Ident,
     pub sql: Sql,
 }
 
-#[cfg(feature = "sqlite-test")]
+#[cfg(feature = "sqlite")]
 impl Parse for SqliteQuery {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let name = input.parse()?;

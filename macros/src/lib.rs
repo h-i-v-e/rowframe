@@ -9,6 +9,7 @@ use quote::quote;
 use syn::{DeriveInput, ItemStruct, parse_macro_input};
 
 mod derive;
+mod derive_named;
 mod input;
 mod named;
 mod query;
@@ -39,6 +40,21 @@ pub fn from_row(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as DeriveInput);
     runtime(item.ident.span())
         .and_then(|runtime| derive::expand(&item, &runtime))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Decode a struct from SQLite result columns selected by name.
+///
+/// Use `#[rowframe(rename = "column")]` for an alias, `#[rowframe(flatten)]`
+/// to decode a nested struct from the same row, and `#[rowframe(skip)]` to use
+/// the field's default value. With `json` and `serde`, use `#[rowframe(json)]`
+/// to deserialize a JSON text column into the field.
+#[proc_macro_derive(FromNamedRow, attributes(rowframe))]
+pub fn from_named_row(item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as DeriveInput);
+    runtime(item.ident.span())
+        .and_then(|runtime| derive_named::expand(&item, &runtime))
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

@@ -148,7 +148,7 @@ async fn populate(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "CREATE TEMP TABLE serde_item (id BIGINT PRIMARY KEY, label TEXT, note TEXT, payload BYTEA)",
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             None,
             [],
         )
@@ -157,7 +157,7 @@ async fn populate(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "INSERT INTO serde_item VALUES (1, 'Ada', NULL, $1), (2, 'Grace', 'Rear deck', NULL)",
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             Some("INSERT INTO serde_item VALUES (1, 'Ada', NULL, ?1), (2, 'Grace', 'Rear deck', NULL)"),
             [&[0_u8, 255]],
         )
@@ -193,7 +193,7 @@ async fn check_serialization(db: &mut impl QueryExecutor, storage: Range<usize>)
     let _ = db
         .execute(
             "INSERT INTO serde_item (id) VALUES (3)",
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             None,
             [],
         )

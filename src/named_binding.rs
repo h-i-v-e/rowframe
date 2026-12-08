@@ -60,3 +60,10 @@ mod array_parameters {
 pub fn bind_codec<Mapped, T: CodecParameter<Mapped>>(value: &T) -> &(dyn ToSql + Sync) {
     value
 }
+
+#[cfg(feature = "sqlite")]
+pub fn bind_portable_codec<Mapped, T: CodecParameter<Mapped> + Parameter>(
+    value: &T,
+) -> &dyn Parameter {
+    value
+}

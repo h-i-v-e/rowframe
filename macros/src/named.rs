@@ -1,17 +1,17 @@
 use std::{collections::BTreeMap, fmt, fmt::Write, ops::Range};
 
-#[cfg(feature = "sqlite-test")]
-use sqlparser::{dialect::SQLiteDialect, tokenizer::TokenWithSpan};
+#[cfg(feature = "sqlite")]
+use sqlparser::dialect::SQLiteDialect;
 use sqlparser::{
     dialect::{Dialect, PostgreSqlDialect},
     keywords::Keyword,
-    tokenizer::{Location, Token, Tokenizer},
+    tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
 
 #[derive(Debug)]
 pub(crate) struct NamedSql {
     pub postgres: String,
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     pub sqlite: String,
     pub names: Vec<String>,
     first_uses: Vec<Location>,
@@ -19,7 +19,7 @@ pub(crate) struct NamedSql {
 }
 
 impl NamedSql {
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     pub fn rewrite_sqlite(&self, sql: &str) -> Result<String, NamedSqlError> {
         let parameters = scan(sql, Backend::Sqlite)?;
         parameters.reject_native()?;
@@ -124,7 +124,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<NamedSql>, NamedSqlError> {
     let mut slots = BTreeMap::new();
     let mut replacements: Vec<Replacement> = Vec::with_capacity(parameters.named.len());
     let mut postgres = Splice::new(sql);
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     let mut sqlite = Splice::new(sql);
     for parameter in parameters.named {
         let slot = *slots.entry(parameter.name).or_insert_with(|| {
@@ -134,7 +134,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<NamedSql>, NamedSqlError> {
             slot
         });
         let width = postgres.push(&parameter.bytes, '$', slot);
-        #[cfg(feature = "sqlite-test")]
+        #[cfg(feature = "sqlite")]
         sqlite.push(&parameter.bytes, '?', slot);
 
         let original = parameter.location;
@@ -153,12 +153,37 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<NamedSql>, NamedSqlError> {
     }
     Ok(Some(NamedSql {
         postgres: postgres.finish(),
-        #[cfg(feature = "sqlite-test")]
+        #[cfg(feature = "sqlite")]
         sqlite: sqlite.finish(),
         names,
         first_uses,
         replacements,
     }))
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_positional(sql: &str, dialect: Backend) -> Result<String, NamedSqlError> {
+    let tokens = tokenize(sql, dialect)?;
+    let mut cursor = SourceCursor::new(sql);
+    let mut output = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for token in tokens {
+        let Token::Placeholder(value) = token.token else {
+            continue;
+        };
+        let Some(slot) = value.strip_prefix('$') else {
+            continue;
+        };
+        if slot.is_empty() || !slot.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let start = cursor.advance_to(token.span.start);
+        output.push_str(&sql[copied..start]);
+        output.push('?');
+        copied = start + 1;
+    }
+    output.push_str(&sql[copied..]);
+    Ok(output)
 }
 
 struct Splice<'a> {
@@ -191,9 +216,9 @@ impl<'a> Splice<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Backend {
+pub(crate) enum Backend {
     Postgres,
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     Sqlite,
 }
 
@@ -228,19 +253,23 @@ enum Delimiter {
     Subscript,
 }
 
-fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
+fn tokenize(sql: &str, backend: Backend) -> Result<Vec<TokenWithSpan>, NamedSqlError> {
     let dialect: &dyn Dialect = match backend {
         Backend::Postgres => &PostgreSqlDialect {},
-        #[cfg(feature = "sqlite-test")]
+        #[cfg(feature = "sqlite")]
         Backend::Sqlite => &SQLiteDialect {},
     };
-    let tokens = Tokenizer::new(dialect, sql)
+    Tokenizer::new(dialect, sql)
         .with_unescape(false)
         .tokenize_with_location()
         .map_err(|error| NamedSqlError {
             message: error.message,
             location: Some(error.location),
-        })?;
+        })
+}
+
+fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
+    let tokens = tokenize(sql, backend)?;
     let mut tokens = tokens
         .iter()
         .filter(|token| !matches!(token.token, Token::Whitespace(_)))
@@ -287,7 +316,7 @@ fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
                             });
                             tokens.next();
                         }
-                        #[cfg(feature = "sqlite-test")]
+                        #[cfg(feature = "sqlite")]
                         Token::Number(..) if matches!(backend, Backend::Sqlite) => {
                             parameters.native.get_or_insert(token.span.start);
                         }
@@ -298,7 +327,7 @@ fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
             Token::Placeholder(_) => {
                 parameters.native.get_or_insert(token.span.start);
             }
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             Token::AtSign
                 if matches!(backend, Backend::Sqlite)
                     && tokens
@@ -314,7 +343,7 @@ fn scan(sql: &str, backend: Backend) -> Result<Parameters<'_>, NamedSqlError> {
     Ok(parameters)
 }
 
-#[cfg(feature = "sqlite-test")]
+#[cfg(feature = "sqlite")]
 fn sqlite_at_parameter(at: &TokenWithSpan, next: &TokenWithSpan) -> bool {
     at.span.end == next.span.start
         && match &next.token {
@@ -376,7 +405,7 @@ mod tests {
 "#;
         assert_eq!(named.names, ["user_id", "type", "User_id", "key"]);
         assert_eq!(named.postgres, postgres);
-        #[cfg(feature = "sqlite-test")]
+        #[cfg(feature = "sqlite")]
         assert_eq!(
             named.sqlite,
             postgres
@@ -430,7 +459,7 @@ mod tests {
         assert_eq!(named.location("δx"), Some(location_of(sql, ":δx")));
     }
 
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     #[test]
     fn reorders_sqlite_overrides_with_exact_field_names() {
         let named = rewrite("SELECT :one, :Two, :one").unwrap().unwrap();
@@ -467,7 +496,22 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn preserves_numbered_slots_without_touching_strings_or_comments() {
+        let sql = "SELECT $2, '$1 🍎', \"$3\", $1, $2 /* $3 */ -- $4\n, $10";
+        assert_eq!(
+            super::sqlite_positional(sql, super::Backend::Postgres).unwrap(),
+            "SELECT ?2, '$1 🍎', \"$3\", ?1, ?2 /* $3 */ -- $4\n, ?10"
+        );
+        let sqlite = "SELECT $2, ?1, [$3], `$4`, $2";
+        assert_eq!(
+            super::sqlite_positional(sqlite, super::Backend::Sqlite).unwrap(),
+            "SELECT ?2, ?1, [$3], `$4`, ?2"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
     #[test]
     fn rejects_mixed_native_bindings_in_sqlite_overrides() {
         let named = rewrite("SELECT :one").unwrap().unwrap();

@@ -128,3 +128,20 @@ fn sqlite_named_struct_parameters_and_reordered_overrides() {
         .unwrap()
         .block_on(exercise(&mut db));
 }
+
+#[cfg(feature = "sqlite-async")]
+#[test]
+fn async_sqlite_named_struct_parameters_and_reordered_overrides() {
+    use rowframe::sqlite::AsyncSqliteConnection;
+
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut db = AsyncSqliteConnection::open(":memory:").await.unwrap();
+            db.batch_execute(include_str!("fixtures/named_schema.sql"))
+                .await
+                .unwrap();
+            exercise(&mut db).await;
+        });
+}

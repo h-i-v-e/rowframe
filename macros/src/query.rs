@@ -1,4 +1,4 @@
-#[cfg(feature = "sqlite-test")]
+#[cfg(feature = "sqlite")]
 use std::collections::BTreeMap;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -45,7 +45,7 @@ pub(crate) fn expand(
     for query in &options.queries {
         insert_name(&mut query_names, &query.name, "query method")?;
     }
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     let sqlite_queries = {
         let mut overrides = BTreeMap::new();
         for sqlite in &options.sqlite_queries {
@@ -90,7 +90,7 @@ pub(crate) fn expand(
     for query in &options.queries {
         let name = query.name.unraw().to_string();
         let sql = query.sql.load(&manifest_dir, &options.fragments)?;
-        #[cfg(feature = "sqlite-test")]
+        #[cfg(feature = "sqlite")]
         let sqlite = sqlite_queries
             .get(&name)
             .map(|sql| sql.load(&manifest_dir, &options.fragments))
@@ -99,7 +99,7 @@ pub(crate) fn expand(
             query,
             &schema,
             &sql,
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             sqlite.as_ref(),
             &mappings,
             runtime,
@@ -263,14 +263,18 @@ struct Column<'a> {
 
 struct Execution {
     postgres: TokenStream,
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     sqlite: Option<TokenStream>,
+    #[cfg(feature = "sqlite")]
+    sqlite_override: bool,
     bindings: Vec<Binding>,
 }
 
 struct Binding {
     value: TokenStream,
     postgres_type: Option<TokenStream>,
+    #[cfg(feature = "sqlite")]
+    portable_value: Option<TokenStream>,
 }
 
 impl Binding {
@@ -278,6 +282,8 @@ impl Binding {
         Self {
             value,
             postgres_type: None,
+            #[cfg(feature = "sqlite")]
+            portable_value: None,
         }
     }
 
@@ -291,6 +297,10 @@ impl Binding {
         Self {
             value: quote!(#runtime::__private::bind_codec::<#ty, _>(&#value)),
             postgres_type: Some(postgres_type),
+            #[cfg(feature = "sqlite")]
+            portable_value: Some(
+                quote!(#runtime::__private::bind_portable_codec::<#ty, _>(&#value)),
+            ),
         }
     }
 }
@@ -299,25 +309,40 @@ fn prepare_query(
     query: &Query,
     schema: &Schema,
     sql: &LoadedSql<'_>,
-    #[cfg(feature = "sqlite-test")] sqlite: Option<&LoadedSql<'_>>,
+    #[cfg(feature = "sqlite")] sqlite: Option<&LoadedSql<'_>>,
     mappings: &Mappings<'_>,
     runtime: &TokenStream,
 ) -> Result<(QueryDescription, Execution)> {
+    #[cfg(feature = "sqlite")]
+    let sqlite_override = sqlite.is_some();
     let Some(named) = named::rewrite(&sql.text).map_err(|error| sql.error(error))? else {
         let (description, bindings) = describe_positional(query, schema, sql, mappings, runtime)?;
+        #[cfg(feature = "sqlite")]
+        let sqlite = if bindings.is_empty() {
+            sqlite.map(LoadedSql::query_tokens)
+        } else {
+            let (statement, dialect) = sqlite.map_or((sql, named::Backend::Postgres), |sqlite| {
+                (sqlite, named::Backend::Sqlite)
+            });
+            let rewritten = named::sqlite_positional(&statement.text, dialect)
+                .map_err(|error| statement.error(error))?;
+            Some(statement.rewritten_query_tokens(&rewritten))
+        };
         return Ok((
             description,
             Execution {
                 postgres: sql.query_tokens(),
-                #[cfg(feature = "sqlite-test")]
-                sqlite: sqlite.map(LoadedSql::query_tokens),
+                #[cfg(feature = "sqlite")]
+                sqlite,
+                #[cfg(feature = "sqlite")]
+                sqlite_override,
                 bindings,
             },
         ));
     };
 
     let (description, bindings) = describe_named(query, schema, sql, &named, mappings, runtime)?;
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     let sqlite = if let Some(sqlite) = sqlite {
         let rewritten = named
             .rewrite_sqlite(&sqlite.text)
@@ -330,8 +355,10 @@ fn prepare_query(
         description,
         Execution {
             postgres: sql.rewritten_query_tokens(&named.postgres),
-            #[cfg(feature = "sqlite-test")]
+            #[cfg(feature = "sqlite")]
             sqlite: Some(sqlite),
+            #[cfg(feature = "sqlite")]
+            sqlite_override,
             bindings,
         },
     ))
@@ -717,12 +744,12 @@ fn method(
 ) -> TokenStream {
     let name = &query.name;
     let sql = &execution.postgres;
-    #[cfg(feature = "sqlite-test")]
+    #[cfg(feature = "sqlite")]
     let sqlite_arg = execution.sqlite.as_ref().map_or_else(
         || quote!(::core::option::Option::None,),
         |sqlite| quote!(::core::option::Option::Some(#sqlite),),
     );
-    #[cfg(not(feature = "sqlite-test"))]
+    #[cfg(not(feature = "sqlite"))]
     let sqlite_arg = TokenStream::new();
     let args = query.params.iter().map(|param| {
         let name = &param.name;
@@ -742,15 +769,25 @@ fn method(
         .bindings
         .iter()
         .any(|binding| binding.postgres_type.is_some());
-    let execute = match (result, typed) {
-        (MethodResult::Rows { .. }, false) => quote!(execute),
-        (MethodResult::Rows { .. }, true) => quote!(execute_with_types),
-        (MethodResult::Command, false) => quote!(execute_command),
-        (MethodResult::Command, true) => quote!(execute_command_with_types),
+    #[cfg(feature = "sqlite")]
+    let portable = typed && execution.sqlite_override;
+    #[cfg(not(feature = "sqlite"))]
+    let portable = false;
+    let execute = match (result, typed, portable) {
+        (MethodResult::Rows { .. }, false, _) => quote!(execute),
+        (MethodResult::Rows { .. }, true, false) => quote!(execute_with_types),
+        (MethodResult::Rows { .. }, true, true) => quote!(execute_with_portable_types),
+        (MethodResult::Command, false, _) => quote!(execute_command),
+        (MethodResult::Command, true, false) => quote!(execute_command_with_types),
+        (MethodResult::Command, true, true) => quote!(execute_command_with_portable_types),
     };
     let invocation = if typed {
         let bindings = execution.bindings.iter().map(|binding| {
             let value = &binding.value;
+            #[cfg(feature = "sqlite")]
+            if portable {
+                return binding.portable_value.as_ref().unwrap_or(value).clone();
+            }
             if binding.postgres_type.is_some() {
                 quote!(#value)
             } else {

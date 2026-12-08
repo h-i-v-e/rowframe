@@ -102,6 +102,26 @@ This example generates `Account<'row>` with `id: i64` and
 `email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
 also works on manually declared structs decoded by field order.
 
+With `sqlite-async`, use `#[derive(rowframe_query::FromNamedRow)]` for SQLite
+queries whose result columns are chosen at runtime. The derive matches fields
+to column names in any order and permits extra columns. A manual projection can
+borrow text and bytes from the `SqliteRow`.
+
+```ignore
+#[derive(rowframe_query::FromNamedRow)]
+struct AccountName<'row> {
+    id: i64,
+    #[rowframe(rename = "display_name")]
+    name: &'row str,
+}
+```
+
+Use `#[rowframe(flatten)]` to decode a nested struct from the same row and
+`#[rowframe(skip)]` to initialize a field with `Default`.
+Enable `json` and `serde` to deserialize a SQLite `TEXT` column with
+`#[rowframe(json)]`. An `Option<T>` field decodes JSON `null` as `None`.
+The attribute requires a non-NULL SQLite value.
+
 ## Commands and transactions
 
 `INSERT`, `UPDATE`, and `DELETE` without `RETURNING` generate methods that
@@ -176,6 +196,9 @@ For custom arrays, map the element type, such as `types("public.role_type" => Ro
 For a PostGIS point, use `types("public.geography" => GeographyPoint)` with the
 schema where PostGIS is installed. A nullable column projects as `Option<GeographyPoint>`.
 Queries that bind PostgreSQL-specific codecs use a PostgreSQL executor.
+An explicit SQLite override can use a codec whose Rust type also implements
+`rowframe::sqlite::ToSql`, such as `Uuid` with the `uuid` feature. SQLite binds
+UUIDs as 16-byte blobs.
 Custom decoders used with the manual `FromRow` derive implement `FromSql`.
 
 ## Named parameters from a struct
@@ -338,21 +361,22 @@ migration on another session that replaces custom types or changes a query's
 result shape. Keep generated relation and type names schema-qualified when
 the application changes its search path.
 
-## SQLite unit tests
+## SQLite execution
 
-SQLite support is off by default. With `sqlite-test` disabled, the macro
-skips `sqlite_queries(...)` and its SQL files, and `QueryExecutor` methods
-take a single SQL statement with its bindings.
+Enable `sqlite-async` to call the generated methods with
+`rowframe::sqlite::AsyncSqliteConnection` or an `AsyncSqliteTransaction`.
+The worker executes the query and returns an owned response. The generated
+projection borrows its text and byte fields from that response.
 
-Enable `sqlite-test` and pass an in-memory
+For synchronous tests, enable `sqlite` (also enabled by `sqlite-test`) and pass an in-memory
 `rowframe::sqlite::SqliteConnection` to the same generated methods. Run it on a
 current-thread test runtime. The SQLite adapter executes the synchronous query
-inline, then the normal positional decoder reads the results. Fixture output
-names, order, and storage classes are trusted. A fixture with an incompatible
-value can yield a decode error or an unexpected value.
+inline, then the normal positional decoder reads the results.
 
-Use `sqlite_queries` for dialect-specific SQL, including numeric `?N`
-placeholders when a PostgreSQL query references its bind slots out of order:
+With SQLite support disabled, the macro skips `sqlite_queries(...)`
+and its SQL files. Use `sqlite_queries` to provide dialect-specific SQL.
+Override projections must match the analyzed column order and use compatible
+SQLite storage classes.
 
 ```ignore
 #[rowframe_query::query_row(
@@ -362,9 +386,11 @@ placeholders when a PostgreSQL query references its bind slots out of order:
 pub struct Account;
 ```
 
-An override can also use `file("...")`. Without an override, SQLite receives
-positional SQL as written. For named parameters, the macro generates SQLite
-`?N` placeholders. SQLite's native integer and real encodings use
+An override can also use `file("...")`. Use SQLite `?N` placeholders in
+positional overrides or keep the PostgreSQL `$N` placeholders. The macro
+rewrites `$N` to `?N` in shared SQL and positional overrides.
+For named parameters, the macro generates SQLite `?N` placeholders for shared
+SQL and overrides. SQLite's native integer and real encodings use
 eight bytes. Choose fixture expressions and projections compatible with the
 shared row decoder when testing PostgreSQL booleans or single-precision reals.
 

@@ -143,6 +143,120 @@ async fn connect(buffer: &mut Vec<u8>) -> AsyncPostgresConnection<'_, TcpStream>
         .unwrap()
 }
 
+#[cfg(all(feature = "sqlite", feature = "uuid"))]
+mod sqlite_codecs {
+    use rowframe::codec::Uuid;
+    use rowframe_query::QueryExecutor;
+
+    use super::{query_row, test_runtime};
+
+    struct Filter {
+        id: Option<Uuid>,
+        enabled: bool,
+    }
+
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        types("uuid" => Uuid),
+        queries(
+            load(filter: &Filter) = "SELECT id FROM codec_values
+                WHERE (:id IS NULL OR id = :id) AND :enabled LIMIT 1",
+            replace(old: Option<Uuid>, new: Uuid) = "UPDATE codec_values SET id = $2 WHERE id = $1",
+        ),
+        sqlite_queries(
+            load = "SELECT id FROM codec_values WHERE :enabled AND (:id IS NULL OR id = :id) LIMIT 1",
+            replace = "UPDATE codec_values SET id = $2 WHERE id = $1",
+        ),
+    )]
+    struct Record;
+
+    async fn exercise(db: &mut impl QueryExecutor) {
+        let old = Uuid::from_u128(1);
+        let new = Uuid::from_u128(2);
+        assert_eq!(
+            Record::replace(db, None, new)
+                .await
+                .unwrap()
+                .rows_affected(),
+            0
+        );
+        assert_eq!(
+            Record::replace(db, Some(old), new)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        for id in [None, Some(new)] {
+            let filter = Filter { id, enabled: true };
+            assert_eq!(Record::load(db, &filter).await.unwrap().unwrap().id, new);
+        }
+        let filter = Filter {
+            id: Some(old),
+            enabled: true,
+        };
+        assert!(Record::load(db, &filter).await.unwrap().is_none());
+    }
+
+    async fn sqlite_fixture(db: &mut impl QueryExecutor) {
+        db.execute_command(
+            "CREATE TEMP TABLE codec_values (id BLOB NOT NULL)",
+            None,
+            [],
+        )
+        .await
+        .unwrap();
+        db.execute_command(
+            "INSERT INTO codec_values VALUES (X'00000000000000000000000000000001')",
+            None,
+            [],
+        )
+        .await
+        .unwrap();
+        exercise(db).await;
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
+    fn postgres_uses_native_uuid_when_sqlite_override_exists() {
+        test_runtime().block_on(async {
+            let mut buffer = Vec::new();
+            let mut db = super::connect(&mut buffer).await;
+            db.execute("CREATE TEMP TABLE codec_values (id UUID NOT NULL)", &[])
+                .await
+                .unwrap();
+            db.execute(
+                "INSERT INTO codec_values VALUES ('00000000-0000-0000-0000-000000000001')",
+                &[],
+            )
+            .await
+            .unwrap();
+            exercise(&mut db).await;
+        });
+    }
+
+    #[cfg(feature = "sqlite-test")]
+    #[test]
+    fn sqlite_generated_queries_bind_native_uuid() {
+        use rowframe::sqlite::SqliteConnection;
+
+        let mut buffer = Vec::new();
+        let mut db = SqliteConnection::open(":memory:", &mut buffer).unwrap();
+        test_runtime().block_on(sqlite_fixture(&mut db));
+    }
+
+    #[cfg(feature = "sqlite-async")]
+    #[test]
+    fn async_sqlite_generated_queries_bind_native_uuid() {
+        use rowframe::sqlite::AsyncSqliteConnection;
+
+        test_runtime().block_on(async {
+            let mut db = AsyncSqliteConnection::open(":memory:").await.unwrap();
+            sqlite_fixture(&mut db).await;
+        });
+    }
+}
+
 #[cfg(all(
     feature = "uuid",
     feature = "chrono",
