@@ -101,6 +101,13 @@ impl ToSql for Vec<u8> {
     }
 }
 
+#[cfg(feature = "uuid")]
+impl ToSql for uuid::Uuid {
+    fn to_sql(&self) -> Value<'_> {
+        Value::Blob(self.as_bytes())
+    }
+}
+
 impl<T: ToSql> ToSql for Option<T> {
     fn to_sql(&self) -> Value<'_> {
         self.as_ref().map_or(Value::Null, ToSql::to_sql)

@@ -358,6 +358,40 @@ On checkout, the default `Recycling::Fast` checks the last `ReadyForQuery` statu
 
 Set `manager.with_recycling(Recycling::Reset)` to run `DISCARD ALL` on reused connections. That adds one round trip and clears session state, including prepared statements.
 
+## Async SQLite
+
+Enable `sqlite-async` to run SQLite on a dedicated connection worker without
+blocking the async runtime. `query` returns an owned response with borrowable
+Rowframe rows. It can outlive the connection or pool checkout. SQLite decides
+transaction and writer locking semantics.
+
+```rust
+use rowframe::sqlite::AsyncSqliteConnection;
+
+async fn insert(path: &str) -> Result<i64, rowframe::Error> {
+    let mut db = AsyncSqliteConnection::open(path).await?;
+    db.batch_execute("CREATE TABLE IF NOT EXISTS label (id INTEGER PRIMARY KEY, name TEXT)")
+        .await?;
+    let mut tx = db.begin_immediate().await?;
+    let id = tx
+        .query_scalar("INSERT INTO label(name) VALUES (?1) RETURNING id", &[&"Ada"])
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+```
+
+Use `begin` for a deferred transaction, `begin_immediate` to obtain a write
+reservation at the start, and `tx.begin()` for a nested savepoint. Dropping an
+unfinished transaction queues its rollback before the worker accepts the next
+operation. A cancelled operation that the worker has already started can finish.
+This includes a standalone write or commit.
+
+`AsyncSqlitePool::new(max_size, factory)` opens and configures connections on
+demand. The factory runs once per physical connection and can set pragmas and
+register hooks. Use `max_size = NonZeroUsize::MIN` for a private `:memory:`
+database. Checkouts return on drop and `acquire` waits when all workers are busy.
+
 ## Build and test
 
 The `postgres`, `sqlite`, and `postgres-buffer-pool` Cargo features are
