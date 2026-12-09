@@ -144,7 +144,7 @@ fn postgres_describes_declared_enum_columns_casts_and_returning() {
 
 #[test]
 #[cfg(feature = "postgres")]
-fn postgres_describes_explicit_external_types_and_discards_type_modifiers() {
+fn postgres_preserves_external_type_modifiers_without_using_them_for_parameters() {
     let sql =
         "CREATE TABLE location (geom public.geometry(Point, 4326), history public.geometry[])";
     assert!(Schema::parse(sql, Dialect::Postgres).is_err());
@@ -158,9 +158,10 @@ fn postgres_describes_explicit_external_types_and_discards_type_modifiers() {
         &QueryTypeOptions::default(),
     )
     .unwrap();
-    assert_eq!(description.columns[0].column_type, geom);
+    let point = ColumnType::PostgresSpecific("public.geometry(point,4326)".into());
+    assert_eq!(description.columns[0].column_type, point);
     assert_eq!(description.columns[1].column_type, history);
-    assert_eq!(description.columns[2].column_type, geom);
+    assert_eq!(description.columns[2].column_type, point);
     assert_eq!(description.parameter_types["$1"], geom);
     assert_eq!(description.parameter_types["$2"], history);
     assert_eq!(description.parameter_types["$3"], geom);
@@ -188,6 +189,78 @@ fn postgres_describes_explicit_external_types_and_discards_type_modifiers() {
     assert_eq!(description.columns[0].column_type, name);
     assert_eq!(description.parameter_types["$1"], name);
     assert_eq!(description.parameter_types["$2"], name);
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_describes_qualified_extension_types() {
+    use schema_conform::schema::PostgresExtension;
+
+    let schema = Schema::parse_postgres_for_queries(
+        r#"
+        CREATE SCHEMA "Spatial(ext)";
+        CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA "Spatial(ext)";
+        CREATE TABLE place (
+            point "Spatial(ext)".geometry(Point, 4326) NOT NULL,
+            path "Spatial(ext)".geometry(LineString, 3857),
+            history "Spatial(ext)".geometry(Point, 4326)[]
+        );
+        "#,
+        &[],
+        &[PostgresExtension {
+            name: "postgis",
+            default_schema: "public",
+            fixed_schema: false,
+            types: &["geometry"],
+        }],
+    )
+    .unwrap();
+    let external: Vec<_> = schema.postgres_external_types().collect();
+    assert_eq!(external.len(), 1);
+    let qualified = r#""Spatial(ext)".geometry"#;
+    assert_eq!(external[0].sql_name, qualified);
+    assert_eq!(external[0].extension, Some("postgis"));
+    let geom = ColumnType::PostgresSpecific(qualified.into());
+    let point = ColumnType::PostgresSpecific(format!("{qualified}(point,4326)"));
+    let description = postgres::describe_query(
+        &schema,
+        r#"INSERT INTO place (point, path) VALUES ($1, $1)
+           RETURNING point, history, coalesce(point, path) AS merged,
+           point::"Spatial(ext)".geometry(Point, 4326) AS cast"#,
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(point.postgres_base_type_name(), Some(qualified));
+    assert_eq!(description.parameter_types["$1"], geom);
+    assert_eq!(description.columns[0].column_type, point);
+    assert_eq!(
+        description.columns[1].column_type,
+        ColumnType::Array(Box::new(point.clone()))
+    );
+    assert_eq!(description.columns[2].column_type, geom);
+    assert_eq!(description.columns[3].column_type, point);
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_rejects_a_different_schema_for_a_fixed_extension() {
+    use schema_conform::schema::PostgresExtension;
+
+    let topology = PostgresExtension {
+        name: "postgis_topology",
+        default_schema: "topology",
+        fixed_schema: true,
+        types: &["topogeometry"],
+    };
+    assert!(matches!(
+        Schema::parse_postgres_for_queries(
+            "CREATE EXTENSION postgis_topology WITH SCHEMA spatial",
+            &[],
+            &[topology],
+        ),
+        Err(schema_conform::Error::InvalidSchema(message))
+            if message.contains("requires schema topology")
+    ));
 }
 
 #[test]
@@ -288,8 +361,112 @@ fn postgres_description_resolves_slots_in_returning_statements() {
             ]
             .into(),
         );
-        assert_eq!(description.row_bound, RowBound::Unknown);
+        assert_eq!(description.row_bound, RowBound::AtMostOne);
     }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_bounds_returning_mutations() {
+    let schema = Schema::parse(
+        "CREATE TABLE entries (id bigint PRIMARY KEY, label text, sequence integer, token integer,
+             UNIQUE (label, sequence));
+         CREATE TABLE source (id bigint PRIMARY KEY, entry_id bigint);
+         CREATE UNIQUE INDEX entries_token ON entries (token);",
+        Dialect::Postgres,
+    )
+    .unwrap();
+    let by_key = [
+        "INSERT INTO entries DEFAULT VALUES RETURNING id",
+        "INSERT INTO entries (id, label) VALUES ($1, DEFAULT) RETURNING id",
+        "INSERT INTO entries (id, label) VALUES ($1, 'new') ON CONFLICT DO NOTHING RETURNING id",
+        "INSERT INTO entries (id, label) VALUES ($1, 'new')
+         ON CONFLICT (id) DO UPDATE SET label = excluded.label RETURNING id",
+        "INSERT INTO entries (id) SELECT $1::bigint RETURNING id",
+        "INSERT INTO entries (id) SELECT entry_id FROM source WHERE id = $1 RETURNING id",
+        "INSERT INTO entries (id) SELECT entry_id FROM source ORDER BY id LIMIT 1 RETURNING id",
+        "INSERT INTO entries (id) SELECT COUNT(*) FROM source RETURNING id",
+        "UPDATE ONLY (entries) AS e SET label = 'updated' WHERE $1 = e.id RETURNING id",
+        "UPDATE entries SET label = 'updated' WHERE token = $1 AND id > 0 RETURNING id",
+        "WITH entries(id) AS (VALUES (1), (1)) UPDATE entries SET label = 'updated'
+         WHERE id = $1 RETURNING id",
+        "DELETE FROM ONLY entries AS e WHERE e.id IS NOT DISTINCT FROM $1 RETURNING e.id",
+        "DELETE FROM entries WHERE label = 'previous' AND sequence IS NOT NULL
+         AND sequence = $1 RETURNING id",
+    ];
+    let unproven = [
+        "INSERT INTO entries (id) VALUES (1), (2) RETURNING id",
+        "INSERT INTO entries (id) VALUES (generate_series(1, 2)) RETURNING id",
+        "INSERT INTO entries (id) SELECT generate_series(1, 2) RETURNING id",
+        "INSERT INTO entries (id) SELECT entry_id FROM source RETURNING id",
+        "WITH source(id, entry_id) AS (VALUES (1, 10), (1, 20))
+         INSERT INTO entries (id) SELECT entry_id FROM source WHERE id = 1 RETURNING id",
+        "UPDATE entries SET label = 'updated' WHERE id = $1::double precision RETURNING id",
+        "UPDATE entries SET label = 'updated' WHERE id = $1 OR id = $2 RETURNING id",
+        "UPDATE entries SET label = 'updated' WHERE entries.id = entries.sequence RETURNING id",
+        "UPDATE entries AS e SET label = 'updated' FROM source s WHERE e.id = s.entry_id RETURNING e.id",
+        "DELETE FROM entries USING source WHERE entries.id = source.entry_id RETURNING entries.id",
+        "DELETE FROM entries WHERE token IS NOT DISTINCT FROM $1 RETURNING id",
+        "DELETE FROM entries WHERE id = $1 RETURNING $01::double precision AS key",
+        "DELETE FROM entries WHERE label = $1 RETURNING id",
+        "DELETE FROM entries WHERE sequence = $1 RETURNING id",
+        "DELETE FROM entries",
+    ];
+    for (statements, expected) in [
+        (&by_key[..], RowBound::AtMostOne),
+        (&unproven[..], RowBound::Unknown),
+    ] {
+        for &sql in statements {
+            let description = postgres::describe_query(&schema, sql, &QueryTypeOptions::default())
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(description.row_bound, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_description_proves_non_null_coalesce_and_count() {
+    let schema = schema();
+    let options = QueryTypeOptions::default();
+    let describe = |sql: &str| {
+        postgres::describe_query(&schema, sql, &options)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    for (expression, nullable) in [
+        ("COALESCE(e.detail, '')", false),
+        ("COALESCE(e.score, e.id)", false),
+        ("COALESCE(e.score, (0::smallint))", false),
+        ("COALESCE(e.detail, COALESCE(NULL, 'missing'))", false),
+        ("COALESCE(e.detail, $1)", true),
+        ("COALESCE(e.score, NULL::smallint)", true),
+        ("(SELECT COUNT(*) FROM query_event WHERE false)", false),
+        ("(SELECT pg_catalog.count(*) FROM query_event)", false),
+        ("(SELECT COUNT(*) FROM query_event GROUP BY score)", true),
+        ("(SELECT COUNT(*) FROM query_event HAVING false)", true),
+        ("(SELECT COUNT(*) FROM query_event OFFSET 1)", true),
+        ("(SELECT COUNT(*) FROM query_event LIMIT 0)", true),
+        (
+            "(SELECT COUNT(*) OVER () FROM query_event WHERE false)",
+            true,
+        ),
+        (
+            "(SELECT COUNT(*) FILTER (WHERE e.id = 1) FROM query_event)",
+            true,
+        ),
+        ("(SELECT SUM(score) FROM query_event WHERE false)", true),
+    ] {
+        let sql = format!("SELECT {expression} AS value FROM query_event e");
+        assert_eq!(describe(&sql).columns[0].nullable, nullable, "{sql}");
+    }
+    assert_eq!(
+        describe("SELECT COUNT(*) AS total FROM query_event").row_bound,
+        RowBound::AtMostOne
+    );
+    assert_eq!(
+        describe("SELECT COUNT(*) AS total FROM query_event GROUP BY score").row_bound,
+        RowBound::Unknown
+    );
 }
 
 #[test]

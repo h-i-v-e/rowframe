@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use postgres::error::SqlState;
 use postgres::{Client, NoTls};
 use schema_conform::postgres::{
-    DeferredPostgresObject, PostgresImplicitDrop, PostgresMigrationOperationKind, migrate, plan,
-    plan_schema,
+    DeferredPostgresObject, PostgresImplicitDrop, PostgresMigrationAction,
+    PostgresMigrationOperationKind, PostgresMigrationTable, PostgresMigrationTarget, migrate,
+    migrate_schema_with_policy, plan, plan_schema,
 };
 use schema_conform::{Dialect, Error, MigrationOptions, MigrationReport, Schema, SkippedDrop};
 #[cfg(any(feature = "sqlite", feature = "mariadb"))]
@@ -121,7 +122,11 @@ fn previews_the_apply_order_and_reports_drops_without_changing_the_catalog() {
                  CONSTRAINT old_unique UNIQUE (token));
              CREATE INDEX old_lookup ON {schema}.records (stale);
              CREATE TABLE {schema}.retired (id integer, CONSTRAINT retired_pk PRIMARY KEY (id));
-             CREATE INDEX retired_lookup ON {schema}.retired (id);"
+             CREATE INDEX retired_lookup ON {schema}.retired (id);
+             CREATE FUNCTION {schema}.on_retired() RETURNS trigger
+                 LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$;
+             CREATE TRIGGER on_retired BEFORE INSERT ON {schema}.retired
+                 FOR EACH ROW EXECUTE FUNCTION {schema}.on_retired();"
         );
         migrate(client, &original, false).unwrap();
         client
@@ -205,6 +210,22 @@ fn previews_the_apply_order_and_reports_drops_without_changing_the_catalog() {
             .iter()
             .find(|op| op.sql.starts_with("DROP TABLE"))
             .unwrap();
+        assert_eq!(
+            drop_table.target,
+            PostgresMigrationTarget::Tables(vec![PostgresMigrationTable {
+                schema: schema.to_owned(),
+                name: "retired".to_owned(),
+            }])
+        );
+        assert!(
+            drop_table
+                .implicit_drops
+                .contains(&PostgresImplicitDrop::Trigger {
+                    schema: schema.to_owned(),
+                    table: "retired".to_owned(),
+                    name: "on_retired".to_owned(),
+                })
+        );
         assert!(
             drop_table
                 .implicit_drops
@@ -249,6 +270,117 @@ fn previews_the_apply_order_and_reports_drops_without_changing_the_catalog() {
         assert_eq!(report.applied_statements, preview.operations.len());
         assert_eq!(report.skipped_drops, preview.skipped_drops);
         assert!(plan(client, &desired, false).unwrap().operations.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn plan_policy_sees_the_locked_plan_before_any_declarative_ddl() {
+    TestDatabase::run(|client, namespace, _| {
+        let table = format!("{namespace}.records");
+        let sequence = format!("{namespace}.records_legacy_id_seq");
+        migrate(
+            client,
+            &format!(
+                "CREATE SCHEMA {namespace};
+                 CREATE TABLE {table} (id integer, legacy_id serial);"
+            ),
+            false,
+        )
+        .unwrap();
+        let desired = Schema::parse(
+            &format!(
+                "CREATE SCHEMA {namespace};
+                 CREATE TABLE {table} (id integer);
+                 CREATE FUNCTION {namespace}.touch() RETURNS trigger
+                     LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$;
+                 CREATE TRIGGER touch BEFORE INSERT ON {table}
+                     FOR EACH ROW EXECUTE FUNCTION {namespace}.touch();"
+            ),
+            Dialect::Postgres,
+        )
+        .unwrap();
+        let options = MigrationOptions {
+            allow_drops: true,
+            ..MigrationOptions::default()
+        };
+        let preview = plan_schema(client, &desired, &options).unwrap();
+        let pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
+        let url = env::var(TEST_DATABASE_URL).unwrap();
+        let mut observer = Client::connect(&url, NoTls).unwrap();
+
+        let error = migrate_schema_with_policy(client, &desired, &options, |actual| {
+            assert_eq!(actual, &preview);
+            assert!(!actual.is_complete());
+            assert_eq!(actual.deferred_native_objects.len(), 2);
+            let [drop] = &actual.operations[..] else {
+                panic!(
+                    "expected one planned operation, got {:?}",
+                    actual.operations
+                );
+            };
+            assert_eq!(drop.action, PostgresMigrationAction::Drop);
+            assert_eq!(
+                drop.target,
+                PostgresMigrationTarget::Column {
+                    table: PostgresMigrationTable {
+                        schema: namespace.into(),
+                        name: "records".into()
+                    },
+                    name: "legacy_id".into(),
+                }
+            );
+            assert!(
+                drop.implicit_drops
+                    .contains(&PostgresImplicitDrop::Sequence {
+                        schema: namespace.into(),
+                        table: "records".into(),
+                        name: "records_legacy_id_seq".into(),
+                    })
+            );
+            let advisory_locked: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                      WHERE pid = $1 AND locktype = 'advisory' AND granted)",
+                    &[&pid],
+                )
+                .unwrap()
+                .get(0);
+            assert!(advisory_locked);
+            assert!(has_relation(&mut observer, &sequence));
+            let mut competing = observer.transaction().unwrap();
+            let conflict = competing
+                .batch_execute(&format!(
+                    "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE NOWAIT"
+                ))
+                .unwrap_err();
+            assert_eq!(conflict.code(), Some(&SqlState::LOCK_NOT_AVAILABLE));
+            competing.rollback().unwrap();
+            Err(Error::MigrationPlanRejected("test policy".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::MigrationPlanRejected(reason) if reason == "test policy"));
+        assert!(has_relation(client, &sequence));
+        assert_eq!(plan_schema(client, &desired, &options).unwrap(), preview);
+
+        migrate_schema_with_policy(client, &desired, &options, |actual| {
+            assert_eq!(actual, &preview);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!has_relation(client, &sequence));
+        let mut checked_no_op = false;
+        let report = migrate_schema_with_policy(client, &desired, &options, |actual| {
+            assert!(actual.operations.is_empty());
+            checked_no_op = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(checked_no_op);
+        assert_eq!(report.applied_statements, 0);
     });
 }
 

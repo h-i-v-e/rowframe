@@ -7,7 +7,7 @@ use crate::{Dialect, Error, MigrationOptions, MigrationReport, Schema, model};
 use crate::{QueryDescription, QueryTypeError, QueryTypeOptions, ResultColumn, query};
 
 use super::catalog::ImplicitDrops;
-use super::migration_plan::PostgresMigrationPlan;
+use super::migration_plan::{PostgresMigrationPhase, PostgresMigrationPlan};
 use super::objects::{Objects, apply as objects};
 use super::{catalog, database_error, parser, planner, sql, type_migration};
 
@@ -15,6 +15,9 @@ use super::{catalog, database_error, parser, planner, sql, type_migration};
 const MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"schcfrm\0");
 pub(super) const TRANSACTION_SETTINGS: &str =
     "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL standard_conforming_strings = on";
+
+pub(super) type PlanPolicy<'a> =
+    dyn FnMut(PostgresMigrationPhase, &PostgresMigrationPlan) -> Result<(), Error> + 'a;
 
 /// Infer a PostgreSQL statement's result column names and types in output order.
 ///
@@ -68,7 +71,7 @@ pub fn migrate(
     allow_drops: bool,
 ) -> Result<MigrationReport, Error> {
     let (desired, objects) = parser::parse_native(schema_sql)?;
-    apply(client, &desired, &objects, allow_drops)
+    apply(client, &desired, &objects, allow_drops, None)
 }
 
 /// Parse and apply a schema written in any supported source dialect.
@@ -89,7 +92,34 @@ pub fn migrate_schema(
 ) -> Result<MigrationReport, Error> {
     let (desired, objects) = prepared(schema)?;
     validate_names(&desired)?;
-    apply(client, &desired, objects, options.allow_drops)
+    apply(client, &desired, objects, options.allow_drops, None)
+}
+
+/// Apply a parsed schema after checking the plan under migration locks.
+///
+/// The callback runs once, including for a no-op plan, before any declarative
+/// DDL. An error rolls back the transaction. The plan includes known implicit
+/// drops and lists native declarations whose reconciliation may require trial
+/// DDL. A policy that requires a complete plan can reject those declarations
+/// with [`Error::MigrationPlanRejected`].
+///
+/// Coordinate out-of-band changes, particularly schema renames and changes to
+/// routines and types, with the migration advisory lock.
+pub fn migrate_schema_with_policy(
+    client: &mut Client,
+    schema: &Schema,
+    options: &MigrationOptions,
+    mut policy: impl FnMut(&PostgresMigrationPlan) -> Result<(), Error>,
+) -> Result<MigrationReport, Error> {
+    let (desired, objects) = prepared(schema)?;
+    validate_names(&desired)?;
+    apply(
+        client,
+        &desired,
+        objects,
+        options.allow_drops,
+        Some(&mut |_, plan| policy(plan)),
+    )
 }
 
 /// Preview a PostgreSQL migration in a read-only transaction on an idle connection.
@@ -223,9 +253,17 @@ fn apply(
     desired: &model::Schema,
     objects: &Objects,
     allow_drops: bool,
+    policy: Option<&mut PlanPolicy<'_>>,
 ) -> Result<MigrationReport, Error> {
     let mut tx = begin_migration(client)?;
-    let report = reconcile(&mut tx, desired, objects, allow_drops, false)?;
+    let report = reconcile(
+        &mut tx,
+        desired,
+        objects,
+        allow_drops,
+        PostgresMigrationPhase::Reconciliation,
+        policy,
+    )?;
     tx.commit()
         .map_err(|source| database_error("commit migration", source))?;
     Ok(report)
@@ -254,21 +292,25 @@ pub(super) fn reconcile(
     desired: &model::Schema,
     objects: &Objects,
     allow_drops: bool,
-    expansion: bool,
+    phase: PostgresMigrationPhase,
+    policy: Option<&mut PlanPolicy<'_>>,
 ) -> Result<MigrationReport, Error> {
     let live = catalog::inspect(tx, desired, allow_drops)?;
-    let implicit_drops = ImplicitDrops::default();
-    let plan = plan_operations(tx, desired, &live, allow_drops, &implicit_drops)?;
-    if expansion {
+    let implicit_drops = if policy.is_some() {
+        lock_catalog(tx, desired, allow_drops, &live)?;
+        live.inspect_implicit_drops(tx)?
+    } else {
+        ImplicitDrops::default()
+    };
+    let mut plan = plan_operations(tx, desired, &live, allow_drops, &implicit_drops)?;
+    if phase == PostgresMigrationPhase::Expansion {
         check_expansion(&plan, objects)?;
     }
-    if !plan.operations.is_empty() || !objects.is_empty() {
-        live.lock_tables(tx)?;
-        // PostgreSQL can re-resolve names after waiting for a table lock. Recheck
-        // relation identities and definitions before applying statements by name.
-        if catalog::inspect(tx, desired, allow_drops)? != live {
-            return Err(Error::ConcurrentSchemaChange);
-        }
+    if let Some(policy) = policy {
+        plan.deferred_native_objects = objects.deferred_migration_objects();
+        policy(phase, &plan)?;
+    } else if !plan.operations.is_empty() || !objects.is_empty() {
+        lock_catalog(tx, desired, allow_drops, &live)?;
     }
     let mut native = objects::Reconciliation::new(objects);
     let mut applied_statements =
@@ -287,6 +329,21 @@ pub(super) fn reconcile(
         applied_statements,
         skipped_drops: plan.skipped_drops,
     })
+}
+
+fn lock_catalog(
+    tx: &mut Transaction<'_>,
+    desired: &model::Schema,
+    allow_drops: bool,
+    live: &catalog::LiveSchema,
+) -> Result<(), Error> {
+    live.lock_tables(tx)?;
+    // PostgreSQL can resolve names again after waiting for a table lock.
+    // Recheck relation identities and definitions before applying SQL by name.
+    if catalog::inspect(tx, desired, allow_drops)? != *live {
+        return Err(Error::ConcurrentSchemaChange);
+    }
+    Ok(())
 }
 
 pub(super) fn check_convergence(
@@ -328,7 +385,9 @@ pub(super) fn check_after_exceptions(
 }
 
 fn check_expansion(plan: &PostgresMigrationPlan, objects: &Objects) -> Result<(), Error> {
-    use sqlparser::{dialect::PostgreSqlDialect, keywords::Keyword, parser::Parser};
+    use super::migration_plan::{
+        PostgresMigrationAction, PostgresMigrationOperationKind, PostgresMigrationTarget,
+    };
 
     if !objects.is_empty() {
         return Err(Error::Unsupported(
@@ -336,25 +395,9 @@ fn check_expansion(plan: &PostgresMigrationPlan, objects: &Objects) -> Result<()
         ));
     }
     for operation in &plan.operations {
-        use super::migration_plan::PostgresMigrationOperationKind::DropsObject;
-
-        // Skip the quoted relation name before identifying the ALTER subcommand.
-        let alters_existing_column = if operation.sql.starts_with("ALTER TABLE ") {
-            let invalid = |error: sqlparser::parser::ParserError| {
-                Error::InvalidSchema(format!("could not inspect expansion operation: {error}"))
-            };
-            let mut parser = Parser::new(&PostgreSqlDialect {})
-                .try_with_sql(&operation.sql)
-                .map_err(invalid)?;
-            parser
-                .expect_keywords(&[Keyword::ALTER, Keyword::TABLE])
-                .map_err(invalid)?;
-            parser.parse_object_name(false).map_err(invalid)?;
-            parser.parse_keyword(Keyword::ALTER)
-        } else {
-            false
-        };
-        if operation.kind == DropsObject || alters_existing_column {
+        let alters_existing_column = operation.action == PostgresMigrationAction::Alter
+            && matches!(operation.target, PostgresMigrationTarget::Column { .. });
+        if operation.kind == PostgresMigrationOperationKind::DropsObject || alters_existing_column {
             return Err(Error::Unsupported(format!(
                 "an exception expansion schema must be additive: {}",
                 operation.sql

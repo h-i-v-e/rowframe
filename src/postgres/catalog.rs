@@ -211,21 +211,35 @@ const DROP_DEPENDENCIES: &str = r"
           JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
          WHERE c.oid = ANY($1::oid[])
     )
-    SELECT t.schema_name, t.table_name, k.conname::text AS name, false AS is_index,
-           NULL::text AS owning_constraint, a.attname::text AS not_null_column
+    SELECT t.schema_name, t.table_name, k.conname::text AS name, 'constraint'::text AS kind,
+           NULL::text AS owning_constraint, a.attname::text AS owning_column
       FROM tables AS t
       JOIN pg_catalog.pg_constraint AS k ON k.conrelid = t.oid
       LEFT JOIN pg_catalog.pg_attribute AS a ON k.contype = 'n' AND a.attrelid = t.oid
                  AND a.attnum = k.conkey[1]
     UNION ALL
-    SELECT t.schema_name, t.table_name, c.relname::text AS name, true AS is_index,
-           k.conname::text AS owning_constraint, NULL::text AS not_null_column
+    SELECT t.schema_name, t.table_name, c.relname::text, 'index',
+           k.conname::text, NULL::text
       FROM tables AS t
       JOIN pg_catalog.pg_index AS i ON i.indrelid = t.oid
       JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
       LEFT JOIN pg_catalog.pg_constraint AS k ON k.conrelid = t.oid
                  AND k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')
-     ORDER BY schema_name, table_name, is_index, name
+    UNION ALL
+    SELECT t.schema_name, t.table_name, s.relname::text, 'sequence',
+           NULL::text, a.attname::text
+      FROM tables AS t
+      JOIN pg_catalog.pg_depend AS d ON d.refclassid = 'pg_catalog.pg_class'::regclass
+                 AND d.refobjid = t.oid AND d.refobjsubid > 0
+                 AND d.classid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i')
+      JOIN pg_catalog.pg_class AS s ON s.oid = d.objid AND s.relkind = 'S'
+      JOIN pg_catalog.pg_attribute AS a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+    UNION ALL
+    SELECT t.schema_name, t.table_name, g.tgname::text, 'trigger',
+           NULL::text, NULL::text
+      FROM tables AS t
+      JOIN pg_catalog.pg_trigger AS g ON g.tgrelid = t.oid AND NOT g.tgisinternal
+     ORDER BY schema_name, table_name, kind, name
 ";
 
 #[derive(Default)]
@@ -233,9 +247,17 @@ pub(super) struct ImplicitDrops(BTreeMap<QualifiedName, Vec<DropDependency>>);
 
 struct DropDependency {
     name: String,
-    is_index: bool,
+    kind: DropDependencyKind,
     owning_constraint: Option<String>,
-    not_null_column: Option<String>,
+    owning_column: Option<String>,
+}
+
+#[derive(PartialEq)]
+enum DropDependencyKind {
+    Constraint,
+    Index,
+    Sequence,
+    Trigger,
 }
 
 impl ImplicitDrops {
@@ -263,9 +285,19 @@ impl ImplicitDrops {
         column: &str,
     ) -> Vec<PostgresImplicitDrop> {
         self.matching(table, |item| {
-            item.not_null_column.as_deref() == Some(column)
+            item.kind == DropDependencyKind::Constraint
+                && item.owning_column.as_deref() == Some(column)
         })
         .collect()
+    }
+
+    pub(super) fn for_column(
+        &self,
+        table: &QualifiedName,
+        column: &str,
+    ) -> Vec<PostgresImplicitDrop> {
+        self.matching(table, |item| item.owning_column.as_deref() == Some(column))
+            .collect()
     }
 
     fn matching<'a>(
@@ -281,18 +313,30 @@ impl ImplicitDrops {
                 if !predicate(item) {
                     return None;
                 }
-                Some(if item.is_index {
-                    PostgresImplicitDrop::Index {
-                        schema: table.schema.clone(),
-                        table: table.name.clone(),
-                        name: item.name.clone(),
-                    }
-                } else {
-                    PostgresImplicitDrop::Constraint {
-                        schema: table.schema.clone(),
-                        table: table.name.clone(),
-                        name: item.name.clone(),
-                    }
+                let schema = table.schema.clone();
+                let table = table.name.clone();
+                let name = item.name.clone();
+                Some(match item.kind {
+                    DropDependencyKind::Constraint => PostgresImplicitDrop::Constraint {
+                        schema,
+                        table,
+                        name,
+                    },
+                    DropDependencyKind::Index => PostgresImplicitDrop::Index {
+                        schema,
+                        table,
+                        name,
+                    },
+                    DropDependencyKind::Sequence => PostgresImplicitDrop::Sequence {
+                        schema,
+                        table,
+                        name,
+                    },
+                    DropDependencyKind::Trigger => PostgresImplicitDrop::Trigger {
+                        schema,
+                        table,
+                        name,
+                    },
                 })
             })
     }
@@ -320,11 +364,22 @@ impl LiveSchema {
                 schema: row.try_get("schema_name")?,
                 name: row.try_get("table_name")?,
             };
+            let kind = match row.try_get::<_, &str>("kind")? {
+                "constraint" => DropDependencyKind::Constraint,
+                "index" => DropDependencyKind::Index,
+                "sequence" => DropDependencyKind::Sequence,
+                "trigger" => DropDependencyKind::Trigger,
+                kind => {
+                    return Err(Error::Unsupported(format!(
+                        "unknown drop dependency {kind:?}"
+                    )));
+                }
+            };
             drops.0.entry(table).or_default().push(DropDependency {
                 name: row.try_get("name")?,
-                is_index: row.try_get("is_index")?,
+                kind,
                 owning_constraint: row.try_get("owning_constraint")?,
-                not_null_column: row.try_get("not_null_column")?,
+                owning_column: row.try_get("owning_column")?,
             });
         }
         Ok(drops)

@@ -11,10 +11,16 @@ use sqlparser::{
     tokenizer::Token,
 };
 
-use crate::{Error, model::Schema};
+use crate::{
+    Error,
+    model::{QualifiedName, Schema},
+};
 
 use super::{
-    migration_plan::{PostgresMigrationOperation, PostgresMigrationOperationKind},
+    migration_plan::{
+        PostgresMigrationAction, PostgresMigrationOperation, PostgresMigrationOperationKind,
+        PostgresMigrationTarget,
+    },
     types::{CustomType, CustomTypes, quote_literal},
 };
 
@@ -162,11 +168,15 @@ pub(super) fn plan<'a>(desired: &'a Schema, live: &CatalogTypes) -> Result<TypeP
                     .iter()
                     .map(|label| quote_literal(label))
                     .collect::<Vec<_>>();
-                plan.operations.push(operation(format!(
-                    "CREATE TYPE {} AS ENUM ({})",
-                    name.quoted(),
-                    labels.join(", ")
-                )));
+                plan.operations.push(operation(
+                    format!(
+                        "CREATE TYPE {} AS ENUM ({})",
+                        name.quoted(),
+                        labels.join(", ")
+                    ),
+                    name,
+                    PostgresMigrationAction::Create,
+                ));
             }
             (CustomType::Enum(_), Some(existing)) if !existing.is_enum => {
                 return Err(Error::Unsupported(format!(
@@ -191,7 +201,8 @@ pub(super) fn plan<'a>(desired: &'a Schema, live: &CatalogTypes) -> Result<TypeP
                         write!(sql, " BEFORE {}", quote_literal(before))
                             .expect("writing to a String cannot fail");
                     }
-                    plan.operations.push(operation(sql));
+                    plan.operations
+                        .push(operation(sql, name, PostgresMigrationAction::Add));
                 }
             }
         }
@@ -324,10 +335,19 @@ fn array_literal_uses_label(literal: &str, label: &str) -> bool {
     false
 }
 
-fn operation(sql: String) -> PostgresMigrationOperation {
+fn operation(
+    sql: String,
+    name: &QualifiedName,
+    action: PostgresMigrationAction,
+) -> PostgresMigrationOperation {
     PostgresMigrationOperation {
         sql,
         kind: PostgresMigrationOperationKind::Ordinary,
+        action,
+        target: PostgresMigrationTarget::Enum {
+            schema: name.schema.clone(),
+            name: name.name.clone(),
+        },
         implicit_drops: Vec::new(),
     }
 }

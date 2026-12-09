@@ -191,22 +191,26 @@ pub(super) fn project(
             SelectItem::UnnamedExpr(expr) => {
                 let mut column = match projected_source(analyzer, expr, scope)? {
                     Some(column) => column.clone(),
-                    None => Projection {
-                        name: None,
-                        ty: analyzer.expr(expr, scope, ctes)?,
-                        span: None,
-                        nullable: projection_nullable(analyzer, expr, scope),
-                    },
+                    None => {
+                        let ty = analyzer.expr(expr, scope, ctes)?;
+                        Projection {
+                            name: None,
+                            nullable: projection_nullable(analyzer, expr, &ty, scope, ctes),
+                            ty,
+                            span: None,
+                        }
+                    }
                 };
                 column.span = query_span(expr);
                 output.push(column);
             }
             SelectItem::ExprWithAlias { expr, alias } => {
+                let ty = analyzer.expr(expr, scope, ctes)?;
                 output.push(Projection {
                     name: Some(analyzer.identifier(alias)),
-                    ty: analyzer.expr(expr, scope, ctes)?,
+                    nullable: projection_nullable(analyzer, expr, &ty, scope, ctes),
+                    ty,
                     span: query_span(expr),
-                    nullable: projection_nullable(analyzer, expr, scope),
                 });
             }
             SelectItem::Wildcard(options) => {
@@ -288,10 +292,12 @@ fn projected_source<'a>(
     }
 }
 
-fn projection_nullable(
+pub(super) fn projection_nullable(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     expr: &Expr,
+    ty: &ExprType,
     scope: &Scope<'_>,
+    ctes: &Ctes<'_>,
 ) -> bool {
     match expr {
         Expr::Identifier(name) if analyzer.dialect.value_identifier(name).is_none() => scope
@@ -300,7 +306,7 @@ fn projection_nullable(
         Expr::CompoundIdentifier(path) => scope
             .resolve_column(analyzer, path)
             .map_or(true, |column| column.nullable),
-        Expr::Nested(inner) => projection_nullable(analyzer, inner, scope),
+        Expr::Nested(inner) => projection_nullable(analyzer, inner, ty, scope, ctes),
         Expr::Value(value) => matches!(value.value, Value::Null | Value::Placeholder(_)),
         Expr::TypedString(_)
         | Expr::Array(_)
@@ -314,7 +320,9 @@ fn projection_nullable(
         | Expr::IsNotFalse(_)
         | Expr::IsUnknown(_)
         | Expr::IsNotUnknown(_) => false,
-        _ => true,
+        _ => analyzer
+            .dialect
+            .expression_nullable(analyzer, expr, ty, scope, ctes),
     }
 }
 
@@ -339,8 +347,9 @@ fn values(
             ));
         }
         for ((types, nullable), expr) in by_column.iter_mut().zip(row.iter()) {
-            types.push(analyzer.expr(expr, &scope, ctes)?);
-            *nullable |= projection_nullable(analyzer, expr, &scope);
+            let ty = analyzer.expr(expr, &scope, ctes)?;
+            *nullable |= projection_nullable(analyzer, expr, &ty, &scope, ctes);
+            types.push(ty);
         }
     }
     by_column

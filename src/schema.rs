@@ -44,6 +44,8 @@ pub enum Target<'a> {
 pub struct Schema {
     dialect: Dialect,
     logical: Result<LogicalSchema, Error>,
+    #[cfg(feature = "postgres-catalog")]
+    postgres_mutation_targets: Option<BTreeSet<QualifiedName>>,
     #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     native: NativeSchema,
 }
@@ -58,8 +60,8 @@ struct LogicalSchema {
 #[derive(Debug)]
 enum NativeSchema {
     Postgres(crate::postgres::objects::Objects, model::Schema),
-    #[cfg(feature = "postgres-catalog")]
-    PostgresCatalog(crate::postgres::types::CustomTypes),
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    PostgresAnalysis(crate::postgres::types::CustomTypes),
     #[cfg(feature = "sqlite")]
     Sqlite(Vec<String>, bool),
     #[cfg(feature = "mariadb")]
@@ -67,6 +69,30 @@ enum NativeSchema {
         model::Schema,
         Vec<crate::mariadb::native::programs::Program>,
     ),
+}
+
+/// External type declarations supplied by a PostgreSQL extension for offline query analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct PostgresExtension<'a> {
+    /// Name in CREATE EXTENSION.
+    pub name: &'a str,
+    /// Where the extension's types are installed when the DDL omits an explicit schema.
+    pub default_schema: &'a str,
+    /// Whether CREATE EXTENSION must use the default schema.
+    pub fixed_schema: bool,
+    /// Unqualified type names provided by the extension.
+    pub types: &'a [&'a str],
+}
+
+/// A PostgreSQL type supplied by the deployment rather than declared by the schema.
+#[derive(Clone, Copy, Debug)]
+pub struct PostgresExternalType<'a> {
+    /// Canonical SQL identity, including the schema.
+    pub sql_name: &'a str,
+    /// Catalog name of the type without its schema.
+    pub name: &'a str,
+    /// Extension membership when available from the DDL or catalog.
+    pub extension: Option<&'a str>,
 }
 
 /// Typed desired table in the shared model.
@@ -138,6 +164,8 @@ impl Schema {
         Ok(Self {
             dialect,
             logical,
+            #[cfg(feature = "postgres-catalog")]
+            postgres_mutation_targets: None,
             native,
         })
     }
@@ -145,21 +173,38 @@ impl Schema {
     /// Parse PostgreSQL DDL with additional externally provided types.
     ///
     /// List bare type names, such as `public.geometry`. Unqualified names use
-    /// `public`. Type modifiers on external columns and casts do not alter their
-    /// logical type. PostgreSQL migrations preserve physical column modifiers.
+    /// `public`. PostgreSQL column and cast types retain their modifiers.
     /// External types must exist on the target before reconciliation. Declare
     /// managed enum types before their referencing tables in the DDL. An enum
     /// declaration takes precedence over the same name in `types`.
     pub fn parse_postgres_with_external_types(sql: &str, types: &[&str]) -> Result<Self, Error> {
-        let (physical, objects) = crate::postgres::parser::parse_analysis(sql, types)?;
+        let (physical, objects) = crate::postgres::parser::parse_analysis(sql, types, &[])?;
         #[cfg(not(any(feature = "postgres", feature = "sqlite", feature = "mariadb")))]
         let _ = objects;
         Ok(Self {
             dialect: Dialect::Postgres,
             logical: Ok(LogicalSchema::from_model(&physical)),
+            #[cfg(feature = "postgres-catalog")]
+            postgres_mutation_targets: None,
             #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
             native: NativeSchema::Postgres(objects, physical),
         })
+    }
+
+    /// Parse PostgreSQL DDL for offline query analysis with known extension types.
+    ///
+    /// CREATE EXTENSION declarations select the schema for the supplied types. Without
+    /// an explicit declaration, the types are available in the extension's default schema.
+    /// The resulting schema is analysis-only and cannot be reconciled.
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    pub fn parse_postgres_for_queries(
+        sql: &str,
+        external_types: &[&str],
+        extensions: &[PostgresExtension<'_>],
+    ) -> Result<Self, Error> {
+        let (physical, _) =
+            crate::postgres::parser::parse_analysis(sql, external_types, extensions)?;
+        Ok(Self::postgres_analysis(physical))
     }
 
     /// Load a versioned PostgreSQL catalog snapshot for offline query analysis.
@@ -168,19 +213,49 @@ impl Schema {
     /// Snapshot schemas are analysis-only and cannot be reconciled.
     #[cfg(feature = "postgres-catalog")]
     pub fn from_postgres_catalog(snapshot: &str) -> Result<Self, Error> {
-        let logical = crate::postgres::query_catalog::import(snapshot)?;
-        let shared = LogicalSchema::from_model(&logical);
-        Ok(Self {
+        let (model, mutation_targets) = crate::postgres::query_catalog::import(snapshot)?;
+        let mut schema = Self::postgres_analysis(model);
+        schema.postgres_mutation_targets = Some(mutation_targets);
+        Ok(schema)
+    }
+
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    fn postgres_analysis(model: model::Schema) -> Self {
+        Self {
             dialect: Dialect::Postgres,
-            logical: Ok(shared),
-            native: NativeSchema::PostgresCatalog(logical.postgres_types),
-        })
+            logical: Ok(LogicalSchema::from_model(&model)),
+            #[cfg(feature = "postgres-catalog")]
+            postgres_mutation_targets: None,
+            native: NativeSchema::PostgresAnalysis(model.postgres_types),
+        }
+    }
+
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    pub(crate) fn postgres_mutation_target(&self, name: &QualifiedName) -> bool {
+        if self.dialect != Dialect::Postgres {
+            return false;
+        }
+        #[cfg(feature = "postgres-catalog")]
+        if let Some(targets) = &self.postgres_mutation_targets {
+            return targets.contains(name);
+        }
+        #[cfg(not(feature = "postgres-catalog"))]
+        let _ = name;
+        // PostgreSQL DDL analysis accepts ordinary table declarations and rejects rules.
+        true
+    }
+
+    /// List the named external types available during offline PostgreSQL query analysis.
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    pub fn postgres_external_types(&self) -> impl Iterator<Item = PostgresExternalType<'_>> {
+        self.postgres_types().externals()
     }
 
     /// Return the canonical type identity used for a PostgreSQL enum or external type.
     ///
     /// The result uses a schema qualifier, preserves case-sensitive names, and is
-    /// suitable for matching a [`ColumnType::PostgresSpecific`] value from analysis.
+    /// suitable for matching a [`ColumnType::PostgresSpecific`] identity after
+    /// removing its modifiers with [`ColumnType::postgres_base_type_name`].
     pub fn canonical_postgres_custom_type_name(name: &str) -> Result<String, Error> {
         crate::postgres::types::canonical_external_name(name)
     }
@@ -244,11 +319,10 @@ impl Schema {
     #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
     pub(crate) fn postgres_model(&self) -> Result<model::Schema, Error> {
         self.require_portable()?;
-        #[cfg(feature = "postgres-catalog")]
-        if matches!(self.native, NativeSchema::PostgresCatalog(_)) {
+        #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+        if matches!(self.native, NativeSchema::PostgresAnalysis(_)) {
             return Err(Error::Unsupported(
-                "a PostgreSQL query catalog is available for analysis only and cannot be reconciled"
-                    .into(),
+                "a PostgreSQL query catalog or DDL analysis schema cannot be reconciled".into(),
             ));
         }
         Ok(self.logical()?.to_model())
@@ -259,8 +333,7 @@ impl Schema {
         static EMPTY: CustomTypes = CustomTypes::EMPTY;
         match &self.native {
             NativeSchema::Postgres(_, model) => &model.postgres_types,
-            #[cfg(feature = "postgres-catalog")]
-            NativeSchema::PostgresCatalog(types) => types,
+            NativeSchema::PostgresAnalysis(types) => types,
             #[allow(unreachable_patterns)]
             _ => &EMPTY,
         }
@@ -285,8 +358,8 @@ impl Schema {
                 model.check_postgres_table_portability()?;
                 !objects.is_empty()
             }
-            #[cfg(feature = "postgres-catalog")]
-            NativeSchema::PostgresCatalog(_) => false,
+            #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+            NativeSchema::PostgresAnalysis(_) => false,
             #[cfg(feature = "sqlite")]
             NativeSchema::Sqlite(_, has_triggers) => *has_triggers,
             #[cfg(feature = "mariadb")]

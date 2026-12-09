@@ -186,12 +186,7 @@ pub(crate) fn describe_postgres(
     let (statements, placeholders) = postgres::parse_with_parameters(sql)?;
     let columns = analyzer.analyze(&statements)?;
     let returns_rows = !statements.first().is_some_and(returning::is_command);
-    let row_bound = postgres::row_bound(
-        &analyzer,
-        schema.source_dialect(),
-        &statements,
-        &placeholders,
-    );
+    let row_bound = postgres::row_bound(&analyzer, schema, &statements, &placeholders);
     let analyzed_parameters = analyzer.parameters.into_inner();
     let mut parameters: BTreeSet<_> = placeholders.into_values().collect();
     for name in analyzed_parameters.keys() {
@@ -387,8 +382,9 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
         if !self.dialect.infers_parameters() {
             return Ok(());
         }
+        let expected = self.dialect.parameter_hint(name, expected)?;
         if let Some(existing) = self.parameter(name) {
-            if &existing != expected {
+            if self.dialect.parameter_hint(name, &existing)? != expected {
                 return Err(type_mismatch(format!(
                     "inconsistent types for parameter {name}"
                 )));
@@ -396,7 +392,7 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
         } else {
             self.parameters
                 .borrow_mut()
-                .insert(name.clone(), Some(expected.clone()));
+                .insert(name.clone(), Some(expected));
         }
         Ok(())
     }

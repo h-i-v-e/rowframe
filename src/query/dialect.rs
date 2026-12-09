@@ -24,6 +24,16 @@ pub(super) trait QueryDialect: Sized {
         scope: &Scope<'_>,
         ctes: &Ctes<'_>,
     ) -> Result<ExprType, QueryTypeError>;
+    fn expression_nullable(
+        &self,
+        _analyzer: &Analyzer<'_, Self>,
+        _expr: &Expr,
+        _ty: &ExprType,
+        _scope: &Scope<'_>,
+        _ctes: &Ctes<'_>,
+    ) -> bool {
+        true
+    }
     fn common_type(&self, types: &[ExprType]) -> Result<ExprType, QueryTypeError>;
     fn check_predicate(
         &self,

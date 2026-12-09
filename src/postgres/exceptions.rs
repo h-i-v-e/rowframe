@@ -4,6 +4,7 @@ use ::postgres::{Client, Transaction};
 
 use crate::{Error, MigrationOptions, MigrationReport, Schema, model};
 
+use super::migration_plan::{PostgresMigrationPhase, PostgresMigrationPlan};
 use super::{adapter, catalog, database_error};
 
 mod script;
@@ -81,6 +82,46 @@ pub fn migrate_with_exceptions(
     options: &ExceptionOptions<'_>,
     manifest: &[MigrationException<'_>],
 ) -> Result<ExceptionMigrationReport, Error> {
+    migrate(client, schema, migration_options, options, manifest, None)
+}
+
+/// Reconcile a PostgreSQL schema with versioned exceptions and a plan policy.
+///
+/// The policy runs under migration locks before applying the plan for each
+/// schema, including the optional expansion. It receives the phase and the
+/// same plan that the migration will use. Returning an error rolls back the
+/// exception ledger and transactional changes, including earlier phases.
+///
+/// The policy covers declarative reconciliation. Exception scripts follow
+/// their own validation and execute in phase order, so a pending script may
+/// have run by the time the policy sees a plan. Native object reconciliation
+/// may use trial DDL, as described by [`PostgresMigrationPlan`].
+pub fn migrate_with_exceptions_and_policy(
+    client: &mut Client,
+    schema: &Schema,
+    migration_options: &MigrationOptions,
+    options: &ExceptionOptions<'_>,
+    manifest: &[MigrationException<'_>],
+    mut policy: impl FnMut(PostgresMigrationPhase, &PostgresMigrationPlan) -> Result<(), Error>,
+) -> Result<ExceptionMigrationReport, Error> {
+    migrate(
+        client,
+        schema,
+        migration_options,
+        options,
+        manifest,
+        Some(&mut policy),
+    )
+}
+
+fn migrate(
+    client: &mut Client,
+    schema: &Schema,
+    migration_options: &MigrationOptions,
+    options: &ExceptionOptions<'_>,
+    manifest: &[MigrationException<'_>],
+    mut policy: Option<&mut adapter::PlanPolicy<'_>>,
+) -> Result<ExceptionMigrationReport, Error> {
     storage::validate_ledger(options.ledger)?;
     script::validate(manifest)?;
     if matches!(options.mode, ExceptionMode::BaselineThrough(version) if version <= 0) {
@@ -138,12 +179,26 @@ pub fn migrate_with_exceptions(
     run.phase(&mut tx, &pending, ExceptionPhase::BeforeReconcile)?;
     let mut expansion_count = 0;
     if let Some((expansion, expansion_objects)) = expansion {
-        expansion_count = adapter::reconcile(&mut tx, &expansion, expansion_objects, false, true)?
-            .applied_statements;
+        expansion_count = adapter::reconcile(
+            &mut tx,
+            &expansion,
+            expansion_objects,
+            false,
+            PostgresMigrationPhase::Expansion,
+            policy.as_deref_mut(),
+        )?
+        .applied_statements;
     }
     run.phase(&mut tx, &pending, ExceptionPhase::AfterExpand)?;
     let allow_drops = migration_options.allow_drops;
-    run.report.migration = adapter::reconcile(&mut tx, &desired, objects, allow_drops, false)?;
+    run.report.migration = adapter::reconcile(
+        &mut tx,
+        &desired,
+        objects,
+        allow_drops,
+        PostgresMigrationPhase::Reconciliation,
+        policy,
+    )?;
     run.report.migration.applied_statements += expansion_count;
     if run.phase(&mut tx, &pending, ExceptionPhase::AfterReconcile)? {
         adapter::check_after_exceptions(&mut tx, &desired, objects, allow_drops)?;

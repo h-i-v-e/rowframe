@@ -1,10 +1,20 @@
-use crate::SkippedDrop;
+use crate::{SkippedDrop, model::QualifiedName};
 
-/// A read-only preview of declarative PostgreSQL migration operations.
+/// The schema being reconciled in a PostgreSQL migration transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PostgresMigrationPhase {
+    /// The optional additive schema used for pending AfterExpand exceptions.
+    Expansion,
+    /// The final desired schema.
+    Reconciliation,
+}
+
+/// A plan of declarative PostgreSQL migration operations.
 ///
-/// The preview is based on a consistent catalog snapshot. Applying a migration
-/// takes its own locks and computes a fresh plan. Data, permissions, and other
-/// dependencies can still affect whether PostgreSQL accepts the operations.
+/// Read-only previews use a consistent catalog snapshot. Policies receive the
+/// plan prepared under migration locks. Data, permissions, and other
+/// dependencies can affect whether PostgreSQL accepts the operations.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct PostgresMigrationPlan {
     /// Schema, enum, table, column, index, and constraint DDL in execution order.
@@ -31,9 +41,67 @@ pub struct PostgresMigrationOperation {
     pub sql: String,
     /// A conservative classification of the statement's effects.
     pub kind: PostgresMigrationOperationKind,
-    /// Indexes and constraints that PostgreSQL removes as part of this statement.
-    /// These catalog entries have no separate drop statement in the preview.
+    /// What the statement does to its target.
+    pub action: PostgresMigrationAction,
+    /// The object targeted by the generated SQL.
+    pub target: PostgresMigrationTarget,
+    /// Known dependent objects that PostgreSQL removes as part of this statement.
+    /// These catalog entries have no separate drop statement in the plan.
     pub implicit_drops: Vec<PostgresImplicitDrop>,
+}
+
+/// The action of a generated PostgreSQL statement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PostgresMigrationAction {
+    Create,
+    Add,
+    Alter,
+    Drop,
+    Validate,
+}
+
+/// The target of a generated PostgreSQL statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PostgresMigrationTarget {
+    Schema(String),
+    Enum {
+        schema: String,
+        name: String,
+    },
+    Table(PostgresMigrationTable),
+    /// One or more tables dropped together by a single statement.
+    Tables(Vec<PostgresMigrationTable>),
+    Column {
+        table: PostgresMigrationTable,
+        name: String,
+    },
+    Index {
+        table: PostgresMigrationTable,
+        name: String,
+    },
+    Constraint {
+        table: PostgresMigrationTable,
+        /// PostgreSQL chooses a name when a new declaration omits it.
+        name: Option<String>,
+    },
+}
+
+/// A table's schema-qualified identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostgresMigrationTable {
+    pub schema: String,
+    pub name: String,
+}
+
+impl From<&QualifiedName> for PostgresMigrationTable {
+    fn from(table: &QualifiedName) -> Self {
+        Self {
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+        }
+    }
 }
 
 /// The main effect of a generated statement. Every operation can require locks.
@@ -48,7 +116,7 @@ pub enum PostgresMigrationOperationKind {
     MayScanOrRewrite,
 }
 
-/// An index or constraint removed by a statement targeting another object.
+/// A known object removed by a statement targeting another object.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PostgresImplicitDrop {
@@ -58,6 +126,16 @@ pub enum PostgresImplicitDrop {
         name: String,
     },
     Constraint {
+        schema: String,
+        table: String,
+        name: String,
+    },
+    Sequence {
+        schema: String,
+        table: String,
+        name: String,
+    },
+    Trigger {
         schema: String,
         table: String,
         name: String,

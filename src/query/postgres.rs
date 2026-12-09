@@ -1,11 +1,15 @@
 use sqlparser::ast::{
     AccessExpr, Array, BinaryOperator, CaseWhen, CastKind, CeilFloorKind, DataType, DateTimeField,
-    Expr, ExtractSyntax, InTarget, Subscript, TrimWhereField, UnaryOperator, Value,
+    Expr, ExtractSyntax, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Subscript,
+    TrimWhereField, UnaryOperator, Value,
 };
 
 use crate::schema::{ColumnType, IntegerWidth};
 
-use super::{Analyzer, Ctes, ExprType, QueryTypeError, Scope, error_unsupported, type_mismatch};
+use super::{
+    Analyzer, Ctes, ExprType, QueryTypeError, Scope, error_unsupported,
+    resolve::projection_nullable, type_mismatch,
+};
 
 mod catalog;
 mod dialect;
@@ -44,6 +48,43 @@ struct ExpressionContext<'a, 's> {
 impl ExpressionContext<'_, '_> {
     fn infer(&self, expr: &Expr) -> Result {
         self.analyzer.expr(expr, self.scope, self.ctes)
+    }
+
+    fn nullable(&self, expr: &Expr, ty: &ExprType) -> bool {
+        match (expr, ty) {
+            (Expr::Function(function), ExprType::Known(output)) => {
+                if matches!(function.name.0.as_slice(), [name] if name.as_ident().is_some_and(|name| {
+                    name.quote_style.is_none() && name.value.eq_ignore_ascii_case("coalesce")
+                })) && let FunctionArguments::List(arguments) = &function.args
+                {
+                    return !arguments.args.iter().any(|argument| {
+                        matches!(argument, FunctionArg::Unnamed(FunctionArgExpr::Expr(candidate))
+                            if self.non_null_input(candidate, output))
+                    });
+                }
+                !row_bound::is_count_star(self.analyzer, function)
+            }
+            (
+                Expr::Cast {
+                    kind: CastKind::Cast | CastKind::DoubleColon,
+                    expr,
+                    format: None,
+                    ..
+                },
+                ExprType::Known(output),
+            ) => !self.non_null_input(expr, output),
+            (Expr::Subquery(query), _) => {
+                !row_bound::has_guaranteed_count_row(self.analyzer, query)
+            }
+            _ => true,
+        }
+    }
+
+    fn non_null_input(&self, expr: &Expr, output: &ColumnType) -> bool {
+        self.infer(expr).is_ok_and(|input| {
+            cast_preserves_non_null(&input, output)
+                && !projection_nullable(self.analyzer, expr, &input, self.scope, self.ctes)
+        })
     }
 
     fn expression(&self, expr: &Expr) -> Result {
@@ -519,7 +560,9 @@ impl ExpressionContext<'_, '_> {
         match element {
             ExprType::Known(ty @ ColumnType::Array(_)) => Ok(ExprType::Known(ty)),
             ExprType::Known(element) => {
-                let custom = matches!(&element, ColumnType::PostgresSpecific(name) if self.analyzer.dialect.custom_types.contains(name));
+                let custom = element
+                    .postgres_base_type_name()
+                    .is_some_and(|name| self.analyzer.dialect.custom_types.contains(name));
                 let array = ColumnType::Array(Box::new(element));
                 if types::id(&array).is_some() || custom {
                     Ok(ExprType::Known(array))
@@ -601,6 +644,38 @@ impl ExpressionContext<'_, '_> {
         }
         self.analyzer
             .constrain(ty, &ColumnType::Integer(IntegerWidth::Regular))
+    }
+}
+
+fn cast_preserves_non_null(input: &ExprType, output: &ColumnType) -> bool {
+    match input {
+        ExprType::Known(input) => {
+            if input == output {
+                return true;
+            }
+            let (Some(source), Some(target)) = (types::id(input), types::id(output)) else {
+                return false;
+            };
+            source == target
+                || catalog::cast(source, target).is_some_and(|(_, binary)| binary)
+                || matches!(
+                    (input, output),
+                    (
+                        ColumnType::Integer(_)
+                            | ColumnType::Decimal { .. }
+                            | ColumnType::Real
+                            | ColumnType::Double,
+                        ColumnType::Integer(_)
+                            | ColumnType::Decimal { .. }
+                            | ColumnType::Real
+                            | ColumnType::Double,
+                    )
+                )
+        }
+        ExprType::UnknownString => {
+            matches!(types::id(output), Some("text" | "varchar" | "bpchar"))
+        }
+        _ => false,
     }
 }
 

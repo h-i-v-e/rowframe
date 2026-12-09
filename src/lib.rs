@@ -84,6 +84,10 @@ pub enum Error {
     /// The live catalog changed while the migration acquired table locks.
     #[error("PostgreSQL schema changed while acquiring migration table locks")]
     ConcurrentSchemaChange,
+    /// The caller's PostgreSQL migration policy rejected the locked plan.
+    #[cfg(feature = "postgres")]
+    #[error("PostgreSQL migration plan rejected: {0}")]
+    MigrationPlanRejected(String),
     /// An exception manifest or statement is invalid.
     #[cfg(feature = "postgres-exceptions")]
     #[error("invalid PostgreSQL migration exception {version}: {reason}")]

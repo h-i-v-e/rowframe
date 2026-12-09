@@ -80,6 +80,24 @@ impl ColumnType {
         crate::postgres::sql::canonical_type(sql).map(Self::from_postgres)
     }
 
+    /// Return a PostgreSQL-specific scalar type's identity without its modifiers.
+    ///
+    /// Qualified names keep their PostgreSQL identifier quoting.
+    pub fn postgres_base_type_name(&self) -> Option<&str> {
+        let Self::PostgresSpecific(name) = self else {
+            return None;
+        };
+        let mut quoted = false;
+        for (index, byte) in name.bytes().enumerate() {
+            match byte {
+                b'"' => quoted = !quoted,
+                b'(' if !quoted => return Some(&name[..index]),
+                _ => {}
+            }
+        }
+        Some(name)
+    }
+
     pub(crate) fn from_postgres(spelling: String) -> Self {
         if let Some(element) = spelling.strip_suffix("[]") {
             return Self::Array(Box::new(Self::from_postgres(element.to_owned())));

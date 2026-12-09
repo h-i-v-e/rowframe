@@ -115,6 +115,24 @@ Use the same `SqliteOptions` as the migration when analyzing a translated SQLite
 
 Export metadata from an idle connection to a database with your migrations applied. Supply the exact names of the namespaces your queries use. The exporter reads the catalog in a read-only, repeatable-read transaction and produces deterministic, versioned JSON. Once saved, that JSON supplies the analyzer offline.
 
+The optional `postgres-catalog-cli` feature provides the `schema-conform-catalog`
+binary. Build it with the following command and run it against a local fixture
+with the desired schema installed. Set `DATABASE_URL` in the environment when
+running the binary. The database is only needed when running the command.
+The command uses a PostgreSQL connection without TLS.
+
+```sh
+cargo install --path . --locked --no-default-features --features postgres-catalog-cli
+schema-conform-catalog export
+schema-conform-catalog check
+```
+
+Both commands default to `db/query-catalog.json` and the `public` namespace.
+Repeat `--schema NAME` to select namespaces and use `--output PATH` to override
+the path. Export writes a changed snapshot atomically and accepts `--output -`
+for standard output. Check compares bytes and exits with an error if the file
+is missing or differs.
+
 ```rust,no_run
 # #[cfg(feature = "postgres-catalog")]
 # {
@@ -163,9 +181,29 @@ println!("Applied {} statements", report.applied_statements);
 
 ### Preview a PostgreSQL migration
 
-Call `postgres::plan(&mut client, schema_sql, allow_drops)` to inspect the SQL a migration would generate for schemas, enums, tables, columns, indexes, and constraints. For a parsed `Schema`, use `postgres::plan_schema(&mut client, &schema, &options)`. Both read the live catalog in a read-only transaction on an idle connection. They return operations in apply order, a conservative classification for each statement, and any skipped table or column drops. The plan includes obsolete index and constraint drops in either mode and lists dependent indexes or constraints that PostgreSQL drops as part of a listed statement.
+Call `postgres::plan(&mut client, schema_sql, allow_drops)` to inspect the SQL a migration would generate for schemas, enums, tables, columns, indexes, and constraints. For a parsed `Schema`, use `postgres::plan_schema(&mut client, &schema, &options)`. Both read the live catalog in a read-only transaction on an idle connection. They return operations in apply order, a conservative classification for each statement, and any skipped table or column drops. Each operation identifies its action, target, and known dependent drops. These include constraint-owned indexes, column-owned sequences, and triggers on dropped tables. The plan includes obsolete index and constraint drops even when omitted tables and columns are retained.
 
 Routines and triggers appear in `deferred_native_objects`. PostgreSQL can require trial DDL during apply to decide whether to replace these objects or temporarily detach a trigger, so their reconciliation SQL is unavailable in the read-only preview. Check `is_complete()` to see whether the preview covers every declared object type. Each apply call reads the catalog again and computes its own plan. Locks, permissions, dependencies, and existing data can affect execution.
+
+Use `postgres::migrate_schema_with_policy` to check the actual plan before it
+runs. The callback receives the plan under the migration's advisory and table
+locks, including for a no-op. Return an error to roll the transaction back.
+Inspect `deferred_native_objects` before approving any native changes.
+Coordinate out-of-band DDL with the advisory lock.
+
+```rust,ignore
+use schema_conform::{Error, postgres::{self, PostgresMigrationOperationKind}};
+
+postgres::migrate_schema_with_policy(&mut client, &schema, &options, |plan| {
+    if !plan.is_complete() || plan.operations.iter().any(|operation| {
+        operation.kind == PostgresMigrationOperationKind::DropsObject
+            || !operation.implicit_drops.is_empty()
+    }) {
+        return Err(Error::MigrationPlanRejected("requires review".into()));
+    }
+    Ok(())
+})?;
+```
 
 ### Versioned PostgreSQL exceptions
 
@@ -203,6 +241,12 @@ The intermediate schema in this example adds a nullable column. The
 exception fills it, then the final schema enforces `NOT NULL`. An intermediate
 schema can add objects. Changes to existing columns and removals belong in
 the final reconciliation or an explicit exception.
+
+`postgres::migrate_with_exceptions_and_policy` calls the policy before applying
+each declarative plan, including a pending expansion. It passes the
+`PostgresMigrationPhase` to the callback. Exception SQL follows the phase
+order below and can change the schema before planning. A policy error rolls
+back earlier transactional changes and ledger records.
 
 - **Order.** Pass the manifest in ascending version order. The runner executes
   `BeforeReconcile` before computing the schema diff. `AfterExpand` requires

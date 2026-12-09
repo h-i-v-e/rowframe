@@ -8,8 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 use schema_conform::postgres::{
     ExceptionAction, ExceptionDisposition, ExceptionMigrationReport, ExceptionMode,
-    ExceptionOptions, ExceptionPhase, ExceptionScope, MigrationException, exception_history,
-    migrate_schema, migrate_with_exceptions, plan_schema,
+    ExceptionOptions, ExceptionPhase, ExceptionScope, MigrationException, PostgresMigrationAction,
+    PostgresMigrationPhase, exception_history, migrate_schema, migrate_with_exceptions,
+    migrate_with_exceptions_and_policy, plan_schema,
 };
 use schema_conform::{Dialect, Error, MigrationOptions, Schema};
 
@@ -425,6 +426,51 @@ fn rolls_back_data_expand_final_ddl_and_history_when_a_later_check_fails() {
             Err(Error::InvalidExceptionLedger(reason)) if reason.contains("expansion schema")
         ));
         assert_reconciled(client, &original);
+
+        let mut phases = Vec::new();
+        let rejected = migrate_with_exceptions_and_policy(
+            client,
+            &desired,
+            &MigrationOptions::default(),
+            &ExceptionOptions {
+                expand: Some(&expand),
+                ..ExceptionOptions::new(ledger)
+            },
+            &exceptions,
+            |phase, plan| {
+                phases.push(phase);
+                let [operation] = &plan.operations[..] else {
+                    panic!("expected one operation for {phase:?}");
+                };
+                if phase == PostgresMigrationPhase::Expansion {
+                    assert_eq!(operation.action, PostgresMigrationAction::Add);
+                    Ok(())
+                } else {
+                    assert_eq!(operation.action, PostgresMigrationAction::Alter);
+                    Err(Error::MigrationPlanRejected("test final policy".into()))
+                }
+            },
+        );
+        assert_eq!(
+            phases,
+            [
+                PostgresMigrationPhase::Expansion,
+                PostgresMigrationPhase::Reconciliation
+            ]
+        );
+        assert!(
+            matches!(rejected, Err(Error::MigrationPlanRejected(reason)) if reason == "test final policy")
+        );
+        assert_reconciled(client, &original);
+        assert!(exception_history(client, ledger).unwrap().is_empty());
+        let note: String = client
+            .query_one(
+                &format!("SELECT note FROM {namespace}.records WHERE id = 1"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(note, "before");
 
         let error = migrate(
             client,

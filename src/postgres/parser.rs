@@ -19,6 +19,7 @@ use crate::{
         Column, Constraint, ConstraintKind, ForeignKeyAction, Generation, Index, IndexColumn,
         QualifiedName, Schema, Table,
     },
+    schema::PostgresExtension,
 };
 
 use super::advanced_indexes::{ParsedIndexKey, PostgresIndex, canonical_predicate};
@@ -41,12 +42,13 @@ pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
 
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
 pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
-    parse_analysis(sql, &[])
+    parse_analysis(sql, &[], &[])
 }
 
 pub(crate) fn parse_analysis(
     sql: &str,
     external_types: &[&str],
+    extensions: &[PostgresExtension<'_>],
 ) -> Result<(Schema, Objects), Error> {
     if sql.contains('\0') {
         return Err(Error::InvalidSchema("SQL contains a NUL byte".into()));
@@ -59,6 +61,10 @@ pub(crate) fn parse_analysis(
     let mut desired = Schema::default();
     let mut objects = Objects::default();
     let mut types = CustomTypes::from_external(external_types)?;
+    let mut declared_extensions = BTreeSet::new();
+    for extension in extensions {
+        types.register_extension(extension, extension.default_schema, false)?;
+    }
     let mut indexes = BTreeMap::<QualifiedName, Vec<ParsedIndex>>::new();
     let mut unvalidated_checks = Vec::new();
 
@@ -84,11 +90,31 @@ pub(crate) fn parse_analysis(
 
         match parser.parse_one_of_keywords(&[
             Keyword::SCHEMA,
+            Keyword::EXTENSION,
             Keyword::TYPE,
             Keyword::TABLE,
             Keyword::INDEX,
             Keyword::UNIQUE,
         ]) {
+            Some(Keyword::EXTENSION) if !extensions.is_empty() => {
+                let declaration = parser.parse_create_extension().map_err(invalid_sql)?;
+                let name = identifier(declaration.name)?;
+                let extension = extensions
+                    .iter()
+                    .find(|extension| extension.name == name)
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!("unknown PostgreSQL extension {name}"))
+                    })?;
+                if !declared_extensions.insert(extension.name) {
+                    return Err(Error::InvalidSchema(format!("duplicate extension {name}")));
+                }
+                let schema = declaration.schema.map(schema_identifier).transpose()?;
+                types.register_extension(
+                    extension,
+                    schema.as_deref().unwrap_or(extension.default_schema),
+                    true,
+                )?;
+            }
             Some(Keyword::SCHEMA) => {
                 optional_if_not_exists(&mut parser);
                 let name = schema_identifier(parser.parse_identifier().map_err(invalid_sql)?)?;

@@ -27,17 +27,20 @@ pub(crate) use adapter::validate_schema;
 #[cfg(all(feature = "postgres", feature = "query-analysis"))]
 pub use adapter::{describe_query, infer_columns, infer_columns_with_options};
 #[cfg(feature = "postgres")]
-pub use adapter::{migrate, migrate_schema, migrate_with_options, plan, plan_schema};
+pub use adapter::{
+    migrate, migrate_schema, migrate_schema_with_policy, migrate_with_options, plan, plan_schema,
+};
 #[cfg(feature = "postgres-exceptions")]
 pub use exceptions::{
     ExceptionAction, ExceptionDisposition, ExceptionMigrationReport, ExceptionMode,
     ExceptionOptions, ExceptionPhase, ExceptionRecord, ExceptionScope, MigrationException,
-    exception_history, migrate_with_exceptions,
+    exception_history, migrate_with_exceptions, migrate_with_exceptions_and_policy,
 };
 #[cfg(feature = "postgres")]
 pub use migration_plan::{
-    DeferredPostgresObject, PostgresImplicitDrop, PostgresMigrationOperation,
-    PostgresMigrationOperationKind, PostgresMigrationPlan,
+    DeferredPostgresObject, PostgresImplicitDrop, PostgresMigrationAction,
+    PostgresMigrationOperation, PostgresMigrationOperationKind, PostgresMigrationPhase,
+    PostgresMigrationPlan, PostgresMigrationTable, PostgresMigrationTarget,
 };
 #[cfg(feature = "postgres-catalog")]
 pub use query_catalog::export_query_catalog;

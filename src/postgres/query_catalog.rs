@@ -18,7 +18,8 @@ use super::{
 const VERSION: u32 = 1;
 
 const RELATIONS: &str = r#"
-    SELECT c.oid, n.nspname::text AS schema, c.relname::text AS name, c.relkind::text AS kind
+    SELECT c.oid, n.nspname::text AS schema, c.relname::text AS name, c.relkind::text AS kind,
+           (c.relkind IN ('r', 'p') AND NOT c.relhasrules) AS direct_mutations
       FROM pg_catalog.pg_class AS c
       JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
      WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p', 'v', 'm')
@@ -33,6 +34,10 @@ const COLUMNS: &str = r#"
                 WHERE d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = base.oid
                   AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
            ) THEN pg_catalog.format_type(base.oid, a.atttypmod) END AS builtin_spelling,
+           CASE WHEN a.atttypmod >= 0 THEN pg_catalog.substr(
+               pg_catalog.format_type(base.oid, a.atttypmod),
+               pg_catalog.length(pg_catalog.format_type(base.oid, NULL)) + 1
+           ) END AS type_modifiers,
            (NOT a.attnotnull OR c.relkind IN ('v', 'm')
                -- A legacy inheritance parent can have children with different nullability.
                OR (c.relkind = 'r' AND EXISTS (
@@ -62,12 +67,17 @@ const COLUMNS: &str = r#"
 
 const TYPES: &str = r#"
     SELECT n.nspname::text AS schema, t.typname::text AS name,
+           e.extname::text AS extension,
            CASE WHEN t.typtype = 'e' THEN ARRAY(
                SELECT e.enumlabel::text FROM pg_catalog.pg_enum AS e
                 WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder
            ) END AS enum_labels
       FROM pg_catalog.pg_type AS t
       JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+      LEFT JOIN pg_catalog.pg_depend AS d ON d.classid = 'pg_catalog.pg_type'::regclass
+          AND d.objid = t.oid AND d.objsubid = 0
+          AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
+      LEFT JOIN pg_catalog.pg_extension AS e ON e.oid = d.refobjid
      WHERE t.oid = ANY($2::oid[]) OR (
            n.nspname = ANY($1::text[]) AND t.typisdefined AND t.typtype <> 'p'
            AND NOT EXISTS (
@@ -133,6 +143,8 @@ struct CatalogType {
     schema: String,
     name: String,
     enum_labels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,8 +153,14 @@ struct CatalogRelation {
     schema: String,
     name: String,
     kind: RelationKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    direct_mutations: bool,
     columns: Vec<CatalogColumn>,
     keys: Vec<CatalogKey>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -181,6 +199,8 @@ enum CatalogTypeRef {
         schema: String,
         name: String,
         array: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modifiers: Option<String>,
     },
 }
 
@@ -254,6 +274,7 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
                 schema: row.try_get("schema")?,
                 name: row.try_get("name")?,
                 kind,
+                direct_mutations: row.try_get("direct_mutations")?,
                 columns: Vec::new(),
                 keys: Vec::new(),
             },
@@ -276,6 +297,9 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
                     schema: row.try_get("type_schema")?,
                     name: row.try_get("type_name")?,
                     array: row.try_get("is_array")?,
+                    modifiers: row
+                        .try_get::<_, Option<String>>("type_modifiers")?
+                        .filter(|modifiers| !modifiers.is_empty()),
                 }
             }
         };
@@ -309,6 +333,7 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
                 schema: row.try_get("schema")?,
                 name: row.try_get("name")?,
                 enum_labels: row.try_get("enum_labels")?,
+                extension: row.try_get("extension")?,
             })
         })
         .collect::<Result<_, ::postgres::Error>>()?;
@@ -331,7 +356,7 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
     Ok(json)
 }
 
-pub(crate) fn import(snapshot: &str) -> Result<model::Schema, Error> {
+pub(crate) fn import(snapshot: &str) -> Result<(model::Schema, BTreeSet<QualifiedName>), Error> {
     let catalog: Catalog =
         serde_json::from_str(snapshot).map_err(|error| invalid(error.to_string()))?;
     if catalog.version != VERSION {
@@ -343,7 +368,13 @@ pub(crate) fn import(snapshot: &str) -> Result<model::Schema, Error> {
     }
     let mut custom_types = CustomTypes::default();
     for ty in catalog.types {
-        if !valid_identifier(&ty.schema) || !valid_identifier(&ty.name) {
+        if !valid_identifier(&ty.schema)
+            || !valid_identifier(&ty.name)
+            || ty
+                .extension
+                .as_deref()
+                .is_some_and(|name| !valid_identifier(name))
+        {
             return Err(invalid(format!(
                 "invalid custom type {:?}.{:?}",
                 ty.schema, ty.name
@@ -353,10 +384,11 @@ pub(crate) fn import(snapshot: &str) -> Result<model::Schema, Error> {
         if custom_types.contains(&name) {
             return Err(invalid(format!("duplicate type {name}")));
         }
-        custom_types.register_catalog_type(&ty.schema, &ty.name, ty.enum_labels)?;
+        custom_types.register_catalog_type(&ty.schema, &ty.name, ty.enum_labels, ty.extension)?;
     }
 
     let mut tables = BTreeMap::new();
+    let mut mutation_targets = BTreeSet::new();
     for relation in catalog.relations {
         if !catalog.namespaces.contains(&relation.schema) || !valid_identifier(&relation.name) {
             return Err(invalid(format!(
@@ -364,7 +396,11 @@ pub(crate) fn import(snapshot: &str) -> Result<model::Schema, Error> {
                 relation.schema, relation.name
             )));
         }
+        let direct_mutations = relation.direct_mutations && !relation.kind.is_view();
         let (name, table) = relation.into_model(&custom_types)?;
+        if direct_mutations {
+            mutation_targets.insert(name.clone());
+        }
         match tables.entry(name) {
             Entry::Vacant(entry) => {
                 entry.insert(table);
@@ -378,11 +414,14 @@ pub(crate) fn import(snapshot: &str) -> Result<model::Schema, Error> {
         }
     }
 
-    Ok(model::Schema {
-        schemas: catalog.namespaces,
-        tables,
-        postgres_types: custom_types,
-    })
+    Ok((
+        model::Schema {
+            schemas: catalog.namespaces,
+            tables,
+            postgres_types: custom_types,
+        },
+        mutation_targets,
+    ))
 }
 
 impl CatalogRelation {
@@ -467,10 +506,20 @@ impl CatalogTypeRef {
                 schema,
                 name,
                 array,
+                modifiers,
             } => {
-                let qualified = canonical_name(&schema, &name);
+                let mut qualified = canonical_name(&schema, &name);
                 if !custom_types.contains(&qualified) {
                     return Err(invalid(format!("unknown custom type {qualified}")));
+                }
+                if let Some(modifiers) = modifiers {
+                    if !modifiers.starts_with('(') || !modifiers.ends_with(')') {
+                        return Err(invalid(format!("invalid type modifiers for {qualified}")));
+                    }
+                    let modified = format!("{qualified}{modifiers}");
+                    qualified = custom_types.logical_column_type(&modified).ok_or_else(|| {
+                        invalid(format!("invalid type modifiers for {qualified}"))
+                    })?;
                 }
                 (qualified, array)
             }

@@ -11,8 +11,9 @@ use super::{
     catalog::ImplicitDrops,
     checks::{self, CheckDiff},
     migration_plan::{
+        PostgresMigrationAction as Action, PostgresMigrationAction::*,
         PostgresMigrationOperation as Operation, PostgresMigrationOperationKind::*,
-        PostgresMigrationPlan as Plan,
+        PostgresMigrationPlan as Plan, PostgresMigrationTarget as Target,
     },
     sql::quote_identifier,
     type_migration::{AddedEnumLabel, TypePlan},
@@ -20,20 +21,41 @@ use super::{
 };
 
 impl Operation {
-    fn ordinary(sql: String) -> Self {
-        Self {
-            sql,
-            kind: Ordinary,
-            implicit_drops: Vec::new(),
-        }
+    fn ordinary(sql: String, action: Action, target: Target) -> Self {
+        Self::with_possible_scan(sql, action, target, false)
     }
 
-    fn with_possible_scan(sql: String, may_scan: bool) -> Self {
+    fn with_possible_scan(sql: String, action: Action, target: Target, may_scan: bool) -> Self {
         let kind = if may_scan { MayScanOrRewrite } else { Ordinary };
         Self {
             sql,
             kind,
+            action,
+            target,
             implicit_drops: Vec::new(),
+        }
+    }
+}
+
+impl Target {
+    fn column(table: &QualifiedName, name: &str) -> Self {
+        Self::Column {
+            table: table.into(),
+            name: name.into(),
+        }
+    }
+
+    fn constraint(table: &QualifiedName, name: Option<&str>) -> Self {
+        Self::Constraint {
+            table: table.into(),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    fn index(table: &QualifiedName, name: &str) -> Self {
+        Self::Index {
+            table: table.into(),
+            name: name.into(),
         }
     }
 }
@@ -78,11 +100,13 @@ pub(super) fn plan(
     }
 
     let operations = &mut plan.operations;
-    operations.extend(
-        desired.schemas.difference(&live.schemas).map(|schema| {
-            Operation::ordinary(format!("CREATE SCHEMA {}", quote_identifier(schema)))
-        }),
-    );
+    operations.extend(desired.schemas.difference(&live.schemas).map(|schema| {
+        Operation::ordinary(
+            format!("CREATE SCHEMA {}", quote_identifier(schema)),
+            Create,
+            Target::Schema(schema.clone()),
+        )
+    }));
     operations.extend(types.operations);
     // Remove foreign keys before any table, referenced key, or column changes.
     for (name, table) in &changes {
@@ -107,6 +131,8 @@ pub(super) fn plan(
         operations.push(Operation {
             sql: format!("DROP TABLE {table_list} RESTRICT"),
             kind: DropsObject,
+            action: Drop,
+            target: Target::Tables(removed_tables.iter().map(|&table| table.into()).collect()),
             implicit_drops: removed_tables
                 .into_iter()
                 .flat_map(|name| implicit_drops.for_table(name))
@@ -150,12 +176,19 @@ pub(super) fn plan(
                 .map(|c| {
                     Operation::with_possible_scan(
                         add_constraint(name, c, None),
+                        Add,
+                        Target::constraint(name, c.name.as_deref()),
                         table.live.is_some(),
                     )
                 }),
         );
         operations.extend(table.added_indexes.iter().map(|index| {
-            Operation::with_possible_scan(create_index(name, index), table.live.is_some())
+            Operation::with_possible_scan(
+                create_index(name, index),
+                Create,
+                Target::index(name, &index.name),
+                table.live.is_some(),
+            )
         }));
         for check in &table.checks.added {
             validate_enum_usage(
@@ -166,6 +199,8 @@ pub(super) fn plan(
             )?;
             operations.push(Operation::with_possible_scan(
                 checks::add_sql(name, check),
+                Add,
+                Target::constraint(name, check.name.as_deref()),
                 table.live.is_some() && check.validated,
             ));
         }
@@ -176,6 +211,8 @@ pub(super) fn plan(
                     name.quoted(),
                     quote_identifier(constraint)
                 ),
+                Validate,
+                Target::constraint(name, Some(constraint)),
                 true,
             )
         }));
@@ -185,6 +222,8 @@ pub(super) fn plan(
             })?;
             operations.push(Operation::with_possible_scan(
                 index.create_sql(name),
+                Create,
+                Target::index(name, &index.name),
                 table.live.is_some(),
             ));
         }
@@ -198,6 +237,8 @@ pub(super) fn plan(
                 .map(|c| {
                     Operation::with_possible_scan(
                         add_constraint(name, c, None),
+                        Add,
+                        Target::constraint(name, c.name.as_deref()),
                         table.live.is_some(),
                     )
                 }),
@@ -206,6 +247,8 @@ pub(super) fn plan(
     for (name, existing, wanted) in rebuild_foreign_keys {
         operations.push(Operation::with_possible_scan(
             add_constraint(name, wanted, existing.name.as_deref()),
+            Add,
+            Target::constraint(name, wanted.name.as_deref().or(existing.name.as_deref())),
             true,
         ));
     }
@@ -429,9 +472,11 @@ impl<'a> TableChanges<'a> {
                 .map(column_definition)
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
-            plan.operations.push(Operation::ordinary(format!(
-                "CREATE TABLE {table} ({definitions})"
-            )));
+            plan.operations.push(Operation::ordinary(
+                format!("CREATE TABLE {table} ({definitions})"),
+                Create,
+                Target::Table(name.into()),
+            ));
             return Ok(());
         };
         for wanted in &self.desired.columns {
@@ -453,6 +498,8 @@ impl<'a> TableChanges<'a> {
                         "ALTER TABLE {table} ADD COLUMN {}",
                         column_definition(wanted)?
                     ),
+                    Add,
+                    Target::column(name, &wanted.name),
                     !wanted.nullable
                         || wanted.default.is_some()
                         || wanted.generation != Generation::None,
@@ -475,7 +522,9 @@ impl<'a> TableChanges<'a> {
                         quote_identifier(&existing.name)
                     ),
                     kind: DropsObject,
-                    implicit_drops: implicit_drops.for_not_null(name, &existing.name),
+                    action: Drop,
+                    target: Target::column(name, &existing.name),
+                    implicit_drops: implicit_drops.for_column(name, &existing.name),
                 });
             } else {
                 plan.skipped_drops.push(SkippedDrop::Column {
@@ -554,21 +603,36 @@ fn alter_column(
         quote_identifier(&wanted.name)
     );
     let type_changed = existing.data_type != wanted.data_type;
+    let target = || Target::column(name, &wanted.name);
     if type_changed && existing.default.is_some() {
-        operations.push(Operation::ordinary(format!("{head} DROP DEFAULT")));
+        operations.push(Operation::ordinary(
+            format!("{head} DROP DEFAULT"),
+            Alter,
+            target(),
+        ));
     }
     if type_changed {
         operations.push(Operation::with_possible_scan(
             format!("{head} TYPE {}", wanted.data_type),
+            Alter,
+            target(),
             true,
         ));
     }
     match &wanted.default {
         Some(default) if type_changed || existing.default != wanted.default => {
-            operations.push(Operation::ordinary(format!("{head} SET DEFAULT {default}")));
+            operations.push(Operation::ordinary(
+                format!("{head} SET DEFAULT {default}"),
+                Alter,
+                target(),
+            ));
         }
         None if !type_changed && existing.default.is_some() => {
-            operations.push(Operation::ordinary(format!("{head} DROP DEFAULT")));
+            operations.push(Operation::ordinary(
+                format!("{head} DROP DEFAULT"),
+                Alter,
+                target(),
+            ));
         }
         _ => {}
     }
@@ -577,11 +641,15 @@ fn alter_column(
             operations.push(Operation {
                 sql: format!("{head} DROP NOT NULL"),
                 kind: DropsObject,
+                action: Alter,
+                target: target(),
                 implicit_drops: implicit_drops.for_not_null(name, &existing.name),
             });
         } else {
             operations.push(Operation::with_possible_scan(
                 format!("{head} SET NOT NULL"),
+                Alter,
+                target(),
                 true,
             ));
         }
@@ -618,6 +686,8 @@ fn drop_named_constraint(
             quote_identifier(name)
         ),
         kind: DropsObject,
+        action: Drop,
+        target: Target::constraint(table, Some(name)),
         implicit_drops: implicit_drops.for_constraint(table, name),
     })
 }
@@ -630,6 +700,8 @@ fn drop_index(table: &QualifiedName, name: &str) -> Operation {
             quote_identifier(name)
         ),
         kind: DropsObject,
+        action: Drop,
+        target: Target::index(table, name),
         implicit_drops: Vec::new(),
     }
 }

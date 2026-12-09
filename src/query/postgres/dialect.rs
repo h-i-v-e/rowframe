@@ -182,6 +182,22 @@ impl QueryDialect for Postgres<'_> {
         super::expression(analyzer, expr, scope, ctes)
     }
 
+    fn expression_nullable(
+        &self,
+        analyzer: &Analyzer<'_, Self>,
+        expr: &Expr,
+        ty: &ExprType,
+        scope: &Scope<'_>,
+        ctes: &Ctes<'_>,
+    ) -> bool {
+        super::ExpressionContext {
+            analyzer,
+            scope,
+            ctes,
+        }
+        .nullable(expr, ty)
+    }
+
     fn common_type(&self, types: &[ExprType]) -> Result<ExprType, QueryTypeError> {
         super::common_type(types)
     }
@@ -258,6 +274,10 @@ impl QueryDialect for Postgres<'_> {
 
     fn infers_parameters(&self) -> bool {
         true
+    }
+
+    fn parameter_hint(&self, _name: &str, hint: &ColumnType) -> Result<ColumnType, QueryTypeError> {
+        Ok(super::types::without_custom_modifiers(hint))
     }
 
     fn rules(&self) -> &'static BindingRules {

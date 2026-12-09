@@ -8,7 +8,9 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
-use crate::{Error, model::QualifiedName};
+#[cfg(all(feature = "postgres", feature = "query-analysis"))]
+use crate::schema::PostgresExternalType;
+use crate::{Error, model::QualifiedName, schema::PostgresExtension};
 
 use super::parser::invalid_sql;
 use super::sql::{valid_identifier, valid_schema};
@@ -20,6 +22,8 @@ pub(crate) struct CustomTypes(BTreeMap<String, RegisteredType>);
 struct RegisteredType {
     name: QualifiedName,
     kind: CustomType,
+    extension: Option<String>,
+    explicit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +49,7 @@ impl CustomTypes {
         schema: &str,
         name: &str,
         labels: Option<Vec<String>>,
+        extension: Option<String>,
     ) -> Result<(), Error> {
         let name = QualifiedName {
             schema: schema.into(),
@@ -57,15 +62,61 @@ impl CustomTypes {
                 CustomType::Enum(labels)
             }
         };
-        self.insert(name, ty)
+        self.insert(name, ty, extension, true)
     }
 
     pub(super) fn from_external(names: &[&str]) -> Result<Self, Error> {
         let mut types = Self::default();
         for name in names {
-            types.insert(parse_declared_name(name)?, CustomType::External)?;
+            types.insert(parse_declared_name(name)?, CustomType::External, None, true)?;
         }
         Ok(types)
+    }
+
+    pub(super) fn register_extension(
+        &mut self,
+        extension: &PostgresExtension<'_>,
+        schema: &str,
+        declared: bool,
+    ) -> Result<(), Error> {
+        if !valid_schema(schema) {
+            return Err(Error::InvalidSchema(format!(
+                "invalid extension schema {schema}"
+            )));
+        }
+        if extension.fixed_schema && schema != extension.default_schema {
+            return Err(Error::InvalidSchema(format!(
+                "extension {} requires schema {}",
+                extension.name, extension.default_schema,
+            )));
+        }
+        self.0.retain(|_, entry| {
+            if entry.extension.as_deref() != Some(extension.name) {
+                return true;
+            }
+            entry.extension = None;
+            entry.explicit
+        });
+        for &name in extension.types {
+            if !valid_identifier(name) {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid extension type name {name}"
+                )));
+            }
+            if !declared && self.0.contains_key(&canonical_name(schema, name)) {
+                continue;
+            }
+            self.insert(
+                QualifiedName {
+                    schema: schema.into(),
+                    name: name.into(),
+                },
+                CustomType::External,
+                Some(extension.name.into()),
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn declare_enum(
@@ -83,20 +134,42 @@ impl CustomTypes {
             .collect::<Result<Vec<_>, _>>()?;
         let name = declaration_name(name)?;
         validate_labels(&name, &labels)?;
-        self.insert(name, CustomType::Enum(labels))
+        self.insert(name, CustomType::Enum(labels), None, true)
     }
 
-    fn insert(&mut self, name: QualifiedName, kind: CustomType) -> Result<(), Error> {
+    fn insert(
+        &mut self,
+        name: QualifiedName,
+        kind: CustomType,
+        extension: Option<String>,
+        explicit: bool,
+    ) -> Result<(), Error> {
         match self.0.entry(canonical_name(&name.schema, &name.name)) {
             Entry::Vacant(entry) => {
-                entry.insert(RegisteredType { name, kind });
+                entry.insert(RegisteredType {
+                    name,
+                    kind,
+                    extension,
+                    explicit,
+                });
                 Ok(())
             }
             Entry::Occupied(mut entry)
                 if matches!(entry.get().kind, CustomType::External)
                     && matches!(kind, CustomType::Enum(_)) =>
             {
-                entry.get_mut().kind = kind;
+                *entry.get_mut() = RegisteredType {
+                    name,
+                    kind,
+                    extension,
+                    explicit,
+                };
+                Ok(())
+            }
+            Entry::Occupied(mut entry) if !explicit && entry.get().extension.is_none() => {
+                if matches!(entry.get().kind, CustomType::External) {
+                    entry.get_mut().extension = extension;
+                }
                 Ok(())
             }
             Entry::Occupied(entry) => Err(Error::InvalidSchema(format!(
@@ -104,6 +177,17 @@ impl CustomTypes {
                 entry.key()
             ))),
         }
+    }
+
+    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    pub(crate) fn externals(&self) -> impl Iterator<Item = PostgresExternalType<'_>> {
+        self.0.iter().filter_map(|(sql_name, entry)| {
+            matches!(entry.kind, CustomType::External).then_some(PostgresExternalType {
+                sql_name,
+                name: &entry.name.name,
+                extension: entry.extension.as_deref(),
+            })
+        })
     }
 
     #[cfg(feature = "postgres")]
@@ -147,19 +231,22 @@ impl CustomTypes {
     }
 
     pub(crate) fn resolve(&self, data_type: &DataType, search_path: &[String]) -> Option<String> {
-        Some(self.resolve_type(data_type, search_path)?.logical_name())
+        self.resolve_type(data_type, search_path)?.spelling(None)
     }
 
     pub(super) fn column_type(&self, data_type: &DataType) -> Option<(String, String)> {
         let resolved = self.resolve_type(data_type, &[])?;
-        Some((resolved.logical_name(), resolved.physical_name()?))
+        Some((
+            resolved.identity(),
+            resolved.spelling(Some(&resolved.registered.name))?,
+        ))
     }
 
     pub(crate) fn logical_column_type(&self, sql: &str) -> Option<String> {
         if self.0.is_empty() {
             return None;
         }
-        Some(self.resolve_type(&parse_type(sql)?, &[])?.logical_name())
+        self.resolve(&parse_type(sql)?, &[])
     }
 
     #[cfg(feature = "postgres")]
@@ -214,7 +301,10 @@ impl CustomTypes {
                 data_type,
                 format: None,
                 ..
-            } if self.resolve(data_type, &[]).as_deref() == Some(target) => {
+            } if self
+                .resolve_type(data_type, &[])
+                .is_some_and(|ty| ty.identity() == target) =>
+            {
                 self.default_value(expr, target)
             }
             Expr::Array(value) if array => {
@@ -269,7 +359,7 @@ impl CustomTypes {
 }
 
 impl ResolvedType<'_> {
-    fn logical_name(&self) -> String {
+    fn identity(&self) -> String {
         if self.array {
             format!("{}[]", self.name)
         } else {
@@ -277,8 +367,8 @@ impl ResolvedType<'_> {
         }
     }
 
-    fn physical_name(&self) -> Option<String> {
-        let mut sql = physical_base_name(&self.registered.name);
+    fn spelling(&self, physical: Option<&QualifiedName>) -> Option<String> {
+        let mut sql = physical.map_or_else(|| self.name.to_owned(), physical_base_name);
         if !self.modifiers.is_empty() {
             sql.push('(');
             for (index, modifier) in self.modifiers.iter().enumerate() {

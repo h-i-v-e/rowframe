@@ -11,7 +11,12 @@ sqlite = ["dep:rusqlite"]
 mariadb = ["dep:mysql"]
 query-analysis = []
 postgres-catalog = ["postgres", "query-analysis", "dep:serde", "dep:serde_json"]
+postgres-catalog-cli = ["postgres-catalog", "dep:tempfile"]
 postgres-exceptions = ["postgres", "dep:sha2"]
+
+[[bin]]
+name = "schema-conform-catalog"
+required-features = ["postgres-catalog-cli"]
 
 [dependencies]
 mysql = { version = "28.0.4", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
@@ -21,4 +26,5 @@ serde = { version = "1", optional = true, features = ["derive"] }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
 sqlparser = "0.64"
+tempfile = { version = "3", optional = true }
 thiserror = "2"

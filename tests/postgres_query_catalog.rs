@@ -52,6 +52,27 @@ fn imported_builtin_only_catalog_is_read_only() {
 }
 
 #[test]
+fn only_catalogs_with_direct_mutation_metadata_prove_returning_bounds() {
+    let current = BUILTIN_ONLY.replace(
+        "\"kind\": \"table\"",
+        "\"kind\": \"table\", \"direct_mutations\": true",
+    );
+    for (snapshot, expected) in [
+        (BUILTIN_ONLY, RowBound::Unknown),
+        (&current, RowBound::AtMostOne),
+    ] {
+        let schema = Schema::from_postgres_catalog(snapshot).unwrap();
+        for sql in [
+            "INSERT INTO thing (id) VALUES ($1) RETURNING id",
+            "DELETE FROM thing WHERE id = $1 RETURNING id",
+        ] {
+            let description = describe_query(&schema, sql, &QueryTypeOptions::default()).unwrap();
+            assert_eq!(description.row_bound, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn rejects_unknown_version_and_keys_referencing_unknown_columns() {
     let future = BUILTIN_ONLY.replace("\"version\": 1", "\"version\": 2");
     assert!(matches!(
@@ -63,6 +84,103 @@ fn rejects_unknown_version_and_keys_referencing_unknown_columns() {
         Schema::from_postgres_catalog(&malformed),
         Err(Error::InvalidSchema(message)) if message.contains("thing_pk")
     ));
+}
+
+#[test]
+fn imports_extension_membership_and_typmods_from_a_catalog() {
+    let snapshot = r#"{
+        "version": 1,
+        "namespaces": ["app"],
+        "types": [{
+            "schema": "Spatial", "name": "geometry", "enum_labels": null, "extension": "postgis"
+        }],
+        "relations": [{
+            "schema": "app", "name": "place", "kind": "table",
+            "columns": [{
+                "name": "point", "nullable": false,
+                "type": {"kind": "custom", "schema": "Spatial", "name": "geometry",
+                         "modifiers": "(Point,4326)", "array": false}
+            }],
+            "keys": []
+        }]
+    }"#;
+    let schema = Schema::from_postgres_catalog(snapshot).unwrap();
+    let external = schema.postgres_external_types().next().unwrap();
+    assert_eq!(external.sql_name, r#""Spatial".geometry"#);
+    assert_eq!(external.extension, Some("postgis"));
+    let described = describe_query(
+        &schema,
+        "INSERT INTO app.place VALUES ($1) RETURNING point",
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        described.parameter_types["$1"],
+        ColumnType::PostgresSpecific(r#""Spatial".geometry"#.into()),
+    );
+    assert_eq!(
+        described.columns[0].column_type,
+        ColumnType::PostgresSpecific(r#""Spatial".geometry(point,4326)"#.into()),
+    );
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_POSTGIS_URL with PostGIS installed"]
+fn exports_postgis_membership_and_typmods_for_offline_analysis() {
+    let url = std::env::var("SCHEMA_CONFORM_TEST_POSTGIS_URL").unwrap();
+    let mut client = Client::connect(&url, NoTls).unwrap();
+    let extension_schema: String = client
+        .query_one(
+            "SELECT pg_catalog.quote_ident(n.nspname)
+               FROM pg_catalog.pg_extension e
+               JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+              WHERE e.extname = 'postgis'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let name = format!("sc_postgis_{}", std::process::id());
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {name};
+             CREATE TABLE {name}.place (
+                 point {extension_schema}.geometry(PointZ, 4326) NOT NULL,
+                 areas {extension_schema}.geography(Polygon, 4326)[]
+             )"
+        ))
+        .unwrap();
+    let snapshot = export_query_catalog(&mut client, &[&name]);
+    client
+        .batch_execute(&format!("DROP TABLE {name}.place; DROP SCHEMA {name}"))
+        .unwrap();
+    let schema = Schema::from_postgres_catalog(&snapshot.unwrap()).unwrap();
+    let geometry =
+        Schema::canonical_postgres_custom_type_name(&format!("{extension_schema}.geometry"))
+            .unwrap();
+    let geography =
+        Schema::canonical_postgres_custom_type_name(&format!("{extension_schema}.geography"))
+            .unwrap();
+    let extension = schema
+        .postgres_external_types()
+        .find(|ty| ty.sql_name == geometry)
+        .unwrap();
+    assert_eq!(extension.extension, Some("postgis"));
+    let described = describe_query(
+        &schema,
+        &format!("SELECT point, areas FROM {name}.place"),
+        &QueryTypeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        described.columns[0].column_type,
+        ColumnType::PostgresSpecific(format!("{geometry}(pointz,4326)")),
+    );
+    assert_eq!(
+        described.columns[1].column_type,
+        ColumnType::Array(Box::new(ColumnType::PostgresSpecific(format!(
+            "{geography}(polygon,4326)"
+        )))),
+    );
 }
 
 #[test]
@@ -152,6 +270,9 @@ fn exports_live_metadata_for_offline_analysis() {
         CREATE TABLE {shared}.child () INHERITS ({app}.parent);
         CREATE TABLE {app}.partitioned (id bigint PRIMARY KEY) PARTITION BY RANGE (id);
         CREATE TABLE {app}.partition_a PARTITION OF {app}.partitioned FOR VALUES FROM (0) TO (20);
+        CREATE TABLE {app}.rewrites (id bigint PRIMARY KEY);
+        CREATE RULE replace_insert AS ON INSERT TO {app}.rewrites DO INSTEAD
+            INSERT INTO {app}.parent VALUES (NEW.id), (NEW.id + 1) RETURNING id;
         "#
     );
     client.batch_execute(&prepare).unwrap();
@@ -238,6 +359,30 @@ fn exports_live_metadata_for_offline_analysis() {
         describe("SELECT id FROM parent WHERE id = $1").row_bound,
         RowBound::Unknown
     );
+    for (sql, expected) in [
+        (
+            "INSERT INTO booking (id) VALUES ($1) RETURNING id",
+            RowBound::AtMostOne,
+        ),
+        (
+            "UPDATE partitioned SET id = $2 WHERE id = $1 RETURNING id",
+            RowBound::AtMostOne,
+        ),
+        (
+            "DELETE FROM parent WHERE id = $1 RETURNING id",
+            RowBound::Unknown,
+        ),
+        (
+            "INSERT INTO booking_view (id) VALUES ($1) RETURNING id",
+            RowBound::Unknown,
+        ),
+        (
+            "INSERT INTO rewrites (id) VALUES ($1) RETURNING id",
+            RowBound::Unknown,
+        ),
+    ] {
+        assert_eq!(describe(sql).row_bound, expected, "{sql}");
+    }
     assert!(describe("SELECT id FROM booking_view").columns[0].nullable);
     assert!(describe("SELECT id FROM booking_mat").columns[0].nullable);
     if version >= 180000 {

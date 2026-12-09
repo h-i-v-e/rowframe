@@ -42,8 +42,8 @@ pub(super) fn id(ty: &ColumnType) -> Option<&'static str> {
             }
         }
         ColumnType::Array(element) => catalog::pg_type(id(element)?)?.array?,
-        ColumnType::PostgresSpecific(name) => {
-            let base = name.split_once('(').map_or(name.as_str(), |(base, _)| base);
+        ColumnType::PostgresSpecific(_) => {
+            let base = ty.postgres_base_type_name()?;
             match base {
                 "character" => "bpchar",
                 "\"char\"" => "char",
@@ -141,7 +141,7 @@ pub(super) fn explicitly_casts(source: &str, target: &str) -> bool {
 }
 
 pub(super) fn can_cast(source: &ColumnType, target: &ColumnType) -> bool {
-    if source == target {
+    if same_type(source, target) {
         return true;
     }
     match (id(source), id(target)) {
@@ -150,6 +150,32 @@ pub(super) fn can_cast(source: &ColumnType, target: &ColumnType) -> bool {
             catalog::pg_type(builtin).is_some_and(|ty| ty.category == b'S')
         }
         (None, None) => false,
+    }
+}
+
+pub(super) fn without_custom_modifiers(ty: &ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::Array(element) => {
+            ColumnType::Array(Box::new(without_custom_modifiers(element)))
+        }
+        ColumnType::PostgresSpecific(_) => ty
+            .postgres_base_type_name()
+            .filter(|name| name.contains('.'))
+            .map_or_else(
+                || ty.clone(),
+                |name| ColumnType::PostgresSpecific(name.to_owned()),
+            ),
+        _ => ty.clone(),
+    }
+}
+
+fn same_type(left: &ColumnType, right: &ColumnType) -> bool {
+    match (left, right) {
+        (ColumnType::Array(left), ColumnType::Array(right)) => same_type(left, right),
+        (ColumnType::PostgresSpecific(_), ColumnType::PostgresSpecific(_)) => {
+            left.postgres_base_type_name() == right.postgres_base_type_name()
+        }
+        _ => left == right,
     }
 }
 
@@ -202,16 +228,22 @@ pub(super) fn common_id<'a>(types: &[Option<&'a str>]) -> Option<&'a str> {
 }
 
 pub(in crate::query) fn common_type(types: &[ExprType]) -> Result<ExprType, QueryTypeError> {
-    if let Some(ExprType::Known(first)) = types.iter().find(|ty| matches!(ty, ExprType::Known(_)))
-        && types.iter().all(|other| match other {
-            ExprType::Known(ty) => ty == first,
-            ExprType::Null | ExprType::UnknownString | ExprType::Parameter(_) => {
-                id(first).is_none()
-            }
-            ExprType::Dynamic => false,
-        })
-    {
-        return Ok(ExprType::Known(first.clone()));
+    if let Some(ExprType::Known(first)) = types.iter().find(|ty| matches!(ty, ExprType::Known(_))) {
+        if types
+            .iter()
+            .all(|other| matches!(other, ExprType::Known(ty) if ty == first))
+        {
+            return Ok(ExprType::Known(first.clone()));
+        }
+        if id(first).is_none()
+            && types.iter().all(|other| match other {
+                ExprType::Known(ty) => same_type(ty, first),
+                ExprType::Null | ExprType::UnknownString | ExprType::Parameter(_) => true,
+                ExprType::Dynamic => false,
+            })
+        {
+            return Ok(ExprType::Known(without_custom_modifiers(first)));
+        }
     }
     let ids = types.iter().map(expr_id).collect::<Result<Vec<_>, _>>()?;
     let candidate = common_id(&ids)
