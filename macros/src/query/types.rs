@@ -16,6 +16,10 @@ use syn::{
 
 use crate::input::TypeMapping;
 
+mod postgis;
+pub(super) use postgis::EXTENSIONS;
+use postgis::{Spatial, SpatialTypes};
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum LegacyType {
     I16,
@@ -93,7 +97,10 @@ impl LegacyType {
     }
 }
 
-pub(super) struct Mappings<'a>(BTreeMap<String, Mapping<'a>>);
+pub(super) struct Mappings<'a> {
+    explicit: BTreeMap<String, Mapping<'a>>,
+    spatial: SpatialTypes,
+}
 
 struct Mapping<'a> {
     rust: &'a Type,
@@ -125,27 +132,43 @@ impl<'a> Mappings<'a> {
                 ));
             }
         }
-        Ok(Self(types))
+        Ok(Self {
+            explicit: types,
+            spatial: SpatialTypes::default(),
+        })
     }
 
     pub(super) fn external(&self) -> Vec<&str> {
-        self.0
+        self.explicit
             .iter()
             .filter_map(|(name, mapping)| mapping.external.then_some(name.as_str()))
             .collect()
     }
 
+    pub(super) fn read_extensions(&mut self, schema: &Schema) {
+        self.spatial = SpatialTypes::from_schema(schema);
+    }
+
+    pub(super) fn needs_text(&self, ty: &ColumnType) -> std::result::Result<bool, TypeError> {
+        if let ColumnType::Array(element) = ty
+            && self.spatial.get(element).is_some_and(Spatial::text_result)
+        {
+            return Err(TypeError::SpatialTextArray);
+        }
+        Ok(self.spatial.get(ty).is_some_and(Spatial::text_result))
+    }
+
     fn get(&self, ty: &ColumnType) -> Option<&'a Type> {
-        if self.0.is_empty() {
+        if self.explicit.is_empty() {
             return None;
         }
         let name = postgres_name(ty);
-        self.0
+        self.explicit
             .get(name.as_ref())
             .or_else(|| {
                 // Query expressions can use PostgreSQL-specific catalog types such as `name`.
                 if matches!(ty, ColumnType::PostgresSpecific(_)) && !name.contains('.') {
-                    self.0.get(&format!("pg_catalog.{name}"))
+                    self.explicit.get(&format!("pg_catalog.{name}"))
                 } else {
                     None
                 }
@@ -156,7 +179,7 @@ impl<'a> Mappings<'a> {
     fn hint(&self, rust: &Type) -> Option<ColumnType> {
         let rust = unwrapped_type(rust);
         let mut matching = self
-            .0
+            .explicit
             .iter()
             .filter(|(_, mapping)| unwrapped_type(mapping.rust) == rust);
         let (name, _) = matching.next()?;
@@ -174,6 +197,7 @@ impl<'a> Mappings<'a> {
 pub(super) enum RustType<'a> {
     Legacy(LegacyType),
     Native(Native),
+    Spatial(Spatial, bool),
     Array(Box<RustType<'a>>),
     Mapped(&'a Type),
 }
@@ -190,6 +214,15 @@ impl<'a> RustType<'a> {
         if let Some(legacy) = LegacyType::from_column(ty, owned) {
             return Ok(Self::Legacy(legacy));
         }
+        if let Some(spatial) = mappings.spatial.get(ty) {
+            if let Some(feature) = spatial.feature() {
+                return Err(TypeError::Feature(feature));
+            }
+            return Ok(Self::Spatial(spatial, owned));
+        }
+        if let ColumnType::Array(element) = ty {
+            return Self::array(element, owned, mappings);
+        }
         Self::codec(ty, mappings)
     }
 
@@ -200,26 +233,41 @@ impl<'a> RustType<'a> {
         if let Some(mapped) = mappings.get(ty) {
             return Ok(Self::Mapped(mapped));
         }
+        if let Some(spatial) = mappings.spatial.get(ty) {
+            if let Some(feature) = spatial.feature() {
+                return Err(TypeError::Feature(feature));
+            }
+            return Ok(Self::Spatial(spatial, false));
+        }
         if matches!(ty, ColumnType::Uuid) {
             return Ok(Self::Legacy(LegacyType::Uuid));
         }
         if let ColumnType::Array(element) = ty {
-            if !cfg!(feature = "postgres-array") {
-                return Err(TypeError::Feature("postgres-array"));
-            }
-            if builtin(element).is_none() && mappings.get(element).is_none() {
-                return Err(TypeError::Unsupported);
-            }
-            let element = Self::output(element, true, mappings)?;
-            return Ok(Self::Array(Box::new(element)));
+            return Self::array(element, false, mappings);
         }
         Native::from_column(ty).map(Self::Native)
+    }
+
+    fn array(
+        element: &ColumnType,
+        owned: bool,
+        mappings: &Mappings<'a>,
+    ) -> std::result::Result<Self, TypeError> {
+        if !cfg!(feature = "postgres-array") {
+            return Err(TypeError::Feature("postgres-array"));
+        }
+        let spatial = mappings.spatial.get(element);
+        if builtin(element).is_none() && mappings.get(element).is_none() && spatial.is_none() {
+            return Err(TypeError::Unsupported);
+        }
+        let element = Self::output(element, owned || spatial.is_none(), mappings)?;
+        Ok(Self::Array(Box::new(element)))
     }
 
     pub(super) fn metadata(&self, source: &ColumnType) -> Option<String> {
         matches!(
             self,
-            Self::Mapped(_) | Self::Array(_) | Self::Native(Native::JsonValue)
+            Self::Mapped(_) | Self::Array(_) | Self::Native(Native::JsonValue) | Self::Spatial(..)
         )
         .then(|| postgres_name(source).into_owned())
     }
@@ -228,6 +276,7 @@ impl<'a> RustType<'a> {
         match self {
             Self::Legacy(ty) => ty.name().into(),
             Self::Native(ty) => ty.name().into(),
+            Self::Spatial(ty, owned) => ty.name(*owned).into(),
             Self::Array(element) => format!("PgArray<Option<{}>>", element.name()),
             Self::Mapped(ty) => ty.to_token_stream().to_string(),
         }
@@ -239,6 +288,7 @@ impl<'a> RustType<'a> {
             Self::Mapped(ty) => mapped_type(ty, &Lifetime::new("'_", Span::mixed_site())).1,
             Self::Array(element) => element.borrows(),
             Self::Native(_) => false,
+            Self::Spatial(ty, owned) => ty.borrows(*owned),
         }
     }
 
@@ -246,12 +296,37 @@ impl<'a> RustType<'a> {
         match self {
             Self::Legacy(ty) => ty.tokens(row),
             Self::Native(ty) => ty.tokens(runtime),
+            Self::Spatial(ty, owned) => ty.tokens(*owned, row, runtime),
             Self::Mapped(ty) => mapped_type(ty, row).0.into_token_stream(),
             Self::Array(element) => {
                 let element = element.tokens(row, runtime);
                 quote!(#runtime::rowframe::postgres::PgArray<::core::option::Option<#element>>)
             }
         }
+    }
+
+    pub(super) fn spatial_parameter(
+        &self,
+        runtime: &TokenStream,
+    ) -> std::result::Result<Option<TokenStream>, TypeError> {
+        let (spatial, array) = match self {
+            Self::Spatial(spatial, _) => (*spatial, false),
+            Self::Array(element) => match element.as_ref() {
+                Self::Spatial(spatial, _) => (*spatial, true),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if !spatial.bindable() || (array && !spatial.binary_parameter()) {
+            return Err(TypeError::Unsupported);
+        }
+        let name = Ident::new(spatial.name(true), Span::mixed_site());
+        let family = quote!(#runtime::__private::spatial::#name);
+        Ok(Some(if array {
+            quote!(#runtime::__private::spatial::Array<#family>)
+        } else {
+            family
+        }))
     }
 }
 
@@ -359,6 +434,7 @@ impl Native {
 pub(super) enum TypeError {
     Unsupported,
     Feature(&'static str),
+    SpatialTextArray,
 }
 
 impl fmt::Display for TypeError {
@@ -370,6 +446,9 @@ impl fmt::Display for TypeError {
             Self::Feature(feature) => write!(
                 f,
                 "enable the rowframe-query `{feature}` feature or add a codec with `types(...)`"
+            ),
+            Self::SpatialTextArray => f.write_str(
+                "this PostGIS array requires text wire format; project the individual elements or cast the array to a supported type",
             ),
         }
     }
@@ -429,7 +508,9 @@ fn postgres_name(ty: &ColumnType) -> Cow<'_, str> {
         ColumnType::PostgresSpecific(name) if name.starts_with("bit varying(") => {
             Cow::Borrowed("bit varying")
         }
-        ColumnType::PostgresSpecific(name) => Cow::Borrowed(name),
+        ColumnType::PostgresSpecific(name) => {
+            Cow::Borrowed(ty.postgres_base_type_name().unwrap_or(name))
+        }
         ColumnType::Array(element) => Cow::Owned(format!("{}[]", postgres_name(element))),
         builtin_type => Cow::Borrowed(builtin(builtin_type).expect("known PostgreSQL type").0),
     }
@@ -520,7 +601,7 @@ pub(super) fn positional_codec_hint(ty: &Type, mappings: &Mappings<'_>) -> Optio
                 .or_else(|| positional_codec_hint(element, mappings))?;
             return Some(ColumnType::Array(Box::new(ty)));
         }
-        _ => return None,
+        name => return mappings.spatial.rust_hint(name),
     };
     ColumnType::parse_postgres_builtin(base)
 }
@@ -665,6 +746,61 @@ mod tests {
             parse_quote!("INTEGER" => RustInt),
         ];
         assert!(Mappings::new(&input).is_err());
+    }
+
+    #[test]
+    fn explicit_external_types_without_extension_membership_keep_their_codecs() {
+        let mapping: TypeMapping = parse_quote!("public.box2d" => MyBox);
+        let mut mappings = Mappings::new([&mapping]).unwrap();
+        let sql = "CREATE TABLE example (bounds public.box2d)";
+        let ty = ColumnType::PostgresSpecific("public.box2d".into());
+
+        let schema =
+            Schema::parse_postgres_for_queries(sql, &mappings.external(), EXTENSIONS).unwrap();
+        mappings.read_extensions(&schema);
+        assert!(matches!(
+            RustType::output(&ty, false, &mappings),
+            Ok(RustType::Mapped(_))
+        ));
+        assert!(matches!(mappings.needs_text(&ty), Ok(false)));
+
+        let sql = format!("CREATE EXTENSION postgis; {sql}");
+        let schema =
+            Schema::parse_postgres_for_queries(&sql, &mappings.external(), EXTENSIONS).unwrap();
+        mappings.read_extensions(&schema);
+        assert!(matches!(
+            RustType::output(&ty, false, &mappings),
+            Ok(RustType::Mapped(_))
+        ));
+        assert!(matches!(mappings.needs_text(&ty), Ok(true)));
+    }
+
+    #[test]
+    fn catalog_types_need_extension_membership_for_automatic_spatial_codecs() {
+        let catalog = r#"{
+            "version": 1, "namespaces": ["public"], "relations": [],
+            "types": [
+                {"schema": "public", "name": "geometry", "enum_labels": null},
+                {"schema": "spatial", "name": "geometry", "enum_labels": null, "extension": "postgis"}
+            ]
+        }"#;
+        let schema = Schema::from_postgres_catalog(catalog).unwrap();
+        let mut mappings = Mappings::new([]).unwrap();
+        mappings.read_extensions(&schema);
+        assert!(
+            mappings
+                .spatial
+                .get(&ColumnType::PostgresSpecific("public.geometry".into()))
+                .is_none()
+        );
+        assert!(
+            mappings
+                .spatial
+                .get(&ColumnType::PostgresSpecific(
+                    "spatial.geometry(point,4326)".into()
+                ))
+                .is_some()
+        );
     }
 
     #[test]

@@ -44,23 +44,33 @@ struct BorrowedItem;
 #[allow(non_snake_case)]
 struct OwnedItem;
 
+struct HiddenText<'row>(&'row str);
+
+impl<'row> rowframe::FromSql<'row> for HiddenText<'row> {
+    fn from_sql(field: rowframe::Field<'row>) -> Result<Self, Error> {
+        rowframe::FromSql::from_sql(field).map(Self)
+    }
+}
+
 #[query_row(
     schema = "tests/fixtures/serde_schema.sql",
     omit_null = only(display_name, selected_payload),
-    rename = all(camelCase, _type => "type", label => "caption"),
+    rename = all(camelCase, _type => "type", label => "caption", private => "caption"),
+    columns(private => HiddenText<'row>),
+    skip(private),
     queries(
         through_id(max_id: i64) = "SELECT id AS item_id, label, note AS display_name,
-            note AS _type, payload, payload AS selected_payload
+            note AS _type, payload, payload AS selected_payload, label AS private
             FROM serde_item WHERE id <= $1 ORDER BY id",
         by_id(id: i64) = "SELECT id AS item_id, label, note AS display_name,
-            note AS _type, payload, payload AS selected_payload FROM serde_item WHERE id = $1",
+            note AS _type, payload, payload AS selected_payload, label AS private FROM serde_item WHERE id = $1",
     ),
     sqlite_queries(
         through_id = "SELECT id AS item_id, label, note AS display_name,
-            note AS _type, payload, payload AS selected_payload
+            note AS _type, payload, payload AS selected_payload, label AS private
             FROM serde_item WHERE id <= ?1 ORDER BY id",
         by_id = "SELECT id AS item_id, label, note AS display_name,
-            note AS _type, payload, payload AS selected_payload FROM serde_item WHERE id = ?1",
+            note AS _type, payload, payload AS selected_payload, label AS private FROM serde_item WHERE id = ?1",
     ),
 )]
 struct SelectiveItem;
@@ -92,6 +102,14 @@ struct OwnedCompactItem;
     ),
 )]
 struct DisplayName;
+
+#[query_row(
+    schema = "tests/fixtures/serde_schema.sql",
+    required(display_name),
+    queries(by_id(id: i64) = "SELECT note AS display_name FROM serde_item WHERE id = $1"),
+    sqlite_queries(by_id = "SELECT note AS display_name FROM serde_item WHERE id = ?1"),
+)]
+struct RequiredDisplayName;
 
 #[test]
 #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
@@ -222,6 +240,7 @@ async fn check_configured_serialization(db: &mut impl QueryExecutor, storage: &R
     );
 
     let found = SelectiveItem::by_id(db, 1).await.unwrap();
+    assert_eq!(found.as_ref().unwrap().project().unwrap().private.0, "Ada");
     assert_eq!(serde_json::to_value(found).unwrap(), ada);
     let missing = SelectiveItem::by_id(db, 0).await.unwrap();
     assert_eq!(serde_json::to_value(missing).unwrap(), Value::Null);
@@ -243,10 +262,20 @@ async fn check_configured_serialization(db: &mut impl QueryExecutor, storage: &R
         let first = DisplayName::first(db).await.unwrap().unwrap();
         assert_eq!(serde_json::to_string(&first).unwrap(), "{}");
     }
-    let last = DisplayName::last(db).await.unwrap().unwrap();
+    {
+        let last = DisplayName::last(db).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(last).unwrap(),
+            json!({"displayName": "Rear deck"})
+        );
+    }
+
+    assert_null_decode_error(RequiredDisplayName::by_id(db, 1).await.unwrap());
+    let last = RequiredDisplayName::by_id(db, 2).await.unwrap().unwrap();
+    assert_eq!(last.project().unwrap().display_name, "Rear deck");
     assert_eq!(
         serde_json::to_value(last).unwrap(),
-        json!({"displayName": "Rear deck"})
+        json!({"display_name": "Rear deck"})
     );
 }
 

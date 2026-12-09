@@ -41,7 +41,7 @@ async fn exercise(db: &mut impl QueryExecutor) {
 
     {
         let inserted = Membership::insert(db, &args).await.unwrap();
-        assert_eq!(inserted.rows().next().unwrap().unwrap().tenant_id, 42);
+        assert_eq!(inserted.unwrap().project().unwrap().tenant_id, 42);
     }
 
     {

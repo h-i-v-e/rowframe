@@ -2,7 +2,8 @@ use std::{array, future::Future};
 
 use rowframe::postgres::{
     self, AsyncPostgresConnection, EncodedParameter, ExecuteResult, ParamType, ParameterBuffer,
-    PooledPostgresConnection, PooledResponse, PostgresTypeOids, Transaction, TransactionConnection,
+    PooledPostgresConnection, PooledResponse, PostgresFormat, PostgresFormats, PostgresTypeOids,
+    Transaction, TransactionConnection,
 };
 #[cfg(feature = "sqlite-async")]
 use rowframe::sqlite::{AsyncSqliteConnection, AsyncSqliteResponse, AsyncSqliteTransaction};
@@ -92,6 +93,23 @@ pub trait QueryExecutor {
         self.execute_with_types(sql, sqlite_sql, params, types)
     }
 
+    /// Execute SQL with analyzer-provided bindings and per-column wire formats.
+    #[doc(hidden)]
+    fn execute_with_formats<'conn, const N: usize>(
+        &'conn mut self,
+        _sql: &'static str,
+        #[cfg(feature = "sqlite")] _sqlite_sql: Option<&'static str>,
+        _params: [&(dyn postgres::ToSql + Sync); N],
+        _types: [SqlParameterType; N],
+        _formats: &'static [PostgresFormat],
+    ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
+        async {
+            Err(Error::Unsupported(
+                "this query's result formats require a PostgreSQL executor",
+            ))
+        }
+    }
+
     /// Execute a statement without a row projection.
     #[doc(hidden)]
     fn execute_command<const N: usize>(
@@ -162,6 +180,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for AsyncPostgresCo
         self.query_cached(sql, &parameter_refs(&params)).await
     }
 
+    async fn execute_with_formats<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        #[cfg(feature = "sqlite")] _sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+        formats: &'static [PostgresFormat],
+    ) -> Result<Self::Response<'conn>, Error> {
+        let types = resolve_types(self, types).await?;
+        let params = resolved_parameters(params, types);
+        self.query_cached_with_formats(
+            sql,
+            &parameter_refs(&params),
+            PostgresFormats::PerColumn(formats),
+        )
+        .await
+    }
+
     async fn execute_command<const N: usize>(
         &mut self,
         sql: &'static str,
@@ -213,6 +249,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> QueryExecutor for PooledPostgresC
         self.query_cached(sql, &parameter_refs(&params))
             .await?
             .take_buffer()
+    }
+
+    async fn execute_with_formats<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        #[cfg(feature = "sqlite")] _sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+        formats: &'static [PostgresFormat],
+    ) -> Result<Self::Response<'conn>, Error> {
+        let types = resolve_types(self, types).await?;
+        let params = resolved_parameters(params, types);
+        self.query_cached_with_formats(
+            sql,
+            &parameter_refs(&params),
+            PostgresFormats::PerColumn(formats),
+        )
+        .await?
+        .take_buffer()
     }
 
     async fn execute_command<const N: usize>(
@@ -272,6 +327,24 @@ impl<C: TransactionConnection + QueryExecutor> QueryExecutor for Transaction<'_,
             sqlite_sql,
             params,
             types,
+        )
+    }
+
+    fn execute_with_formats<'conn, const N: usize>(
+        &'conn mut self,
+        sql: &'static str,
+        #[cfg(feature = "sqlite")] sqlite_sql: Option<&'static str>,
+        params: [&(dyn postgres::ToSql + Sync); N],
+        types: [SqlParameterType; N],
+        formats: &'static [PostgresFormat],
+    ) -> impl Future<Output = Result<Self::Response<'conn>, Error>> + Send {
+        self.connection_mut().execute_with_formats(
+            sql,
+            #[cfg(feature = "sqlite")]
+            sqlite_sql,
+            params,
+            types,
+            formats,
         )
     }
 

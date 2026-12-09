@@ -295,7 +295,7 @@ pub struct AccountId;
 }
 
 fn check_catalog_snapshot(root: &Path, consumer: &Path) {
-    let catalog_path = root.join("db/schema.json");
+    let catalog_path = root.join("db/query-catalog.json");
     let catalog = r#"{
         "version": 1,
         "namespaces": ["public"],
@@ -314,7 +314,7 @@ fn check_catalog_snapshot(root: &Path, consumer: &Path) {
     }"#;
     let source = r#"
 #[rf::query_row(
-    catalog = "db/schema.json",
+    catalog = "db/query-catalog.json",
     queries(
         delete(id: i64) = "DELETE FROM item WHERE id = $1",
         by_id(id: i64) = "SELECT id FROM item WHERE id = $1",
@@ -328,12 +328,34 @@ pub async fn query(db: &mut impl rf::QueryExecutor) -> Result<Option<Item>, rf::
 }
 "#;
     fs::write(&catalog_path, catalog).unwrap();
-    fs::write(consumer, source).unwrap();
-    let valid = check(root, &[]);
+    let schema_path = root.join("db/schema.sql");
+    let previous_schema = fs::read_to_string(&schema_path).unwrap();
+    let conventional = source.replace("    catalog = \"db/query-catalog.json\",\n", "");
+    fs::write(consumer, &conventional).unwrap();
+
+    let without_key = "CREATE TABLE item (id BIGINT NOT NULL);";
+    fs::write(&schema_path, without_key).unwrap();
+    let changed = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&changed.stderr);
     assert!(
-        valid.status.success(),
+        !changed.status.success() && diagnostic.contains("TypedResponse"),
+        "expected the SQL declaration to take precedence over the catalog's key: {diagnostic}"
+    );
+
+    fs::write(&schema_path, "CREATE TABLE item (id BIGINT PRIMARY KEY);").unwrap();
+    let refreshed = check(root, &[]);
+    assert!(
+        refreshed.status.success(),
         "{}",
-        String::from_utf8_lossy(&valid.stderr)
+        String::from_utf8_lossy(&refreshed.stderr)
+    );
+
+    fs::remove_file(&schema_path).unwrap();
+    let conventional_catalog = check(root, &[]);
+    assert!(
+        conventional_catalog.status.success(),
+        "{}",
+        String::from_utf8_lossy(&conventional_catalog.stderr)
     );
 
     fs::write(
@@ -350,7 +372,17 @@ pub async fn query(db: &mut impl rf::QueryExecutor) -> Result<Option<Item>, rf::
         !changed.status.success()
             && diagnostic.contains("mismatched types")
             && diagnostic.contains("TypedResponse"),
-        "expected the edited catalog key to change the return type: {diagnostic}"
+        "expected the edited conventional catalog key to change the return type: {diagnostic}"
+    );
+
+    fs::write(&schema_path, without_key).unwrap();
+    fs::write(&catalog_path, catalog).unwrap();
+    fs::write(consumer, source).unwrap();
+    let explicit = check(root, &[]);
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
     );
 
     fs::write(
@@ -365,6 +397,9 @@ pub async fn query(db: &mut impl rf::QueryExecutor) -> Result<Option<Item>, rf::
             && diagnostic.contains("`catalog` and `schema` are mutually exclusive"),
         "expected an error for two schema inputs: {diagnostic}"
     );
+
+    fs::remove_file(&catalog_path).unwrap();
+    fs::write(&schema_path, previous_schema).unwrap();
 }
 
 fn check_codec_feature(root: &Path, schema: &Path, consumer: &Path) {

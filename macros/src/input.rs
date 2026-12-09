@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fs,
+    path::Path,
+};
 
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -15,6 +19,7 @@ use serde::SerdeOptions;
 
 mod kw {
     syn::custom_keyword!(catalog);
+    syn::custom_keyword!(columns);
     syn::custom_keyword!(concat);
     syn::custom_keyword!(dialect);
     syn::custom_keyword!(file);
@@ -23,7 +28,10 @@ mod kw {
     syn::custom_keyword!(owned);
     syn::custom_keyword!(queries);
     syn::custom_keyword!(rename);
+    syn::custom_keyword!(required);
+    syn::custom_keyword!(scalar);
     syn::custom_keyword!(schema);
+    syn::custom_keyword!(skip);
     syn::custom_keyword!(sqlite_queries);
     syn::custom_keyword!(types);
 }
@@ -31,26 +39,59 @@ mod kw {
 pub(crate) struct QueryRow {
     pub schema: SchemaSource,
     pub owned: bool,
+    pub scalar: bool,
     pub fragments: SqlFragments,
     pub queries: Punctuated<Query, Token![,]>,
     #[cfg(feature = "sqlite")]
     pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
     pub types: Punctuated<TypeMapping, Token![,]>,
+    pub columns: ColumnOptions,
     pub(crate) serde: SerdeOptions,
 }
 
 pub(crate) enum SchemaSource {
+    Conventional { schema: LitStr, catalog: LitStr },
     Sql(LitStr),
     Catalog(LitStr),
 }
 
+pub(crate) enum SchemaInput<'a> {
+    Sql(LoadedSql<'a>),
+    Catalog(LoadedSql<'a>),
+}
+
 impl SchemaSource {
-    pub fn load(&self, root: &Path) -> Result<LoadedSql<'_>> {
+    pub fn load(&self, root: &Path) -> Result<SchemaInput<'_>> {
         match self {
-            Self::Sql(path) => LoadedSql::file(path, root, "SQL"),
-            Self::Catalog(path) => LoadedSql::file(path, root, "PostgreSQL catalog"),
+            Self::Conventional { schema, catalog } => {
+                if file_exists(root, schema)? {
+                    return LoadedSql::file(schema, root, "SQL").map(SchemaInput::Sql);
+                }
+                if file_exists(root, catalog)? {
+                    return LoadedSql::file(catalog, root, "PostgreSQL catalog")
+                        .map(SchemaInput::Catalog);
+                }
+                Err(Error::new(
+                    schema.span(),
+                    "query_row needs db/schema.sql or db/query-catalog.json relative to Cargo.toml; use `schema` or `catalog` to override the location",
+                ))
+            }
+            Self::Sql(path) => LoadedSql::file(path, root, "SQL").map(SchemaInput::Sql),
+            Self::Catalog(path) => {
+                LoadedSql::file(path, root, "PostgreSQL catalog").map(SchemaInput::Catalog)
+            }
         }
     }
+}
+
+fn file_exists(root: &Path, path: &LitStr) -> Result<bool> {
+    let path_on_disk = root.join(path.value());
+    path_on_disk.try_exists().map_err(|error| {
+        Error::new(
+            path.span(),
+            format!("could not check {}: {error}", path_on_disk.display()),
+        )
+    })
 }
 
 impl Parse for QueryRow {
@@ -59,12 +100,16 @@ impl Parse for QueryRow {
         let mut catalog: Option<LitStr> = None;
         let mut dialect = None;
         let mut owned = None;
+        let mut scalar = None;
         let mut fragments = None;
         let mut queries = None;
         let mut sqlite_queries = None;
         let mut omit_null = None;
         let mut rename = None;
+        let mut skip = None;
         let mut types = None;
+        let mut columns = None;
+        let mut required = None;
         while !input.is_empty() {
             let option = input.lookahead1();
             if option.peek(kw::schema) {
@@ -89,6 +134,9 @@ impl Parse for QueryRow {
             } else if option.peek(kw::owned) {
                 let option = input.parse::<kw::owned>()?;
                 set_once(&mut owned, (), option.span, "owned")?;
+            } else if option.peek(kw::scalar) {
+                let option = input.parse::<kw::scalar>()?;
+                set_once(&mut scalar, option.span, option.span, "scalar")?;
             } else if option.peek(kw::omit_null) {
                 let option = input.parse::<kw::omit_null>()?;
                 input.parse::<Token![=]>()?;
@@ -97,6 +145,12 @@ impl Parse for QueryRow {
                 let option = input.parse::<kw::rename>()?;
                 input.parse::<Token![=]>()?;
                 set_once(&mut rename, input.parse()?, option.span, "rename")?;
+            } else if option.peek(kw::skip) {
+                let option = input.parse::<kw::skip>()?;
+                let content;
+                parenthesized!(content in input);
+                let value = parse_fields(&content, "skip", |_| Ok(()))?;
+                set_once(&mut skip, value, option.span, "skip")?;
             } else if option.peek(kw::fragments) {
                 let option = input.parse::<kw::fragments>()?;
                 let content;
@@ -123,6 +177,21 @@ impl Parse for QueryRow {
                 parenthesized!(content in input);
                 let value = content.parse_terminated(TypeMapping::parse, Token![,])?;
                 set_once(&mut types, value, option.span, "types")?;
+            } else if option.peek(kw::columns) {
+                let option = input.parse::<kw::columns>()?;
+                let content;
+                parenthesized!(content in input);
+                let codecs = parse_fields(&content, "columns", |input| {
+                    input.parse::<Token![=>]>()?;
+                    input.parse()
+                })?;
+                set_once(&mut columns, codecs, option.span, "columns")?;
+            } else if option.peek(kw::required) {
+                let option = input.parse::<kw::required>()?;
+                let content;
+                parenthesized!(content in input);
+                let value = parse_fields(&content, "required", |_| Ok(()))?;
+                set_once(&mut required, value, option.span, "required")?;
             } else {
                 return Err(option.error());
             }
@@ -134,6 +203,24 @@ impl Parse for QueryRow {
         let queries = queries
             .filter(|queries| !queries.is_empty())
             .ok_or_else(|| input.error("expected at least one query in `queries(...)`"))?;
+        if let Some(span) = scalar {
+            if columns.is_some()
+                || required.is_some()
+                || omit_null.is_some()
+                || rename.is_some()
+                || skip.is_some()
+            {
+                return Err(Error::new(
+                    span,
+                    "`scalar` cannot be combined with the row options `columns`, `required`, `omit_null`, `rename`, or `skip`",
+                ));
+            }
+        } else if let Some(query) = queries.iter().find(|query| query.scalar_result.is_some()) {
+            return Err(Error::new(
+                query.name.span(),
+                "query result modes require the `scalar` option",
+            ));
+        }
         let schema = match (schema, catalog) {
             (Some(_), Some(catalog)) => {
                 return Err(Error::new(
@@ -142,21 +229,103 @@ impl Parse for QueryRow {
                 ));
             }
             (None, Some(catalog)) => SchemaSource::Catalog(catalog),
-            (schema, None) => SchemaSource::Sql(
-                schema.unwrap_or_else(|| LitStr::new("db/schema.sql", Span::call_site())),
-            ),
+            (Some(schema), None) => SchemaSource::Sql(schema),
+            (None, None) => SchemaSource::Conventional {
+                schema: LitStr::new("db/schema.sql", Span::call_site()),
+                catalog: LitStr::new("db/query-catalog.json", Span::call_site()),
+            },
         };
         Ok(Self {
             schema,
             owned: owned.is_some(),
+            scalar: scalar.is_some(),
             fragments: fragments.unwrap_or_default(),
             queries,
             #[cfg(feature = "sqlite")]
             sqlite_queries: sqlite_queries.unwrap_or_default(),
             types: types.unwrap_or_default(),
-            serde: SerdeOptions { omit_null, rename },
+            columns: ColumnOptions {
+                codecs: columns.unwrap_or_default(),
+                required: required.unwrap_or_default(),
+            },
+            serde: SerdeOptions {
+                omit_null,
+                rename,
+                skip: skip.unwrap_or_default(),
+            },
         })
     }
+}
+
+type FieldOptions<T> = BTreeMap<String, (Span, T)>;
+
+pub(crate) struct ColumnOptions {
+    codecs: FieldOptions<Type>,
+    required: FieldOptions<()>,
+}
+
+impl ColumnOptions {
+    pub(crate) fn codec(&self, column: &str) -> Option<&Type> {
+        self.codecs.get(column).map(|(_, ty)| ty)
+    }
+
+    pub(crate) fn is_required(&self, column: &str) -> bool {
+        self.required.contains_key(column)
+    }
+
+    pub(crate) fn validate<'a>(&self, fields: impl IntoIterator<Item = &'a Ident>) -> Result<()> {
+        if self.codecs.is_empty() && self.required.is_empty() {
+            return Ok(());
+        }
+        let fields = fields
+            .into_iter()
+            .map(|field| field.unraw().to_string())
+            .collect::<BTreeSet<_>>();
+        let has_field = |field: &str| fields.contains(field);
+        validate_fields(&self.codecs, "columns", has_field)?;
+        validate_fields(&self.required, "required", has_field)
+    }
+}
+
+fn parse_fields<T>(
+    input: ParseStream<'_>,
+    option: &str,
+    parse_value: impl Fn(ParseStream<'_>) -> Result<T>,
+) -> Result<FieldOptions<T>> {
+    let mut fields = BTreeMap::new();
+    while !input.is_empty() {
+        let field = input.call(Ident::parse_any)?;
+        let span = field.span();
+        match fields.entry(field.unraw().to_string()) {
+            Entry::Vacant(entry) => entry.insert((span, parse_value(input)?)),
+            Entry::Occupied(entry) => {
+                return Err(Error::new(
+                    span,
+                    format!("duplicate field `{}` in `{option}`", entry.key()),
+                ));
+            }
+        };
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+    }
+    Ok(fields)
+}
+
+fn validate_fields<T>(
+    fields: &FieldOptions<T>,
+    option: &str,
+    has_field: impl Fn(&str) -> bool,
+) -> Result<()> {
+    for (field, (span, _)) in fields {
+        if !has_field(field) {
+            return Err(Error::new(
+                *span,
+                format!("unknown field `{field}` in `{option}`"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct TypeMapping {
@@ -173,7 +342,7 @@ impl Parse for TypeMapping {
     }
 }
 
-fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, option: &str) -> Result<()> {
+pub(crate) fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, option: &str) -> Result<()> {
     if slot.is_some() {
         return Err(Error::new(span, format!("duplicate `{option}` option")));
     }
@@ -184,7 +353,15 @@ fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, option: &str) -> Resu
 pub(crate) struct Query {
     pub name: Ident,
     pub params: Punctuated<Param, Token![,]>,
+    pub scalar_result: Option<ScalarResult>,
     pub sql: Sql,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarResult {
+    Many,
+    One,
+    Optional,
 }
 
 impl Parse for Query {
@@ -197,9 +374,31 @@ impl Parse for Query {
         } else {
             Punctuated::new()
         };
+        let scalar_result = if input.peek(Token![->]) {
+            input.parse::<Token![->]>()?;
+            let mode: Ident = input.parse()?;
+            Some(match mode.to_string().as_str() {
+                "many" => ScalarResult::Many,
+                "one" => ScalarResult::One,
+                "optional" => ScalarResult::Optional,
+                _ => {
+                    return Err(Error::new(
+                        mode.span(),
+                        "expected `many`, `one`, or `optional`",
+                    ));
+                }
+            })
+        } else {
+            None
+        };
         input.parse::<Token![=]>()?;
         let sql = input.parse()?;
-        Ok(Self { name, params, sql })
+        Ok(Self {
+            name,
+            params,
+            scalar_result,
+            sql,
+        })
     }
 }
 

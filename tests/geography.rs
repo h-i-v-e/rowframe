@@ -2,16 +2,19 @@
 
 use std::env;
 
-use rowframe::postgres::{AsyncPostgresConnection, GeographyPoint, PostgresCredentials};
+use rowframe::postgres::{
+    AsyncPostgresConnection, PostgresCredentials,
+    postgis::{Coordinate, Geography, GeographyRef},
+};
 use rowframe_query::query_row;
 use tokio::runtime;
 
 #[query_row(
     catalog = "tests/fixtures/geography_catalog.json",
-    types("public.geography" => GeographyPoint),
+    types("public.geography" => GeographyRef<'row>),
     queries(
         by_slug(slug: &str) = "SELECT location FROM site WHERE slug = $1",
-        patch(slug: &str, is_set: bool, location: Option<GeographyPoint>) =
+        patch(slug: &str, is_set: bool, location: Option<GeographyRef<'_>>) =
             "UPDATE site SET location = CASE WHEN $2 THEN $3 ELSE location END WHERE slug = $1",
     ),
 )]
@@ -62,8 +65,10 @@ fn postgres_catalog_geography_patch() {
                 .await
                 .unwrap();
 
-            let initial = GeographyPoint::new(-36.8485, 174.7633);
-            let replacement = GeographyPoint::new(-41.2866, 174.7756);
+            let initial = Geography::point(Coordinate::xy(174.7633, -36.8485), Some(4326));
+            let replacement = Geography::point(Coordinate::xy(174.7756, -41.2866), Some(4326));
+            let initial = initial.as_ref();
+            let replacement = replacement.as_ref();
             for (is_set, value, expected) in [
                 (false, None, Some(initial)),
                 (true, Some(replacement), Some(replacement)),
@@ -76,14 +81,10 @@ fn postgres_catalog_geography_patch() {
                         .rows_affected(),
                     1
                 );
-                assert_eq!(
-                    SiteLocation::by_slug(&mut db, slug)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .location,
-                    expected
-                );
+                let row = SiteLocation::by_slug(&mut db, slug).await.unwrap().unwrap();
+                let actual = row.project().unwrap().location;
+                let position = |location: GeographyRef<'_>| (location.srid(), location.point());
+                assert_eq!(actual.map(position), expected.map(position));
             }
             let _ = db.query("ROLLBACK", &[]).await.unwrap();
         });

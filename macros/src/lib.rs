@@ -9,10 +9,12 @@ use quote::quote;
 use syn::{DeriveInput, ItemStruct, parse_macro_input};
 
 mod derive;
+mod derive_enum;
 mod derive_named;
 mod input;
 mod named;
 mod query;
+mod rename;
 
 /// Generate a typed record and its query methods from PostgreSQL projections.
 ///
@@ -21,7 +23,12 @@ mod query;
 /// Register a custom PostgreSQL codec with `types("app.state" => State)`. The
 /// mapping applies to projected fields and to named and positional bindings.
 /// Use `State<'row>` for a mapped type that borrows from the result.
-/// Use `catalog = "db/schema.json"` to analyze an imported catalog snapshot.
+/// Use `columns(state => State)` for a codec on one result field, and
+/// `skip(internal_id)` to omit a decoded field from Serde output.
+/// Use `required(timezone)` to decode a field as non-optional and reject SQL NULL.
+/// The macro reads `db/schema.sql` by default and falls back to
+/// `db/query-catalog.json` when the SQL declaration is absent. Use `schema`
+/// or `catalog` to select a different input relative to `Cargo.toml`.
 /// INSERT, UPDATE, and DELETE without
 /// RETURNING generate methods that return PostgreSQL command metadata.
 #[proc_macro_attribute]
@@ -40,6 +47,21 @@ pub fn from_row(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as DeriveInput);
     runtime(item.ident.span())
         .and_then(|runtime| derive::expand(&item, &runtime))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Implement PostgreSQL codecs for a unit enum with UTF-8 labels.
+///
+/// Declare the type with `#[rowframe(name = "app.state")]` or use `"text"`
+/// for a text-backed enum. Labels default to the variant names. Use
+/// `#[rowframe(rename_all = "snake_case")]` for a case convention, and
+/// `#[rowframe(rename = "specific label")]` on a variant to override it.
+#[proc_macro_derive(PgEnum, attributes(rowframe))]
+pub fn pg_enum(item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as DeriveInput);
+    runtime(item.ident.span())
+        .and_then(|runtime| derive_enum::expand(&item, &runtime))
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

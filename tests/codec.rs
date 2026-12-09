@@ -94,7 +94,7 @@ fn postgres_generated_custom_enum_codec() {
         let inserted = Booking::insert(&mut db, expected.id, expected.state)
             .await
             .unwrap();
-        assert_eq!(inserted.rows().next().unwrap().unwrap(), expected);
+        assert_eq!(inserted.unwrap(), expected);
 
         for state in [expected.state, None] {
             let filter = BookingFilter {
@@ -113,7 +113,7 @@ fn postgres_generated_custom_enum_codec() {
 
         let inserted = Booking::insert(&mut db, 42, None).await.unwrap();
         assert_eq!(
-            inserted.rows().next().unwrap().unwrap(),
+            inserted.unwrap(),
             Booking {
                 id: 42,
                 state: None,
@@ -265,7 +265,7 @@ mod sqlite_codecs {
     feature = "postgres-array",
 ))]
 mod builtins {
-    use rowframe::codec::{DateTime, NaiveDate, NaiveTime, Uuid};
+    use rowframe::codec::{DateTime, Decimal, NaiveDate, NaiveTime, Uuid};
     use rowframe::postgres::PgArray;
     use serde_json::json;
 
@@ -277,11 +277,13 @@ mod builtins {
         queries(
             insert(values: &CodecValues) = "INSERT INTO codec_values
                 (id, signed_on, starts_at, local_timestamp, instant, amount,
-                 document, binary_document, numbers)
+                 document, binary_document, numbers, dates, times, local_timestamps, instants, amounts)
                 VALUES (:id, :signed_on, :starts_at, :local_timestamp, :instant,
-                        :amount, :document, :binary_document, :numbers)
+                        :amount, :document, :binary_document, :numbers,
+                        :dates, :times, :local_timestamps, :instants, :amounts)
                 RETURNING id, signed_on, starts_at, local_timestamp, instant, amount,
-                          document, binary_document, numbers",
+                          document, binary_document, numbers, dates, times,
+                          local_timestamps, instants, amounts",
         ),
     )]
     #[derive(Debug, PartialEq, Eq)]
@@ -302,25 +304,60 @@ mod builtins {
 
             let signed_on = NaiveDate::from_ymd_opt(1999, 12, 31).unwrap();
             let starts_at = NaiveTime::from_hms_micro_opt(23, 59, 58, 123_456).unwrap();
-            let expected = CodecValues {
+            let local_timestamp = signed_on.and_time(starts_at);
+            let instant = DateTime::parse_from_rfc3339("1999-12-31T23:59:12.654321-05:00")
+                .unwrap()
+                .to_utc();
+            let amount = Decimal::from_str_exact("-98765432109876543210.12345670").unwrap();
+            let mut expected = CodecValues {
                 id: Uuid::parse_str("6d6aed93-d122-4066-b88a-2ac18a0d97be").unwrap(),
                 signed_on,
-                starts_at,
-                local_timestamp: signed_on.and_time(starts_at),
-                instant: DateTime::parse_from_rfc3339("1999-12-31T23:59:12.654321-05:00")
-                    .unwrap()
-                    .to_utc(),
-                amount: "-98765432109876543210.12345670".parse().unwrap(),
+                starts_at: Some(starts_at),
+                local_timestamp,
+                instant,
+                amount: Some(amount),
                 // JSON accepts this escaped NUL, while JSONB rejects it.
                 document: json!({"label": "line\0break"}),
                 binary_document: json!({"flags": [true, null], "amount": 123}),
                 numbers: PgArray::from(vec![Some(1), None, Some(-3)]),
+                dates: PgArray::from(vec![Some(signed_on), None]),
+                times: PgArray::from(vec![Some(starts_at), None]),
+                local_timestamps: PgArray::from(vec![Some(local_timestamp), None]),
+                instants: PgArray::from(vec![Some(instant), None]),
+                amounts: Some(PgArray::from(vec![Some(amount), None])),
             };
 
+            {
+                let inserted = CodecValues::insert(&mut db, &expected).await.unwrap();
+                let row = inserted.as_ref().unwrap();
+                assert_eq!(row.amount.unwrap().scale(), amount.scale());
+                assert_eq!(row, &expected);
+
+                #[cfg(feature = "serde")]
+                {
+                    let row = serde_json::to_value(inserted).unwrap();
+                    assert_eq!(row["signed_on"], json!("1999-12-31"));
+                    assert_eq!(row["starts_at"], json!("23:59:58.123456"));
+                    assert_eq!(row["local_timestamp"], json!("1999-12-31T23:59:58.123456"));
+                    assert_eq!(row["instant"], json!("2000-01-01T04:59:12.654321Z"));
+                    assert_eq!(row["amount"], json!("-98765432109876543210.12345670"));
+                    for (array, value) in [
+                        ("dates", "signed_on"),
+                        ("times", "starts_at"),
+                        ("local_timestamps", "local_timestamp"),
+                        ("instants", "instant"),
+                        ("amounts", "amount"),
+                    ] {
+                        assert_eq!(row[array], json!([row[value], null]));
+                    }
+                }
+            }
+
+            expected.starts_at = None;
+            expected.amount = None;
+            expected.amounts = None;
             let inserted = CodecValues::insert(&mut db, &expected).await.unwrap();
-            let row = inserted.rows().next().unwrap().unwrap();
-            assert_eq!(row.amount.scale(), expected.amount.scale());
-            assert_eq!(row, expected);
+            assert_eq!(inserted.unwrap(), expected);
         });
     }
 }

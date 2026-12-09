@@ -67,3 +67,61 @@ pub fn bind_portable_codec<Mapped, T: CodecParameter<Mapped> + Parameter>(
 ) -> &dyn Parameter {
     value
 }
+
+#[cfg(feature = "postgres-postgis")]
+pub mod spatial {
+    use rowframe::postgres::postgis;
+
+    use super::ToSql;
+
+    pub trait SpatialParameter<Kind>: ToSql + Sync {}
+
+    impl<Kind, T: SpatialParameter<Kind>> SpatialParameter<Kind> for &T {}
+    impl<Kind, T: SpatialParameter<Kind>> SpatialParameter<Kind> for Option<T> {}
+
+    macro_rules! spatial_parameters {
+        ($($kind:ident => $($value:ty),+;)*) => {
+            $(
+                pub struct $kind;
+                $(impl SpatialParameter<$kind> for $value {})+
+            )*
+        };
+    }
+
+    spatial_parameters! {
+        Geometry => postgis::Geometry, postgis::GeometryRef<'_>;
+        Geography => postgis::Geography, postgis::GeographyRef<'_>;
+        Box2d => postgis::Box2d;
+        Box3d => postgis::Box3d;
+        GeometryDump => postgis::GeometryDump<'_>;
+    }
+    #[cfg(feature = "postgres-postgis-raster")]
+    spatial_parameters! {
+        Raster => postgis::Raster, postgis::RasterRef<'_>;
+        GeomVal => postgis::GeomVal<'_>;
+        AddBandArg => postgis::AddBandArg;
+        RastBandArg => postgis::RastBandArg<'_>;
+        ReclassArg => postgis::ReclassArg;
+        SummaryStats => postgis::SummaryStats;
+        UnionArg => postgis::UnionArg;
+    }
+    #[cfg(feature = "postgres-postgis-topology")]
+    spatial_parameters! {
+        TopoGeometry => postgis::TopoGeometry;
+        TopoElement => postgis::TopoElement;
+        TopoElementArray => postgis::TopoElementArray;
+    }
+
+    #[cfg(feature = "postgres-array")]
+    pub struct Array<Kind>(std::marker::PhantomData<Kind>);
+
+    #[cfg(feature = "postgres-array")]
+    impl<Kind, T: SpatialParameter<Kind>> SpatialParameter<Array<Kind>>
+        for rowframe::postgres::PgArray<T>
+    {
+    }
+
+    pub fn bind<Kind, T: SpatialParameter<Kind>>(value: &T) -> &(dyn ToSql + Sync) {
+        value
+    }
+}

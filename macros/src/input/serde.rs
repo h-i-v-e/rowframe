@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
 use syn::{
@@ -8,16 +8,18 @@ use syn::{
     parse::{Parse, ParseStream},
 };
 
+use super::{FieldOptions, parse_fields, validate_fields};
+use crate::rename::RenameCase;
+
 mod kw {
     syn::custom_keyword!(all);
     syn::custom_keyword!(only);
 }
 
-type FieldOptions<T> = BTreeMap<String, (Span, T)>;
-
 pub(crate) struct SerdeOptions {
     pub(super) omit_null: Option<OmitNull>,
     pub(super) rename: Option<Rename>,
+    pub(super) skip: FieldOptions<()>,
 }
 
 pub(crate) struct SerdeField {
@@ -29,7 +31,7 @@ impl SerdeOptions {
     pub(crate) fn resolve<'a>(
         &self,
         columns: impl IntoIterator<Item = (&'a Ident, &'a str, bool)>,
-    ) -> Result<Vec<SerdeField>> {
+    ) -> Result<Vec<Option<SerdeField>>> {
         let columns = columns
             .into_iter()
             .map(|(field, sql_name, nullable)| {
@@ -40,12 +42,14 @@ impl SerdeOptions {
             .iter()
             .map(|(field, ..)| field.as_str())
             .collect::<BTreeSet<_>>();
+        let has_field = |field: &str| projected.contains(field);
         if let Some(OmitNull::Only(fields)) = &self.omit_null {
-            validate_fields(fields, &projected, "omit_null")?;
+            validate_fields(fields, "omit_null", has_field)?;
         }
         if let Some(rename) = &self.rename {
-            validate_fields(&rename.fields, &projected, "rename")?;
+            validate_fields(&rename.fields, "rename", has_field)?;
         }
+        validate_fields(&self.skip, "skip", has_field)?;
 
         let rename = self.rename.as_ref();
         let case = rename.and_then(|rename| rename.case);
@@ -57,10 +61,13 @@ impl SerdeOptions {
         let fields = columns
             .iter()
             .map(|(field, _, sql_name, nullable)| {
+                if self.skip.contains_key(field) {
+                    return None;
+                }
                 let name = match override_name(field) {
                     Some(name) => name.value(),
                     None => match case {
-                        Some((case, _)) => case.apply(field),
+                        Some((case, _)) => case.field(field),
                         None => (*sql_name).to_owned(),
                     },
                 };
@@ -70,12 +77,13 @@ impl SerdeOptions {
                         Some(OmitNull::Only(fields)) => fields.contains_key(field),
                         None => false,
                     };
-                SerdeField { name, omit_null }
+                Some(SerdeField { name, omit_null })
             })
             .collect::<Vec<_>>();
 
         let mut used_names = BTreeMap::new();
         for ((field, field_span, ..), output) in columns.iter().zip(&fields) {
+            let Some(output) = output else { continue };
             if let Some(previous) = used_names.insert(output.name.as_str(), field.as_str()) {
                 let span = override_name(field)
                     .or_else(|| override_name(previous))
@@ -136,7 +144,7 @@ impl Parse for Rename {
         };
         let content;
         parenthesized!(content in input);
-        let case = all.then(|| RenameCase::parse(&content)).transpose()?;
+        let case = all.then(|| parse_case(&content)).transpose()?;
         if all && !content.is_empty() {
             content.parse::<Token![,]>()?;
         }
@@ -148,114 +156,20 @@ impl Parse for Rename {
     }
 }
 
-fn parse_fields<T>(
-    input: ParseStream<'_>,
-    option: &str,
-    parse_value: impl Fn(ParseStream<'_>) -> Result<T>,
-) -> Result<FieldOptions<T>> {
-    let mut fields = BTreeMap::new();
-    while !input.is_empty() {
-        let field = input.call(Ident::parse_any)?;
-        let span = field.span();
-        match fields.entry(field.unraw().to_string()) {
-            Entry::Vacant(entry) => entry.insert((span, parse_value(input)?)),
-            Entry::Occupied(entry) => {
-                return Err(Error::new(
-                    span,
-                    format!("duplicate field `{}` in `{option}`", entry.key()),
-                ));
-            }
-        };
-        if !input.is_empty() {
-            input.parse::<Token![,]>()?;
-        }
-    }
-    Ok(fields)
-}
-
-fn validate_fields<T>(
-    fields: &FieldOptions<T>,
-    projected: &BTreeSet<&str>,
-    option: &str,
-) -> Result<()> {
-    for (field, (span, _)) in fields {
-        if !projected.contains(field.as_str()) {
-            return Err(Error::new(
-                *span,
-                format!("unknown field `{field}` in `{option}`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum RenameCase {
-    Lower,
-    Upper,
-    Pascal,
-    Camel,
-    Snake,
-    ScreamingSnake,
-    Kebab,
-    ScreamingKebab,
-}
-
-impl RenameCase {
-    fn parse(input: ParseStream<'_>) -> Result<(Self, Span)> {
-        let lookahead = input.lookahead1();
-        let (style, span) = if lookahead.peek(LitStr) {
-            let literal = input.parse::<LitStr>()?;
-            (literal.value(), literal.span())
-        } else if lookahead.peek(Ident) {
-            let ident = input.parse::<Ident>()?;
-            (ident.to_string(), ident.span())
-        } else {
-            return Err(lookahead.error());
-        };
-        let case = match style.as_str() {
-            "lowercase" => Self::Lower,
-            "UPPERCASE" => Self::Upper,
-            "PascalCase" => Self::Pascal,
-            "camelCase" => Self::Camel,
-            "snake_case" => Self::Snake,
-            "SCREAMING_SNAKE_CASE" => Self::ScreamingSnake,
-            "kebab-case" => Self::Kebab,
-            "SCREAMING-KEBAB-CASE" => Self::ScreamingKebab,
-            _ => {
-                return Err(Error::new(
-                    span,
-                    format!("unknown Serde rename style {style:?}"),
-                ));
-            }
-        };
-        Ok((case, span))
-    }
-
-    fn apply(self, field: &str) -> String {
-        // Match Serde's field rules, which assume conventional snake_case Rust identifiers.
-        match self {
-            Self::Lower | Self::Snake => field.to_owned(),
-            Self::Upper | Self::ScreamingSnake => field.to_ascii_uppercase(),
-            Self::Kebab => field.replace('_', "-"),
-            Self::ScreamingKebab => field.to_ascii_uppercase().replace('_', "-"),
-            Self::Pascal | Self::Camel => {
-                let mut name = String::with_capacity(field.len());
-                for word in field.split('_') {
-                    let mut chars = word.chars();
-                    if let Some(first) = chars.next() {
-                        name.push(first.to_ascii_uppercase());
-                        name.push_str(chars.as_str());
-                    }
-                }
-                // A one-byte slice succeeds only when the first character is ASCII.
-                if let (Self::Camel, Some(first)) = (self, name.get_mut(..1)) {
-                    first.make_ascii_lowercase();
-                }
-                name
-            }
-        }
-    }
+fn parse_case(input: ParseStream<'_>) -> Result<(RenameCase, Span)> {
+    let lookahead = input.lookahead1();
+    let (style, span) = if lookahead.peek(LitStr) {
+        let literal = input.parse::<LitStr>()?;
+        (literal.value(), literal.span())
+    } else if lookahead.peek(Ident) {
+        let ident = input.parse::<Ident>()?;
+        (ident.to_string(), ident.span())
+    } else {
+        return Err(lookahead.error());
+    };
+    let case = RenameCase::parse(&style)
+        .ok_or_else(|| Error::new(span, format!("unknown Serde rename style {style:?}")))?;
+    Ok((case, span))
 }
 
 #[cfg(test)]
@@ -280,12 +194,17 @@ mod tests {
             let options = SerdeOptions {
                 omit_null: None,
                 rename: Some(syn::parse_str(&format!("all({style})")).unwrap()),
+                skip: FieldOptions::new(),
             };
             let fields = options
                 .resolve([(&field, "user_id", false), (&unicode, "éclair_name", false)])
                 .unwrap();
-            assert_eq!(fields[0].name, expected, "{style}");
-            assert_eq!(fields[1].name, expected_unicode, "{style}");
+            assert_eq!(fields[0].as_ref().unwrap().name, expected, "{style}");
+            assert_eq!(
+                fields[1].as_ref().unwrap().name,
+                expected_unicode,
+                "{style}"
+            );
         }
     }
 }

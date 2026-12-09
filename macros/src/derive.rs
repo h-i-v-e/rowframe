@@ -69,6 +69,15 @@ impl<'a> Decoder<'a> {
     }
 
     pub(crate) fn field(&self, index: usize, postgres_type: Option<&str>) -> TokenStream {
+        self.field_with_null_check(index, postgres_type, false)
+    }
+
+    pub(crate) fn field_with_null_check(
+        &self,
+        index: usize,
+        postgres_type: Option<&str>,
+        required: bool,
+    ) -> TokenStream {
         let Self {
             fields,
             count,
@@ -79,6 +88,17 @@ impl<'a> Decoder<'a> {
                 expected: #count,
                 actual: #index,
             })??
+        };
+        let field = if required {
+            quote!({
+                let field = #field;
+                if field.is_null() {
+                    return ::core::result::Result::Err(#runtime::rowframe::Error::NullField);
+                }
+                field
+            })
+        } else {
+            field
         };
         match postgres_type {
             Some(ty) => quote!(#runtime::rowframe::FromSql::from_sql_typed(#field, #ty)?),
@@ -92,17 +112,28 @@ impl<'a> Decoder<'a> {
         borrows: bool,
         value: TokenStream,
     ) -> TokenStream {
-        let Self {
-            fields,
-            count,
-            runtime,
-        } = self;
         let row = Lifetime::new("'__rowframe_row", Span::mixed_site());
         let (implementor, output) = if borrows {
             (quote!(#target<'_>), quote!(#target<#row>))
         } else {
             (quote!(#target), quote!(Self))
         };
+
+        self.implementation_with_output(implementor, &row, output, value)
+    }
+
+    pub(crate) fn implementation_with_output(
+        &self,
+        implementor: TokenStream,
+        row: &Lifetime,
+        output: TokenStream,
+        value: TokenStream,
+    ) -> TokenStream {
+        let Self {
+            fields,
+            count,
+            runtime,
+        } = self;
 
         quote! {
         #[automatically_derived]

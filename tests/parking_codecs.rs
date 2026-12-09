@@ -3,51 +3,23 @@
 use std::env;
 
 use rowframe::postgres::{
-    AsyncPostgresConnection, EncodedParameter, ParamType, ParameterBuffer, PgArray,
-    PgArrayDimension, PgInterval, PostgresCredentials, ToSql,
+    AsyncPostgresConnection, PgArray, PgArrayDimension, PgInterval, PostgresCredentials,
 };
-use rowframe::{Error, Field, FromSql};
-use rowframe_query::query_row;
+use rowframe_query::{PgEnum, query_row};
 use tokio::runtime;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PgEnum)]
+#[rowframe(name = "parking_codec_test.role_type", rename_all = "snake_case")]
 enum Role {
     AuthenticatedUser,
-    PlatformAdmin,
-}
-
-impl Role {
-    fn label(self) -> &'static str {
-        match self {
-            Self::AuthenticatedUser => "authenticated_user",
-            Self::PlatformAdmin => "platform_admin",
-        }
-    }
-}
-
-impl<'row> FromSql<'row> for Role {
-    fn from_sql(field: Field<'row>) -> Result<Self, Error> {
-        match <&str>::from_sql(field)? {
-            "authenticated_user" => Ok(Self::AuthenticatedUser),
-            "platform_admin" => Ok(Self::PlatformAdmin),
-            _ => Err(Error::DecodeField { target: "Role" }),
-        }
-    }
-}
-
-impl ToSql for Role {
-    fn encode<'a>(&'a self, _: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
-        Ok(EncodedParameter::binary(
-            ParamType::Infer,
-            Some(self.label().as_bytes()),
-        ))
-    }
+    #[rowframe(rename = "platform_admin")]
+    PlatformAdministrator,
 }
 
 #[cfg(feature = "serde")]
 impl serde::Serialize for Role {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.label())
+        serializer.serialize_str(self.as_sql_label())
     }
 }
 
@@ -80,6 +52,31 @@ struct AccountRoles;
     ),
 )]
 struct ParkingSession;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PgEnum)]
+#[rowframe(name = "text", rename_all = "snake_case")]
+enum TextRole {
+    GuestUser,
+}
+
+#[query_row(
+    schema = "tests/fixtures/parking_codecs_schema.sql",
+    types("text" => TextRole),
+    skip(label),
+    queries(round_trip(label: TextRole) = "SELECT $1::text AS label"),
+)]
+struct TextRoleRow;
+
+#[test]
+fn postgres_enum_labels_use_variant_case_and_explicit_overrides() {
+    assert_eq!(Role::AuthenticatedUser.as_sql_label(), "authenticated_user");
+    assert_eq!(Role::PlatformAdministrator.as_sql_label(), "platform_admin");
+    assert_eq!(
+        Role::from_sql_label("platform_admin"),
+        Some(Role::PlatformAdministrator)
+    );
+    assert_eq!(Role::from_sql_label("missing"), None);
+}
 
 #[test]
 #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
@@ -151,11 +148,11 @@ fn postgres_generated_parking_role_array_and_interval_codecs() {
                             len: 2,
                             lower_bound: -1,
                         }],
-                        vec![Some(Role::PlatformAdmin), None],
+                        vec![Some(Role::PlatformAdministrator), None],
                     )
                     .unwrap(),
                 ),
-                primary_role: Some(Role::PlatformAdmin),
+                primary_role: Some(Role::PlatformAdministrator),
             };
             assert_eq!(
                 AccountRoles::update(&mut db, &update)
@@ -167,6 +164,12 @@ fn postgres_generated_parking_role_array_and_interval_codecs() {
             let stored = AccountRoles::held_by(&mut db, 1).await.unwrap().unwrap();
             assert_eq!(stored.roles, update.roles);
             assert_eq!(stored.primary_role, update.primary_role);
+
+            let text = TextRoleRow::round_trip(&mut db, TextRole::GuestUser)
+                .await
+                .unwrap();
+            let text = text.rows().next().unwrap().unwrap();
+            assert_eq!(text.label, Some(TextRole::GuestUser));
 
             AccountRoles::update(
                 &mut db,

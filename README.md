@@ -87,16 +87,22 @@ text and character types, `bytea`, and UUIDs (as `u128`). Query arguments
 support the primitive codecs understood by `rowframe`, including `Option<T>`.
 Optional features and explicit type mappings extend this list.
 
-Use `schema = "migrations/schema.sql"` to override the default schema path.
-Relative paths resolve against the declaring crate's manifest directory. Cargo
-tracks the schema and query files.
-The checked SQL and schema are read at compile time. The database used for
-execution should match the declared schema.
+Cargo tracks `db/schema.sql` and any referenced SQL query files. A change to
+the schema triggers fresh analysis during compilation. The DDL is sufficient for
+this workflow, including for projects that depend on a published crate.
 
-Alternatively, use `catalog = "db/query-catalog.json"` to check queries
-against a file written by `schema_conform::postgres::export_query_catalog`.
-Generate the file from a PostgreSQL database after applying its migrations.
-Compilation reads the catalog file offline.
+When `db/schema.sql` is absent, the macro reads `db/query-catalog.json` if
+present. A catalog snapshot is useful for metadata supplied by an installed
+database, such as view columns. It can be exported using
+`schema_conform::postgres::export_query_catalog` from Rust. Compilation reads
+the exported file offline.
+
+Use `schema = "migrations/schema.sql"` or `catalog = "snapshots/postgres.json"`
+to select an explicit input. Paths are relative to the declaring crate's
+`Cargo.toml`. With `postgres-postgis`, the macro recognizes core PostGIS
+types. It infers borrowing geometry and geography fields. Use `types(...)`
+to choose a different codec, such as an application type implementing
+`rowframe::FromSql` and `rowframe::postgres::ToSql`.
 
 This example generates `Account<'row>` with `id: i64` and
 `email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
@@ -162,7 +168,25 @@ borrow directly from the response and `Option<T>` handles SQL NULL.
 | `json` | `serde_json::Value` for `json` and `jsonb`, with optional raw JSON mappings |
 | `postgres-array` | `rowframe::postgres::PgArray<T>` for binary arrays of supported built-in and mapped element types |
 | `postgres-interval` | `rowframe::postgres::PgInterval` for binary `INTERVAL` values with independent months, days, and microseconds |
-| `postgres-postgis` | `rowframe::postgres::GeographyPoint` for `geography(Point, 4326)` |
+| `postgres-postgis` | `GeometryRef`, `GeographyRef`, `Box2d`, `Box3d`, and `GeometryDump` |
+| `postgres-postgis-raster` | `RasterRef` and raster companion types |
+| `postgres-postgis-topology` | Topology domains and composite types |
+
+The spatial features are opt-in. With `serde`, generated queries serialize
+borrowed spatial fields directly from the response buffer. A query with a
+text-only spatial result column uses text for that column and binary for
+the remaining fields. Geometry arrays can borrow their elements from the row.
+Arrays of types that require text, including native raster and bounding
+boxes, currently require an explicit SQL conversion.
+
+Use `GeometryRef::shape()` to inspect the concrete shape or a `types(...)`
+mapping such as `types("public.geometry" => PolygonRef<'row>)` to require
+one directly. Installations outside `public` can declare the PostGIS extension
+schema in the DDL or use an exported query catalog. Catalogs exported with
+extension ownership let the macro choose the codec automatically. Older
+snapshots can continue to use explicit type mappings. Select from a view
+included in such a catalog to expose the result types of PostGIS functions
+outside the offline analyzer's built-in SQL signatures.
 
 An inferred array projection uses `PgArray<Option<T>>` because each element
 can be SQL NULL. Bind either `PgArray<T>` or `PgArray<Option<T>>`. Array
@@ -174,7 +198,7 @@ Register an application type in `types(...)` to use it for query inputs and
 outputs. Include its PostgreSQL declaration in the schema when the application
 owns the type. The Rust type implements `FromSql` for reads and `ToSql` for
 bindings. With the `serde` feature, a custom projected field also implements
-`serde::Serialize`.
+`serde::Serialize` unless the projection skips it.
 
 ```ignore
 #[rowframe_query::query_row(
@@ -187,14 +211,39 @@ bindings. With the `serde` feature, a custom projected field also implements
 pub struct Booking;
 ```
 
+Use `columns(booking_state => BookingState)` to select a codec for a single
+result field by its alias. The codec receives the type inferred from SQL, and
+the projection still derives `Option<T>` from SQL nullability. Fields with
+the same PostgreSQL type keep their own codecs unless explicitly selected.
+Use `required(timezone)` to generate a non-optional field even when the
+schema allows NULL. Decoding a NULL value in a required field returns
+`Error::NullField`.
+
+`PgEnum` derives `FromSql` and PostgreSQL `ToSql` for enums with unit variants.
+
+```ignore
+#[derive(rowframe_query::PgEnum)]
+#[rowframe(name = "app.booking_state", rename_all = "snake_case")]
+enum BookingState {
+    PendingReview,
+    #[rowframe(rename = "ready")]
+    Confirmed,
+}
+```
+
+Use `name = "text"` for enums stored as text. Register a native enum in
+`types(...)` for query inputs and array element codecs. Use `as_sql_label`
+and `from_sql_label` to convert values outside a query. Add Serde derives
+and any JSON renaming attributes on the enum where needed.
+
 The macro checks the SQL type against the schema, and Rust checks that the
 argument field uses the mapped codec. The executor resolves a custom PostgreSQL
 type by schema and name and caches its scalar and array OIDs on the physical
 connection. Lookups in an open transaction use its current catalog because
 transaction-local types can disappear on rollback.
 For custom arrays, map the element type, such as `types("public.role_type" => Role)`.
-For a PostGIS point, use `types("public.geography" => GeographyPoint)` with the
-schema where PostGIS is installed. A nullable column projects as `Option<GeographyPoint>`.
+A nullable PostGIS geography column projects as `Option<GeographyRef<'row>>`.
+Use `GeographyRef::point()` to read a point's X and Y coordinates.
 Queries that bind PostgreSQL-specific codecs use a PostgreSQL executor.
 An explicit SQLite override can use a codec whose Rust type also implements
 `rowframe::sqlite::ToSql`, such as `Uuid` with the `uuid` feature. SQLite binds
@@ -286,6 +335,49 @@ let account: Option<OwnedAccount> = OwnedAccount::by_id(&mut conn, 42).await?;
 Zero rows return `None`. If execution yields a second row, the optional
 method returns `rowframe::Error::TooManyRows`, including for SQLite overrides.
 
+## Scalar queries
+
+Use `scalar` for queries that each project one column. The macro infers the
+Rust value and its nullability from each query independently.
+
+```ignore
+#[rowframe_query::query_row(
+    scalar,
+    queries(
+        all_ids = "SELECT id FROM account ORDER BY id",
+        by_id(id: i64) = "SELECT id FROM account WHERE id = $1",
+        latest_id -> one = "SELECT MAX(id) AS latest_id FROM account",
+    ),
+)]
+pub struct AccountIds;
+
+let response = AccountIds::all_ids(&mut conn).await?;
+let ids = response.rows().collect::<Result<Vec<i64>, _>>()?;
+let found: Option<i64> = AccountIds::by_id(&mut conn, 42).await?;
+let latest: Option<i64> = AccountIds::latest_id(&mut conn).await?;
+```
+
+A proven upper bound of one row selects the optional result. Other queries
+return a typed response whose `rows()` iterator decodes values in SQL order.
+`-> many` selects the iterator, `-> optional` checks for zero or one row, and
+`-> one` requires exactly one row. Both single-row modes return `TooManyRows`
+if a second row arrives. The required mode returns `NoRows` if no row arrives.
+
+The outer `Option` for an optional owned result represents row presence. A
+nullable column adds an inner `Option`, so `Some(None)` represents a row with
+SQL NULL. For a borrowed value, a single-row method retains the response in a
+`SingleRow` and `.project()` yields the value. The `owned` flag selects owned
+text and bytes as it does for row queries.
+
+```compile_fail
+#[rowframe_query::query_row(
+    scalar,
+    schema = "tests/fixtures/schema.sql",
+    queries(invalid = "SELECT id, email FROM account"),
+)]
+struct InvalidScalar;
+```
+
 ## JSON and Serde
 
 Enable the `serde` feature on `rowframe-query` and pass the query response
@@ -308,7 +400,7 @@ use SQL output names as object keys by default, including aliases. SQL NULL
 appears as `null` within an object by default. Decode errors become
 serialization errors.
 
-Set `omit_null` and `rename` on the struct to configure every query that
+Set `omit_null`, `rename`, and `skip` on the struct to configure every query that
 returns that projection.
 
 ```ignore
@@ -329,6 +421,9 @@ pub struct Account;
 - `rename = all(camelCase)` applies a case convention to every key.
   `rename = only(_type => "type")` changes selected keys. Explicit mappings
   within `all(...)` take precedence over case conversion.
+- `skip(internal_id)` omits a projected field from the serialized row. Rust
+  callers can access the decoded field even when its type has no `Serialize`
+  implementation.
 - Case conventions use Serde's spellings. Supported styles are `lowercase`,
   `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`,
   `SCREAMING_SNAKE_CASE`, `"kebab-case"`, and `"SCREAMING-KEBAB-CASE"`.
@@ -419,3 +514,10 @@ cargo test --test named_queries postgres_named_struct_parameters -- --ignored
 cargo test --features serde --test serde postgres_serializes -- --ignored
 cargo test --all-features --test codec -- --ignored
 ```
+
+Run the PostGIS integration tests in a disposable Docker instance with
+`tests/run-postgis.sh`. The script uses `postgis/postgis:17-3.6` by default.
+Set `ROWFRAME_QUERY_POSTGIS_IMAGE` to use a different local or remote image
+with PostGIS 3.6, Raster, and Topology available. The script installs the
+extensions in a separate database and exercises a public-schema installation
+in the legacy geography test.
