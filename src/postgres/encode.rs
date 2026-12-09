@@ -1,10 +1,13 @@
 use std::iter::once;
 
-use super::{EncodedParameter, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats};
+use super::{
+    EncodedParameter, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats,
+    PostgresStartupOptions,
+};
 use crate::Error;
 
 const PROTOCOL_VERSION: [u8; 4] = 196_608_u32.to_be_bytes();
-const STARTUP_OPTIONS: &[u8] = b"client_encoding\0UTF8\0\0";
+const STARTUP_ENCODING: &[u8] = b"client_encoding\0UTF8\0";
 const NUL: &[u8] = b"\0";
 const UNNAMED: &[u8] = NUL;
 const PREPARED_NAME: &[u8] = b"rowframe\0";
@@ -12,6 +15,11 @@ const EXECUTE_AND_SYNC: &[u8] = b"E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04";
 const SYNC: &[u8] = b"S\0\0\0\x04";
 #[cfg(feature = "postgres-async")]
 const FLUSH: &[u8] = b"H\0\0\0\x04";
+
+#[cfg(feature = "postgres-deadpool")]
+pub(super) fn sync() -> impl Iterator<Item = Part<'static>> {
+    once(Part::Borrowed(SYNC))
+}
 
 pub(super) enum Part<'a> {
     Inline([u8; 8], usize),
@@ -43,10 +51,19 @@ impl Part<'_> {
 pub(super) fn startup<'a>(
     credentials: PostgresCredentials<'a>,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
+    startup_with_options(credentials, PostgresStartupOptions::default())
+}
+
+pub(super) fn startup_with_options<'a>(
+    credentials: PostgresCredentials<'a>,
+    options: PostgresStartupOptions<'a>,
+) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
     let user = credentials.user.as_bytes();
     let database = credentials.database.as_bytes();
     check_c_string(user)?;
     check_c_string(database)?;
+    let command_options = startup_parameter(b"options\0", options.options)?;
+    let application_name = startup_parameter(b"application_name\0", options.application_name)?;
     let body: [&[u8]; 8] = [
         &PROTOCOL_VERSION,
         b"user\0",
@@ -55,10 +72,28 @@ pub(super) fn startup<'a>(
         b"database\0",
         database,
         NUL,
-        STARTUP_OPTIONS,
+        STARTUP_ENCODING,
     ];
-    let length = message_length(body.iter().map(|bytes| bytes.len()))?;
-    Ok(once(Part::inline(length.to_be_bytes())).chain(body.into_iter().map(Part::Borrowed)))
+    let body = body
+        .into_iter()
+        .chain(command_options.into_iter().flatten())
+        .chain(application_name.into_iter().flatten())
+        .chain(once(NUL));
+    let length = message_length(body.clone().map(<[u8]>::len))?;
+    Ok(once(Part::inline(length.to_be_bytes())).chain(body.map(Part::Borrowed)))
+}
+
+fn startup_parameter<'a>(
+    name: &'static [u8],
+    value: Option<&'a str>,
+) -> Result<Option<[&'a [u8]; 3]>, Error> {
+    value
+        .map(|value| {
+            let bytes = value.as_bytes();
+            check_c_string(bytes)?;
+            Ok([name, bytes, NUL])
+        })
+        .transpose()
 }
 
 pub(super) fn query<'a>(
@@ -383,6 +418,41 @@ mod tests {
             }),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn startup_encodes_optional_settings_and_rejects_nul_bytes() {
+        let credentials = PostgresCredentials {
+            user: "usr",
+            database: "db",
+            password: None,
+        };
+        let options = PostgresStartupOptions {
+            options: Some("-c statement_timeout=5000"),
+            application_name: Some("parking-payment"),
+        };
+        let message = wire_bytes(startup_with_options(credentials, options).unwrap());
+        assert_eq!(message[..4], (message.len() as i32).to_be_bytes());
+        assert_eq!(
+            &message[4..],
+            b"\0\x03\0\0user\0usr\0database\0db\0client_encoding\0UTF8\0options\0-c statement_timeout=5000\0application_name\0parking-payment\0\0"
+        );
+
+        for options in [
+            PostgresStartupOptions {
+                options: Some("-c x=a\0b"),
+                ..options
+            },
+            PostgresStartupOptions {
+                application_name: Some("a\0b"),
+                ..options
+            },
+        ] {
+            assert!(matches!(
+                startup_with_options(credentials, options),
+                Err(Error::InvalidInput(_))
+            ));
+        }
     }
 
     #[test]

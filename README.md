@@ -31,6 +31,31 @@ For a one-off query, use `db.query(sql, params)`. Import `rowframe::postgres::Po
 
 Pass borrowed values as a `&[&dyn ToSql]` using the trait in the connection's module. Both backends implement their traits for signed integers, floats, booleans, strings, bytes, and `Option<T>`. Generic code can take parameters as `&[&C::Parameter<'_>]` for a `C: Connection`. For domain types, implement `sqlite::ToSql` to return a native `sqlite::Value`, and implement `postgres::ToSql` to supply the PostgreSQL type, wire format, and payload.
 
+## Async queries
+
+Asynchronous PostgreSQL connections and transactions provide typed reads
+and updates using SQL and a slice of parameters.
+
+```ignore
+let users = db.query_typed::<User<'_>>(
+    "SELECT id, name FROM users WHERE id > $1 ORDER BY id",
+    &[&after_id],
+).await?;
+for user in users.rows() {
+    println!("{}", user?.name);
+}
+
+let changed = db.execute_count(
+    "UPDATE users SET name = $2 WHERE id = $1",
+    &[&user_id, &name],
+).await?;
+```
+
+Use `query_one` or `query_optional` for checked single-row results and call
+`.project()` to borrow the fields. Use `query_value`, `query_optional_value` or
+`query_values` for owned first-column values. PostgreSQL uses its prepared
+statement cache and positional codecs.
+
 ## Reading fields
 
 The type on the left side of `try_into()` determines how a field is interpreted. Scalar conversions return values. `&str` and `&[u8]` borrow the result buffer. Use `Option<T>` to keep SQL `NULL`, or `field.as_bytes()` to inspect the original wire bytes as an `Option<&[u8]>`.
@@ -69,11 +94,25 @@ binary `INTERVAL` values. With `chrono`, checked conversion to a fixed duration
 treats each day as 24 hours and rejects calendar months. Conversion from a
 Chrono duration requires exact microsecond precision.
 
-`postgres::GeographyPoint` reads and writes PostGIS `geography(Point, 4326)`.
-Pass the geography OID from the active connection when binding directly, or
-give PostgreSQL a type context with a cast or a geography column assignment.
-The codec uses binary EWKB for parameters and accepts binary or hexadecimal
-EWKB results.
+### PostGIS
+
+Enable `postgres-postgis` to use the types in `rowframe::postgres::postgis`.
+`GeometryRef` and `GeographyRef` borrow binary or hexadecimal EWKB from the
+row. The corresponding owned types let you retain a value after releasing
+the response. The codecs retain the coordinate dimensions, SRID, empty
+shapes, and nested geometry. Bounding boxes and geometry dumps have their own
+types. Enable `postgres-postgis-raster` or `postgres-postgis-topology` for
+types from those PostgreSQL extensions.
+
+Bind spatial parameters using a cast, a typed column assignment, or an OID
+resolved on the active connection. Some extension types, including
+`box2d`, `box3d`, and native `raster`, require text result fields. Use
+`query_raw` or `query_cached_with_formats` to select the format for each
+result column.
+
+With `serde`, borrowed spatial values serialize from the row without
+building an owned geometry. Spatial JSON carries the shape, coordinates,
+dimensions, and SRID. The GeoJSON adapter is available for compatible values.
 
 ## Typed rows
 
@@ -214,6 +253,20 @@ loop {
 ```
 
 After a disconnect, create a new listener, resubscribe, and then rescan durable work through a query connection. Subscriptions take effect before `listen` returns. Cancelling a `recv` wait keeps unread frames for the next call. A listener can subscribe to several channels, and `unlisten` and `unlisten_all` remove subscriptions. Notification delivery follows PostgreSQL transaction commit. [PostgreSQL `LISTEN`](https://www.postgresql.org/docs/17/sql-listen.html) · [PostgreSQL `NOTIFY`](https://www.postgresql.org/docs/17/sql-notify.html)
+
+## PostgreSQL connection settings
+
+Enable `postgres-config` to parse a single-endpoint `postgres://` or
+`postgresql://` URL into `PostgresConnectionOptions`. Apply application
+defaults with `from_url` and load any external credentials and trust roots
+before constructing a `PostgresConnectionConfig`. Choose
+`PostgresTransport::Plaintext` for TCP or Unix sockets, or enable
+`postgres-async-tls` and supply `PostgresTransport::Tls` for TLS over TCP.
+`hostaddr` selects the TCP address while the host supplies the TLS identity.
+
+The same config opens pooled query connections with `connect` and dedicated
+listeners with `connect_listener`. Use `connect_subscribed_listener` to
+activate subscriptions before rescanning durable work after a reconnect.
 
 ## Scalar queries
 
@@ -357,6 +410,11 @@ For Aurora, use `PooledPostgresConnection::connect_tls` in the factory with the 
 On checkout, the default `Recycling::Fast` checks the last `ReadyForQuery` status locally. Deadpool replaces connections that are closed or still in an open or failed transaction. Commit or roll back before releasing a checkout to end the transaction promptly. Reuse adds no network round trip, so a remote disconnect can surface on the next query. Session settings, temporary tables, and prepared statements persist across checkouts. Use transaction-local settings when they should expire at commit or rollback.
 
 Set `manager.with_recycling(Recycling::Reset)` to run `DISCARD ALL` on reused connections. That adds one round trip and clears session state, including prepared statements.
+
+Use `Recycling::Verify` for a one-round-trip PostgreSQL Sync check that
+preserves session settings and prepared statements. Set `with_max_lifetime`
+and `with_idle_timeout` to expire connections at checkout. The idle timeout
+uses Deadpool's last checkout timestamp, which includes time spent checked out.
 
 ## Async SQLite
 

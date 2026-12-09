@@ -1,4 +1,5 @@
-use std::ops::{Deref, DerefMut};
+use std::fmt;
+use std::ops::{AsyncFnOnce, Deref, DerefMut};
 
 use super::receive::TransactionCommand;
 use super::transaction_control::{
@@ -33,6 +34,49 @@ pub(super) mod private {
 /// Implemented by the direct and pooled PostgreSQL connections.
 pub trait TransactionConnection: private::Session {}
 
+/// A failure while finishing a PostgreSQL transaction from an operation's result.
+#[derive(Debug)]
+pub enum TransactionFinishError<E> {
+    /// The operation failed and rollback was attempted.
+    Operation {
+        /// The original operation error.
+        error: E,
+        /// The rollback error, if PostgreSQL did not confirm rollback.
+        rollback: Option<Error>,
+    },
+    /// The transaction could not commit and the outcome is known.
+    Commit(Error),
+    /// The commit outcome could not be confirmed. The error retains
+    /// [`PostgresError::CommitOutcomeUnknown`] and its cause.
+    CommitOutcomeUnknown(Error),
+}
+
+impl<E: fmt::Display> fmt::Display for TransactionFinishError<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Operation {
+                error,
+                rollback: Some(rollback),
+            } => write!(out, "{error} (PostgreSQL rollback failed with {rollback})"),
+            Self::Operation {
+                error,
+                rollback: None,
+            } => error.fmt(out),
+            Self::Commit(error) => write!(out, "PostgreSQL commit failed with {error}"),
+            Self::CommitOutcomeUnknown(error) => error.fmt(out),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for TransactionFinishError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Operation { error, .. } => Some(error),
+            Self::Commit(error) | Self::CommitOutcomeUnknown(error) => Some(error),
+        }
+    }
+}
+
 /// An open PostgreSQL transaction that exclusively borrows its connection.
 ///
 /// The guard dereferences to its connection for queries and prepared statements.
@@ -54,6 +98,42 @@ impl<'connection, C: TransactionConnection> Transaction<'connection, C> {
     /// Borrow the connection for a query, command, or prepared statement.
     pub fn connection_mut(&mut self) -> &mut C {
         self.connection
+    }
+
+    /// Commit an `Ok` operation or roll back an `Err` operation.
+    ///
+    /// If the operation fails, the returned error retains both the operation
+    /// error and any rollback error. A successful operation returns its value
+    /// after PostgreSQL confirms the commit.
+    /// Cancelling completion closes a connection with an unfinished exchange.
+    pub async fn finish<T, E>(self, result: Result<T, E>) -> Result<T, TransactionFinishError<E>> {
+        match result {
+            Ok(value) => match self.commit().await {
+                Ok(()) => Ok(value),
+                Err(error @ Error::Postgres(PostgresError::CommitOutcomeUnknown(_))) => {
+                    Err(TransactionFinishError::CommitOutcomeUnknown(error))
+                }
+                Err(error) => Err(TransactionFinishError::Commit(error)),
+            },
+            Err(error) => Err(TransactionFinishError::Operation {
+                error,
+                rollback: self.rollback().await.err(),
+            }),
+        }
+    }
+
+    /// Run an async operation that borrows this guard, then [`finish`](Self::finish).
+    ///
+    /// An `async fn` can be passed as the operation when a `Send` future is
+    /// needed and the connection borrows its receive buffer.
+    ///
+    /// Dropping this future closes the connection if its transaction is still open.
+    pub async fn run<T, E>(
+        mut self,
+        operation: impl AsyncFnOnce(&mut Transaction<'_, C>) -> Result<T, E>,
+    ) -> Result<T, TransactionFinishError<E>> {
+        let result = operation(&mut self).await;
+        self.finish(result).await
     }
 
     /// Commit the transaction and leave the connection ready for reuse.

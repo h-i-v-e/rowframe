@@ -1,7 +1,7 @@
 use std::{iter::FusedIterator, mem};
 
 use crate::field::FieldFormats;
-use crate::{Error, Field};
+use crate::{Error, Field, FromSql};
 
 /// A query response that borrows its result bytes.
 #[derive(Debug)]
@@ -85,19 +85,23 @@ impl<'a> Row<'a> {
     }
 
     pub(crate) fn scalar_field(&self) -> Result<Field<'a>, Error> {
-        if self.field_count != 1 {
-            return Err(Error::ColumnCount {
-                expected: 1,
-                actual: self.field_count,
-            });
-        }
-
+        self.require_field_count(1)?;
         let mut payload = self.payload;
         let value = take_field(&mut payload)?;
         if !payload.is_empty() {
             return Err(Error::Protocol("trailing DataRow bytes"));
         }
         Ok(Field::new(value, self.formats.format(0)))
+    }
+
+    pub(crate) fn require_field_count(&self, expected: usize) -> Result<(), Error> {
+        if self.field_count != expected {
+            return Err(Error::ColumnCount {
+                expected,
+                actual: self.field_count,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -107,6 +111,19 @@ pub struct Fields<'a> {
     formats: FieldFormats<'a>,
     field_count: usize,
     column: usize,
+}
+
+impl<'a> Fields<'a> {
+    /// Decode the next field in column order, borrowing its bytes when the target allows.
+    ///
+    /// Returns an error if the row has no remaining field, the framing is invalid,
+    /// or the field cannot be decoded as `T`.
+    pub fn decode_next<T: FromSql<'a>>(&mut self) -> Result<T, Error> {
+        T::from_sql(
+            self.next()
+                .ok_or(Error::Protocol("missing query column"))??,
+        )
+    }
 }
 
 impl<'a> Iterator for Fields<'a> {
@@ -198,6 +215,22 @@ mod tests {
         let mut fields = rows.next().unwrap().fields();
         assert!(matches!(fields.next(), Some(Err(Error::Protocol(_)))));
         assert!(fields.next().is_none());
+    }
+
+    #[test]
+    fn decode_next_keeps_borrowed_fields_and_reports_errors() {
+        let bytes = b"D\0\0\0\x11\0\x02\0\0\0\x03Ada\xff\xff\xff\xff";
+        let response = Response::new(bytes, FieldFormat::Text.into());
+        let mut fields = response.rows().next().unwrap().fields();
+
+        let name = fields.decode_next::<&str>().unwrap();
+        assert_eq!(fields.decode_next::<Option<i32>>().unwrap(), None);
+        assert!(matches!(
+            fields.decode_next::<i32>(),
+            Err(Error::Protocol(_))
+        ));
+        assert_eq!(name, "Ada");
+        assert_eq!(name.as_ptr(), bytes[11..].as_ptr());
     }
 
     #[test]

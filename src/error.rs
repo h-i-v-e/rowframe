@@ -33,6 +33,17 @@ pub enum Error {
     Sqlite(crate::sqlite::SqliteError),
 }
 
+#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+impl Error {
+    /// Borrow the PostgreSQL error when this error came from that backend.
+    pub fn as_postgres(&self) -> Option<&crate::postgres::PostgresError> {
+        match self {
+            Self::Postgres(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

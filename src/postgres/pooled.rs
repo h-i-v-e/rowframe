@@ -22,7 +22,8 @@ use super::tls::PostgresTlsConfig;
 use super::transaction::private::Session;
 use super::transaction_control::BEGIN_COMMAND_LEN;
 use super::{
-    BufferPool, ExecuteResult, PooledResponse, PostgresCredentials, PostgresFormat, PostgresFormats,
+    BufferPool, ExecuteResult, PooledResponse, PostgresCredentials, PostgresFormat,
+    PostgresFormats, PostgresStartupOptions,
 };
 use super::{ParamType, ToSql};
 use super::{Transaction, TransactionConnection, TransactionOptions};
@@ -56,9 +57,31 @@ impl PooledPostgresConnection<TcpStream> {
         credentials: PostgresCredentials<'_>,
         buffers: BufferPool,
     ) -> Result<Self, Error> {
+        Self::connect_tcp_with_options(
+            addr,
+            credentials,
+            PostgresStartupOptions::default(),
+            buffers,
+        )
+        .await
+    }
+
+    /// Connect over plain TCP with optional PostgreSQL startup settings.
+    pub async fn connect_tcp_with_options(
+        addr: impl ToSocketAddrs,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        buffers: BufferPool,
+    ) -> Result<Self, Error> {
         let cache = buffers.for_connection();
         let mut lease = cache.allocate()?;
-        let db = AsyncPostgresConnection::connect_tcp(addr, credentials, &mut lease.buffer).await?;
+        let db = AsyncPostgresConnection::connect_tcp_with_options(
+            addr,
+            credentials,
+            options,
+            &mut lease.buffer,
+        )
+        .await?;
         Ok(Self::from_connected(db.database, cache, lease))
     }
 }
@@ -71,10 +94,31 @@ impl PooledPostgresConnection<UnixStream> {
         credentials: PostgresCredentials<'_>,
         buffers: BufferPool,
     ) -> Result<Self, Error> {
+        Self::connect_unix_with_options(
+            path,
+            credentials,
+            PostgresStartupOptions::default(),
+            buffers,
+        )
+        .await
+    }
+
+    /// Connect over a Unix-domain socket with optional PostgreSQL startup settings.
+    pub async fn connect_unix_with_options(
+        path: impl AsRef<Path>,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        buffers: BufferPool,
+    ) -> Result<Self, Error> {
         let cache = buffers.for_connection();
         let mut lease = cache.allocate()?;
-        let db =
-            AsyncPostgresConnection::connect_unix(path, credentials, &mut lease.buffer).await?;
+        let db = AsyncPostgresConnection::connect_unix_with_options(
+            path,
+            credentials,
+            options,
+            &mut lease.buffer,
+        )
+        .await?;
         Ok(Self::from_connected(db.database, cache, lease))
     }
 }
@@ -89,17 +133,57 @@ impl PooledPostgresConnection<TlsStream<TcpStream>> {
         tls_config: &PostgresTlsConfig,
         buffers: BufferPool,
     ) -> Result<Self, Error> {
-        let cache = buffers.for_connection();
-        let mut lease = cache.allocate()?;
-        let db = AsyncPostgresConnection::connect_tls(
+        Self::connect_tls_with_options(
             addr,
             server_name,
             credentials,
+            PostgresStartupOptions::default(),
+            tls_config,
+            buffers,
+        )
+        .await
+    }
+
+    /// Connect over verified TLS with optional PostgreSQL startup settings.
+    pub async fn connect_tls_with_options(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        tls_config: &PostgresTlsConfig,
+        buffers: BufferPool,
+    ) -> Result<Self, Error> {
+        let cache = buffers.for_connection();
+        let mut lease = cache.allocate()?;
+        let db = AsyncPostgresConnection::connect_tls_with_options(
+            addr,
+            server_name,
+            credentials,
+            options,
             tls_config,
             &mut lease.buffer,
         )
         .await?;
         Ok(Self::from_connected(db.database, cache, lease))
+    }
+}
+
+impl<S> PooledPostgresConnection<S> {
+    /// Wrap the connected stream while retaining session state and result buffers.
+    ///
+    /// The wrapper must continue reading and writing the same PostgreSQL session.
+    /// A closed connection stays closed and does not call `map`.
+    pub fn map_stream<T>(self, map: impl FnOnce(S) -> T) -> PooledPostgresConnection<T> {
+        let Self {
+            database,
+            receive,
+            parameter_buffer,
+        } = self;
+        PooledPostgresConnection {
+            database: database.map_stream(map),
+            receive,
+            parameter_buffer,
+        }
     }
 }
 
@@ -140,7 +224,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session for PooledPostgresConnect
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
-    fn from_connected(
+    pub(super) fn from_connected(
         database: Database<S>,
         cache: ConnectionBufferCache,
         lease: BufferLease,
@@ -165,6 +249,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
     /// Returns `None` if the local connection is closed.
     pub fn transaction_status(&self) -> Option<PostgresTransactionStatus> {
         self.database.status()
+    }
+
+    #[cfg(feature = "postgres-deadpool")]
+    pub(super) async fn verify_connection(&mut self) -> Result<(), Error> {
+        self.receive
+            .exchange(
+                &mut self.database,
+                Phase::Ready,
+                ResultMode::Discard,
+                encode::sync(),
+            )
+            .await?;
+        Ok(())
     }
 
     #[cfg(feature = "postgres-deadpool")]
@@ -287,8 +384,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         sql: &'static str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<PooledResponseRef<'_, 'static>, Error> {
-        let output = self.run_cached(sql, params, ResultMode::Rows(None)).await?;
+        let output = self
+            .run_cached(
+                sql,
+                params,
+                PostgresFormat::Binary.into(),
+                ResultMode::Rows(None),
+            )
+            .await?;
         Ok(self.response(output.rows, PostgresFormat::Binary.into()))
+    }
+
+    /// Execute cached SQL with a wire format for each result column.
+    /// Some extension types, including PostGIS bounding boxes, need text format.
+    pub async fn query_cached_with_formats<'conn, 'schema>(
+        &'conn mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'schema>,
+    ) -> Result<PooledResponseRef<'conn, 'schema>, Error> {
+        let output = self
+            .run_cached(
+                sql,
+                params,
+                formats,
+                ResultMode::Rows(formats.expected_count()),
+            )
+            .await?;
+        Ok(self.response(output.rows, formats))
     }
 
     /// Execute static SQL through the prepared statement cache and return the affected row count.
@@ -297,15 +420,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         sql: &'static str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<ExecuteResult, Error> {
-        self.run_cached(sql, params, ResultMode::Command)
-            .await?
-            .command()
+        self.run_cached(
+            sql,
+            params,
+            PostgresFormat::Binary.into(),
+            ResultMode::Command,
+        )
+        .await?
+        .command()
     }
+
+    super::typed_query::typed_queries!(PooledResponse<'static>, take_buffer);
 
     async fn run_cached(
         &mut self,
         sql: &'static str,
         params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'_>,
         mode: ResultMode,
     ) -> Result<ExchangeOutput, Error> {
         let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
@@ -318,6 +449,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
             sql,
             params.as_slice(),
             &self.parameter_buffer,
+            formats,
             database.transaction_status,
         )?;
         let output = self
@@ -966,6 +1098,7 @@ mod tests {
             assert!(database.receive.lease.is_none());
             assert_eq!(database.receive.read_ahead, &NOTICE[..2]);
 
+            let mut database = database.map_stream(Box::new);
             let second = database
                 .query_raw("SELECT 22", &[], format)
                 .await
@@ -1066,6 +1199,134 @@ mod tests {
             );
             database.begin().await.unwrap().rollback().await.unwrap();
             assert!(!database.is_closed());
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn scoped_transaction_returns_the_value_and_rolls_back_operation_errors() {
+        use crate::postgres::TransactionFinishError;
+
+        fn require_send(_: &impl Send) {}
+
+        runtime().block_on(async {
+            let (client, mut server) = duplex(1024);
+            let mut database = connection(client, BufferPool::new(1, 256));
+            let server = tokio::spawn(async move {
+                control_reply(&mut server, "BEGIN", BEGUN).await;
+                control_reply(
+                    &mut server,
+                    "UPDATE example SET value = 1",
+                    b"C\0\0\0\rUPDATE 1\0Z\0\0\0\x05T",
+                )
+                .await;
+                control_reply(&mut server, "COMMIT", b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I").await;
+                control_reply(&mut server, "BEGIN", BEGUN).await;
+                control_reply(&mut server, "ROLLBACK", ROLLED_BACK).await;
+                control_reply(&mut server, "BEGIN", BEGUN).await;
+                expect_control(&mut server, "ROLLBACK").await;
+            });
+
+            let scope = database.begin().await.unwrap().run(async |tx| {
+                tx.execute("UPDATE example SET value = 1", &[])
+                    .await
+                    .map(|result| result.rows_affected())
+            });
+            require_send(&scope);
+            let changed = scope.await.unwrap();
+            assert_eq!(changed, 1);
+
+            let error = database
+                .begin()
+                .await
+                .unwrap()
+                .finish(Err::<(), _>("rejected"))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                TransactionFinishError::Operation {
+                    error: "rejected",
+                    rollback: None
+                }
+            ));
+            assert_eq!(
+                database.transaction_status(),
+                Some(PostgresTransactionStatus::Idle)
+            );
+
+            let error = database
+                .begin()
+                .await
+                .unwrap()
+                .finish(Err::<(), _>("rejected again"))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                TransactionFinishError::Operation {
+                    error: "rejected again",
+                    rollback: Some(Error::Io(_))
+                }
+            ));
+            assert!(database.is_closed());
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn finish_distinguishes_commit_rejection_from_unknown_outcome() {
+        use crate::postgres::{PostgresError, TransactionFinishError};
+
+        runtime().block_on(async {
+            let (client, mut server) = duplex(1024);
+            let mut database = connection(client, BufferPool::new(1, 256));
+            let server = tokio::spawn(async move {
+                control_reply(&mut server, "BEGIN", BEGUN).await;
+                control_reply(
+                    &mut server,
+                    "COMMIT",
+                    b"E\0\0\0\x0cC23503\0\0Z\0\0\0\x05I",
+                )
+                .await;
+                control_reply(&mut server, "BEGIN", BEGUN).await;
+                expect_control(&mut server, "COMMIT").await;
+            });
+
+            let error = database.begin().await.unwrap().finish(Ok::<_, ()>(2)).await.unwrap_err();
+            assert!(matches!(error, TransactionFinishError::Commit(Error::Postgres(error)) if error.sqlstate() == Some("23503")));
+            assert_eq!(database.transaction_status(), Some(PostgresTransactionStatus::Idle));
+
+            let error = database.begin().await.unwrap().finish(Ok::<_, ()>(3)).await.unwrap_err();
+            assert!(matches!(error, TransactionFinishError::CommitOutcomeUnknown(Error::Postgres(PostgresError::CommitOutcomeUnknown(cause))) if matches!(*cause, Error::Io(_))));
+            assert!(database.is_closed());
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelling_scoped_transaction_closes_the_socket() {
+        runtime().block_on(async {
+            let (client, mut server) = duplex(1024);
+            let mut database = connection(client, BufferPool::new(1, 256));
+            let server = tokio::spawn(async move {
+                control_reply(&mut server, "BEGIN", BEGUN).await;
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            });
+
+            {
+                let transaction = database.begin().await.unwrap();
+                let mut scope = std::pin::pin!(
+                    transaction
+                        .run(async |_| { std::future::pending::<Result<(), Error>>().await })
+                );
+                poll_fn(|context| {
+                    assert!(scope.as_mut().poll(context).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            assert!(database.is_closed());
             server.await.unwrap();
         });
     }
@@ -1216,5 +1477,100 @@ mod tests {
                 })
                 .await;
             });
+    }
+
+    #[cfg(feature = "postgres-deadpool")]
+    #[test]
+    fn deadpool_verify_preserves_prepared_state_and_replaces_a_disconnected_peer() {
+        use std::collections::VecDeque;
+        use std::future::ready;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use ::deadpool::managed::{Object, Pool};
+
+        use crate::postgres::deadpool::{PostgresManager, Recycling};
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (client, mut server) = duplex(1024);
+                let (replacement, _replacement_peer) = duplex(1024);
+                let buffers = BufferPool::new(1, 256);
+                let mut first = connection(client, buffers.clone());
+                first.database.has_prepared = true;
+                let connections =
+                    Mutex::new(VecDeque::from([first, connection(replacement, buffers)]));
+                let manager = PostgresManager::new(move || {
+                    ready(
+                        connections
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .ok_or(Error::Protocol("test factory has no more connections")),
+                    )
+                })
+                .with_recycling(Recycling::Verify);
+                let pool = Pool::builder(manager).max_size(1).build().unwrap();
+                let id = Object::id(&pool.get().await.unwrap());
+
+                let peer = tokio::spawn(async move {
+                    assert_eq!(read_request(&mut server, b'S', &mut []).await, b"");
+                    server.write_all(READY).await.unwrap();
+                });
+                {
+                    let reused = tokio::time::timeout(Duration::from_secs(1), pool.get())
+                        .await
+                        .expect("verification did not complete")
+                        .unwrap();
+                    assert_eq!(Object::id(&reused), id);
+                    assert!(reused.database.has_prepared);
+                }
+                peer.await.unwrap();
+
+                let replacement = pool.get().await.unwrap();
+                assert_ne!(Object::id(&replacement), id);
+            });
+    }
+
+    #[cfg(feature = "postgres-deadpool")]
+    #[test]
+    fn deadpool_expires_old_connections_at_checkout() {
+        use std::future::ready;
+        use std::time::{Duration, Instant};
+
+        use ::deadpool::managed::{Manager, Metrics};
+
+        use crate::postgres::deadpool::PostgresManager;
+
+        runtime().block_on(async {
+            let (client, _server) = duplex(1024);
+            let mut connection = connection(client, BufferPool::new(1, 256));
+            let long = Duration::from_secs(30);
+            let short = Duration::from_secs(5);
+            let now = Instant::now();
+            let manager = PostgresManager::new(|| {
+                ready(Err::<PooledPostgresConnection<DuplexStream>, _>(
+                    Error::Protocol("test uses an existing connection"),
+                ))
+            })
+            .with_max_lifetime(long)
+            .with_idle_timeout(short);
+            let mut metrics = Metrics {
+                created: now - long,
+                recycled: Some(now),
+                ..Metrics::default()
+            };
+            assert!(manager.recycle(&mut connection, &metrics).await.is_err());
+
+            metrics.created = now - short;
+            metrics.recycled = None;
+            assert!(manager.recycle(&mut connection, &metrics).await.is_err());
+
+            metrics.recycled = Some(now);
+            assert!(manager.recycle(&mut connection, &metrics).await.is_ok());
+        });
     }
 }

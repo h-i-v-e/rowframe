@@ -338,6 +338,17 @@ pub trait ToSql {
     {
         ParamType::Infer
     }
+
+    /// The wire format to use when binding a typed SQL NULL.
+    ///
+    /// Types without a binary receive function must override this to return
+    /// [`PostgresFormat::Text`], even when there are no bytes to decode.
+    fn null_format() -> PostgresFormat
+    where
+        Self: Sized,
+    {
+        PostgresFormat::Binary
+    }
 }
 
 /// A PostgreSQL parameter whose payload is already encoded.
@@ -415,6 +426,10 @@ impl<T: ToSql> ToSql for &T {
     fn sql_type() -> ParamType {
         T::sql_type()
     }
+
+    fn null_format() -> PostgresFormat {
+        T::null_format()
+    }
 }
 
 impl ToSql for &str {
@@ -487,7 +502,11 @@ impl<T: ToSql> ToSql for Option<T> {
     fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
         match self {
             Some(value) => value.encode(out),
-            None => Ok(EncodedParameter::binary(T::sql_type(), None)),
+            None => Ok(EncodedParameter::borrowed(
+                T::sql_type(),
+                T::null_format(),
+                None,
+            )),
         }
     }
 
@@ -499,14 +518,19 @@ impl<T: ToSql> ToSql for Option<T> {
         match self {
             Some(value) => value.encode_for(ty, out),
             None if ty == ParamType::Infer || out.parameter.is_some() => {
-                EncodedParameter::binary(T::sql_type(), None).for_type(ty, out.parameter)
+                EncodedParameter::borrowed(T::sql_type(), T::null_format(), None)
+                    .for_type(ty, out.parameter)
             }
-            None => Ok(EncodedParameter::binary(ty, None)),
+            None => Ok(EncodedParameter::borrowed(ty, T::null_format(), None)),
         }
     }
 
     fn sql_type() -> ParamType {
         T::sql_type()
+    }
+
+    fn null_format() -> PostgresFormat {
+        T::null_format()
     }
 }
 

@@ -1151,6 +1151,72 @@ fn postgres_async_tls_pooled_results() {
     });
 }
 
+#[cfg(all(feature = "postgres-config", feature = "postgres-async-tls"))]
+#[test]
+#[ignore = "requires a TLS PostgreSQL server and the ROWFRAME_PG_* TLS test settings"]
+fn postgres_config_uses_the_same_verified_startup_for_queries_and_listeners() {
+    use std::net::ToSocketAddrs;
+    use std::time::Duration;
+
+    use rowframe::postgres::{
+        BufferPool, PostgresConnectionConfig, PostgresConnectionDefaults,
+        PostgresConnectionOptions, PostgresTransport,
+    };
+    use tokio::time::timeout;
+    use url::Url;
+
+    let pg = LivePostgres::from_env();
+    let tls = LiveTls::from_env();
+    let address = pg.address.to_socket_addrs().unwrap().next().unwrap();
+    let mut url = Url::parse(&format!("postgresql://{}:{}", tls.name, address.port())).unwrap();
+    url.set_username(&pg.user).unwrap();
+    url.set_path(&pg.database);
+    url.query_pairs_mut()
+        .append_pair("hostaddr", &address.ip().to_string())
+        .append_pair("sslmode", "verify-full")
+        .append_pair("application_name", "rowframe configuration test")
+        .append_pair("options[lock_timeout]", "2s");
+    let mut options =
+        PostgresConnectionOptions::from_url(&url, PostgresConnectionDefaults::default()).unwrap();
+    options.password = Some(pg.password.into_bytes());
+    let config =
+        PostgresConnectionConfig::new(options, PostgresTransport::Tls(tls.config)).unwrap();
+
+    runtime().block_on(async {
+        let mut connection = config.connect(BufferPool::new(1, 8192)).await.unwrap();
+        assert!(
+            connection
+                .query_scalar::<bool>(CHECK_TLS, &[])
+                .await
+                .unwrap()
+        );
+        let mut listener = config
+            .connect_subscribed_listener(&["rowframe_config"])
+            .await
+            .unwrap();
+        assert!(
+            connection
+                .query_scalar::<bool>(
+                    "SELECT current_setting('lock_timeout') = '2s' AND count(*) = 2
+               FROM pg_stat_activity JOIN pg_stat_ssl USING (pid)
+              WHERE application_name = 'rowframe configuration test' AND ssl",
+                    &[],
+                )
+                .await
+                .unwrap()
+        );
+        connection
+            .execute("SELECT pg_notify('rowframe_config', 'ready')", &[])
+            .await
+            .unwrap();
+        let notification = timeout(Duration::from_secs(2), listener.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notification.payload(), "ready");
+    });
+}
+
 #[cfg(all(feature = "postgres-deadpool", feature = "postgres-async-tls"))]
 #[test]
 #[ignore = "requires a TLS PostgreSQL server and the ROWFRAME_PG_* TLS test settings"]
@@ -1180,7 +1246,7 @@ fn postgres_async_tls_deadpool_recycling() {
     };
 
     runtime().block_on(async {
-        for recycling in [Recycling::Fast, Recycling::Reset] {
+        for recycling in [Recycling::Fast, Recycling::Verify, Recycling::Reset] {
             let manager = PostgresManager::new(connect.clone()).with_recycling(recycling);
             let pool = Pool::builder(manager).max_size(1).build().unwrap();
             let (id, result) = {
@@ -1223,11 +1289,11 @@ fn postgres_async_tls_deadpool_recycling() {
             let mut fields = session.rows().next().unwrap().fields();
             assert_eq!(
                 bool::try_from(fields.next().unwrap().unwrap()).unwrap(),
-                recycling == Recycling::Fast
+                recycling != Recycling::Reset
             );
             assert_eq!(
                 bool::try_from(fields.next().unwrap().unwrap()).unwrap(),
-                recycling == Recycling::Fast
+                recycling != Recycling::Reset
             );
 
             let _ = conn.query("BEGIN", &[]).await.unwrap();

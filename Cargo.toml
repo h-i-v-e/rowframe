@@ -14,10 +14,13 @@ postgres-tcp = ["postgres", "dep:postgres-protocol"]
 postgres-async = ["postgres-tcp", "dep:tokio"]
 postgres-tls = ["postgres-tcp", "dep:rustls", "dep:rustls-pemfile", "dep:sha2", "dep:x509-parser"]
 postgres-async-tls = ["postgres-async", "postgres-tls", "dep:tokio-rustls"]
+postgres-config = ["postgres-async", "dep:percent-encoding", "dep:url"]
 postgres-deadpool = ["postgres-async", "dep:deadpool"]
 postgres-array = ["postgres"]
 postgres-interval = ["postgres"]
 postgres-postgis = ["postgres"]
+postgres-postgis-raster = ["postgres-postgis"]
+postgres-postgis-topology = ["postgres-postgis", "postgres-array"]
 uuid = ["postgres", "dep:uuid"]
 chrono = ["postgres", "dep:chrono"]
 decimal = ["postgres", "dep:rust_decimal"]
@@ -28,6 +31,7 @@ serde = ["dep:serde", "uuid?/serde", "chrono?/serde", "rust_decimal?/serde"]
 chrono = { version = "0.4.35", default-features = false, optional = true }
 deadpool = { version = "0.13", default-features = false, features = ["managed"], optional = true }
 futures-core = { version = "0.3", optional = true }
+percent-encoding = { version = "2", optional = true }
 postgres-protocol = { version = "0.6.12", optional = true }
 rust_decimal = { version = "1.42", default-features = false, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
@@ -37,5 +41,6 @@ serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"], o
 sha2 = { version = "0.11", optional = true }
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+url = { version = "2", optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 x509-parser = { version = "0.18", optional = true }

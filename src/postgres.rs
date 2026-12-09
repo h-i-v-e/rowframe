@@ -11,7 +11,7 @@ mod error;
 mod interval;
 mod param;
 #[cfg(feature = "postgres-postgis")]
-mod postgis;
+pub mod postgis;
 mod receive;
 mod transaction_control;
 pub mod types;
@@ -30,6 +30,8 @@ mod asynchronous;
 mod batches;
 #[cfg(feature = "postgres-async")]
 mod buffer_pool;
+#[cfg(feature = "postgres-config")]
+mod config;
 #[cfg(feature = "postgres-deadpool")]
 pub mod deadpool;
 #[cfg(feature = "postgres-async")]
@@ -44,6 +46,8 @@ mod tls;
 mod transaction;
 #[cfg(feature = "postgres-async")]
 mod type_cache;
+#[cfg(feature = "postgres-async")]
+mod typed_query;
 
 pub use crate::field::{FieldFormat as PostgresFormat, FieldFormats as PostgresFormats};
 #[cfg(feature = "postgres-array")]
@@ -56,6 +60,11 @@ pub use blocking::{PostgresConnection, PostgresStatement};
 pub use blocking_transaction::BlockingTransaction;
 #[cfg(feature = "postgres-async")]
 pub use buffer_pool::{BufferPool, PooledResponse};
+#[cfg(feature = "postgres-config")]
+pub use config::{
+    PostgresConnectionConfig, PostgresConnectionDefaults, PostgresConnectionOptions, PostgresHost,
+    PostgresSslMode, PostgresStream, PostgresTransport,
+};
 pub use error::PostgresError;
 #[cfg(feature = "postgres-interval")]
 pub use interval::PgInterval;
@@ -64,13 +73,11 @@ pub use listener::{PostgresListener, PostgresNotification};
 pub use param::{EncodedParameter, Param, ParamType, ParameterBuffer, ToSql};
 #[cfg(feature = "postgres-async")]
 pub use pooled::{PooledPostgresConnection, PooledPostgresStatement, PooledResponseRef};
-#[cfg(feature = "postgres-postgis")]
-pub use postgis::GeographyPoint;
 pub use receive::{ExecuteResult, PostgresTransactionStatus};
 #[cfg(feature = "postgres-tls")]
 pub use tls::PostgresTlsConfig;
 #[cfg(feature = "postgres-async")]
-pub use transaction::{Transaction, TransactionConnection};
+pub use transaction::{Transaction, TransactionConnection, TransactionFinishError};
 pub use transaction_control::{IsolationLevel, TransactionOptions};
 #[cfg(feature = "postgres-async")]
 pub use type_cache::PostgresTypeOids;
@@ -89,6 +96,15 @@ pub struct PostgresCredentials<'a> {
     pub database: &'a str,
     /// A password or, over verified TLS, a database authentication token.
     pub password: Option<&'a [u8]>,
+}
+
+/// Optional session settings sent in the PostgreSQL startup message.
+#[derive(Clone, Copy, Default)]
+pub struct PostgresStartupOptions<'a> {
+    /// PostgreSQL command-line options, such as `-c statement_timeout=5000`.
+    pub options: Option<&'a str>,
+    /// Initial value of PostgreSQL's `application_name` setting.
+    pub application_name: Option<&'a str>,
 }
 
 fn query_message<'a>(

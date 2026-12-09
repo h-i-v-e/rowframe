@@ -18,7 +18,7 @@ use super::receive::{
 };
 use super::{
     AsyncPostgresConnection, IDENTIFIER_COMMAND_LEN, PostgresCredentials, PostgresFormat,
-    identifier_command, query_message,
+    PostgresStartupOptions, identifier_command, query_message,
 };
 use crate::Error;
 
@@ -64,10 +64,24 @@ impl PostgresListener<TcpStream> {
         addr: impl ToSocketAddrs,
         credentials: PostgresCredentials<'_>,
     ) -> Result<Self, Error> {
+        Self::connect_tcp_with_options(addr, credentials, PostgresStartupOptions::default()).await
+    }
+
+    /// Connect over plain TCP with optional PostgreSQL startup settings.
+    pub async fn connect_tcp_with_options(
+        addr: impl ToSocketAddrs,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+    ) -> Result<Self, Error> {
         let mut buffer = Vec::new();
-        let database = AsyncPostgresConnection::connect_tcp(addr, credentials, &mut buffer)
-            .await?
-            .database;
+        let database = AsyncPostgresConnection::connect_tcp_with_options(
+            addr,
+            credentials,
+            options,
+            &mut buffer,
+        )
+        .await?
+        .database;
         Ok(Self::from_connected(database, buffer))
     }
 }
@@ -79,10 +93,24 @@ impl PostgresListener<UnixStream> {
         path: impl AsRef<Path>,
         credentials: PostgresCredentials<'_>,
     ) -> Result<Self, Error> {
+        Self::connect_unix_with_options(path, credentials, PostgresStartupOptions::default()).await
+    }
+
+    /// Connect over a Unix-domain socket with optional PostgreSQL startup settings.
+    pub async fn connect_unix_with_options(
+        path: impl AsRef<Path>,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+    ) -> Result<Self, Error> {
         let mut buffer = Vec::new();
-        let database = AsyncPostgresConnection::connect_unix(path, credentials, &mut buffer)
-            .await?
-            .database;
+        let database = AsyncPostgresConnection::connect_unix_with_options(
+            path,
+            credentials,
+            options,
+            &mut buffer,
+        )
+        .await?
+        .database;
         Ok(Self::from_connected(database, buffer))
     }
 }
@@ -96,11 +124,30 @@ impl PostgresListener<TlsStream<TcpStream>> {
         credentials: PostgresCredentials<'_>,
         tls_config: &PostgresTlsConfig,
     ) -> Result<Self, Error> {
-        let mut buffer = Vec::new();
-        let database = AsyncPostgresConnection::connect_tls(
+        Self::connect_tls_with_options(
             addr,
             server_name,
             credentials,
+            PostgresStartupOptions::default(),
+            tls_config,
+        )
+        .await
+    }
+
+    /// Connect over verified TLS with optional PostgreSQL startup settings.
+    pub async fn connect_tls_with_options(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        tls_config: &PostgresTlsConfig,
+    ) -> Result<Self, Error> {
+        let mut buffer = Vec::new();
+        let database = AsyncPostgresConnection::connect_tls_with_options(
+            addr,
+            server_name,
+            credentials,
+            options,
             tls_config,
             &mut buffer,
         )
@@ -111,11 +158,28 @@ impl PostgresListener<TlsStream<TcpStream>> {
 }
 
 impl<S> PostgresListener<S> {
-    fn from_connected(database: Database<S>, buffer: Vec<u8>) -> Self {
+    pub(super) fn from_connected(database: Database<S>, buffer: Vec<u8>) -> Self {
         Self {
             database,
             buffer,
             pending: VecDeque::new(),
+        }
+    }
+
+    /// Wrap the connected stream while retaining subscriptions and notifications.
+    ///
+    /// The wrapper must continue reading and writing the same PostgreSQL session.
+    /// A closed listener stays closed and does not call `map`.
+    pub fn map_stream<T>(self, map: impl FnOnce(S) -> T) -> PostgresListener<T> {
+        let Self {
+            database,
+            buffer,
+            pending,
+        } = self;
+        PostgresListener {
+            database: database.map_stream(map),
+            buffer,
+            pending,
         }
     }
 
@@ -330,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn buffers_notifications_during_subscription_commands() {
+    fn mapping_stream_preserves_buffered_notifications() {
         Builder::new_current_thread()
             .enable_time()
             .build()
@@ -344,6 +408,7 @@ mod tests {
                 server.write_all(&reply).await.unwrap();
 
                 listener.listen("worker").await.unwrap();
+                let mut listener = listener.map_stream(Box::new);
                 let first = timeout(Duration::from_secs(1), listener.recv())
                     .await
                     .unwrap()

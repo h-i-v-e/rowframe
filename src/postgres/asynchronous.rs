@@ -26,7 +26,8 @@ use super::transaction::private::Session;
 use super::transaction_control::BEGIN_COMMAND_LEN;
 use super::type_cache::TypeCache;
 use super::{
-    ExecuteResult, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats, ToSql,
+    ExecuteResult, ParamType, PostgresCredentials, PostgresFormat, PostgresFormats,
+    PostgresStartupOptions, ToSql,
 };
 use super::{Transaction, TransactionConnection, TransactionOptions};
 use super::{prepare_message, query_message};
@@ -52,7 +53,17 @@ impl<'buffer> AsyncPostgresConnection<'buffer, TcpStream> {
         credentials: PostgresCredentials<'_>,
         buffer: &'buffer mut Vec<u8>,
     ) -> Result<Self, Error> {
-        let message = encode::startup(credentials)?;
+        Self::connect_tcp_with_options(addr, credentials, PostgresStartupOptions::default(), buffer)
+            .await
+    }
+
+    pub(super) async fn connect_tcp_with_options(
+        addr: impl ToSocketAddrs,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let message = encode::startup_with_options(credentials, options)?;
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
         let startup = Startup::new(credentials, false, None);
@@ -68,7 +79,22 @@ impl<'buffer> AsyncPostgresConnection<'buffer, UnixStream> {
         credentials: PostgresCredentials<'_>,
         buffer: &'buffer mut Vec<u8>,
     ) -> Result<Self, Error> {
-        let message = encode::startup(credentials)?;
+        Self::connect_unix_with_options(
+            path,
+            credentials,
+            PostgresStartupOptions::default(),
+            buffer,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_unix_with_options(
+        path: impl AsRef<Path>,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let message = encode::startup_with_options(credentials, options)?;
         let stream = UnixStream::connect(path).await?;
         let startup = Startup::new(credentials, false, None);
         Self::start(stream, buffer, message, startup).await
@@ -86,7 +112,26 @@ impl<'buffer> AsyncPostgresConnection<'buffer, TlsStream<TcpStream>> {
         tls_config: &PostgresTlsConfig,
         buffer: &'buffer mut Vec<u8>,
     ) -> Result<Self, Error> {
-        let message = encode::startup(credentials)?;
+        Self::connect_tls_with_options(
+            addr,
+            server_name,
+            credentials,
+            PostgresStartupOptions::default(),
+            tls_config,
+            buffer,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_tls_with_options(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        credentials: PostgresCredentials<'_>,
+        options: PostgresStartupOptions<'_>,
+        tls_config: &PostgresTlsConfig,
+        buffer: &'buffer mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        let message = encode::startup_with_options(credentials, options)?;
         let name = tls::server_name(server_name)?;
         let mut stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
@@ -310,11 +355,37 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         sql: &'static str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Response<'_>, Error> {
-        let output = self.run_cached(sql, params, ResultMode::Rows(None)).await?;
+        let output = self
+            .run_cached(
+                sql,
+                params,
+                PostgresFormat::Binary.into(),
+                ResultMode::Rows(None),
+            )
+            .await?;
         Ok(Response::new(
             &self.buffer[output.rows],
             PostgresFormat::Binary.into(),
         ))
+    }
+
+    /// Execute cached SQL with a wire format for each result column.
+    /// Some extension types, including PostGIS bounding boxes, need text format.
+    pub async fn query_cached_with_formats<'conn>(
+        &'conn mut self,
+        sql: &'static str,
+        params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'conn>,
+    ) -> Result<Response<'conn>, Error> {
+        let output = self
+            .run_cached(
+                sql,
+                params,
+                formats,
+                ResultMode::Rows(formats.expected_count()),
+            )
+            .await?;
+        Ok(Response::new(&self.buffer[output.rows], formats))
     }
 
     /// Execute static SQL through the prepared statement cache and return the affected row count.
@@ -323,15 +394,23 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         sql: &'static str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<ExecuteResult, Error> {
-        self.run_cached(sql, params, ResultMode::Command)
-            .await?
-            .command()
+        self.run_cached(
+            sql,
+            params,
+            PostgresFormat::Binary.into(),
+            ResultMode::Command,
+        )
+        .await?
+        .command()
     }
+
+    super::typed_query::typed_queries!(Response<'_>);
 
     async fn run_cached(
         &mut self,
         sql: &'static str,
         params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'_>,
         mode: ResultMode,
     ) -> Result<ExchangeOutput, Error> {
         let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
@@ -344,6 +423,7 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
             sql,
             params.as_slice(),
             &self.parameter_buffer,
+            formats,
             database.transaction_status,
         )?;
         let output = database.exchange(self.buffer, phase, mode, message).await?;
@@ -527,6 +607,29 @@ impl<S> Database<S> {
             type_cache: TypeCache::default(),
             portal_pending: false,
             write_buffer: Vec::new(),
+        }
+    }
+
+    pub(super) fn map_stream<T>(self, map: impl FnOnce(S) -> T) -> Database<T> {
+        let Self {
+            stream,
+            unread,
+            has_prepared,
+            transaction_status,
+            statement_cache,
+            type_cache,
+            portal_pending,
+            write_buffer,
+        } = self;
+        Database {
+            stream: stream.map(map),
+            unread,
+            has_prepared,
+            transaction_status,
+            statement_cache,
+            type_cache,
+            portal_pending,
+            write_buffer,
         }
     }
 

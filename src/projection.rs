@@ -7,6 +7,10 @@ use serde::ser::{Error as _, Serialize, SerializeSeq, Serializer};
 use crate::{Error, FromSql, Response, Row, Rows};
 
 /// Decodes a row in SQL column order.
+///
+/// Tuples of one through twelve owned [`FromSql`] values implement this trait.
+/// Each element decodes one column in order, and the row must have exactly
+/// as many columns as the tuple has elements.
 pub trait FromRow {
     /// The decoded value. Use the row lifetime for fields borrowed from the result.
     /// An owned type can set this to `Self`.
@@ -15,6 +19,36 @@ pub trait FromRow {
     /// Decode one row using its original result bytes.
     fn from_row<'row>(row: Row<'row>) -> Result<Self::Output<'row>, Error>;
 }
+
+macro_rules! tuple_from_row {
+    ($($element:ident),+) => {
+        impl<$($element: for<'row> FromSql<'row>),+> FromRow for ($($element,)+) {
+            type Output<'row> = Self;
+
+            fn from_row(row: Row<'_>) -> Result<Self, Error> {
+                const COLUMN_COUNT: usize = [$(stringify!($element)),+].len();
+                row.require_field_count(COLUMN_COUNT)?;
+                let mut fields = row.fields();
+                let values = ($(fields.decode_next::<$element>()?,)+);
+                fields.next().transpose()?;
+                Ok(values)
+            }
+        }
+    };
+}
+
+tuple_from_row!(A);
+tuple_from_row!(A, B);
+tuple_from_row!(A, B, C);
+tuple_from_row!(A, B, C, D);
+tuple_from_row!(A, B, C, D, E);
+tuple_from_row!(A, B, C, D, E, F);
+tuple_from_row!(A, B, C, D, E, F, G);
+tuple_from_row!(A, B, C, D, E, F, G, H);
+tuple_from_row!(A, B, C, D, E, F, G, H, I);
+tuple_from_row!(A, B, C, D, E, F, G, H, I, J);
+tuple_from_row!(A, B, C, D, E, F, G, H, I, J, K);
+tuple_from_row!(A, B, C, D, E, F, G, H, I, J, K, L);
 
 /// A response that can lend its rows to a decoder.
 pub trait RowSource {
@@ -58,7 +92,7 @@ impl RowSource for Response<'_> {
 ///     type Output<'row> = &'row str;
 ///
 ///     fn from_row<'row>(row: Row<'row>) -> Result<&'row str, Error> {
-///         row.fields().next().ok_or(Error::Protocol("missing name"))??.try_into()
+///         row.fields().decode_next()
 ///     }
 /// }
 ///
@@ -169,7 +203,7 @@ fn optional_row(mut rows: Rows<'_>) -> Result<Option<Row<'_>>, Error> {
 ///     type Output<'row> = &'row str;
 ///
 ///     fn from_row<'row>(row: Row<'row>) -> Result<&'row str, Error> {
-///         row.fields().next().ok_or(Error::Protocol("missing name"))??.try_into()
+///         row.fields().decode_next()
 ///     }
 /// }
 ///
@@ -312,6 +346,45 @@ mod tests {
                 .into_typed::<OwnedName>()
                 .into_optional(),
             Err(Error::DecodeField { .. })
+        ));
+    }
+
+    #[test]
+    fn owned_tuples_decode_positionally_and_check_column_count() {
+        let bytes = b"D\0\0\0\x16\0\x03\0\0\0\x03Ada\0\0\0\x01\x37\xff\xff\xff\xff";
+        assert_eq!(
+            response(bytes)
+                .into_typed::<(String, i32, Option<String>)>()
+                .into_optional()
+                .unwrap(),
+            Some(("Ada".to_owned(), 7, None))
+        );
+        assert!(matches!(
+            response(bytes)
+                .into_typed::<(String, i32)>()
+                .into_optional(),
+            Err(Error::ColumnCount {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            response(NAME).into_typed::<(String, i32)>().into_optional(),
+            Err(Error::ColumnCount {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert!(matches!(
+            response(INVALID_NAME)
+                .into_typed::<(String,)>()
+                .into_optional(),
+            Err(Error::DecodeField { .. })
+        ));
+        let trailing = b"D\0\0\0\x0e\0\x01\0\0\0\x03Ada!";
+        assert!(matches!(
+            response(trailing).into_typed::<(String,)>().into_optional(),
+            Err(Error::Protocol("trailing DataRow bytes"))
         ));
     }
 

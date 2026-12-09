@@ -1,6 +1,6 @@
 use super::encode::{self, Part};
 use super::receive::{ExchangeOutput, Phase, PostgresTransactionStatus};
-use super::{EncodedParameter, ParamType, PostgresFormat, types};
+use super::{EncodedParameter, ParamType, PostgresFormats, types};
 use crate::{Error, validate_sql};
 
 const CAPACITY: usize = 32;
@@ -46,9 +46,9 @@ impl StatementCache {
         sql: &'static str,
         params: &'a [EncodedParameter<'a>],
         buffer: &'a [u8],
+        formats: PostgresFormats<'a>,
         status: PostgresTransactionStatus,
     ) -> Result<CachedRequest<impl Iterator<Item = Part<'a>> + use<'a>>, Error> {
-        let formats = PostgresFormat::Binary.into();
         // Inferred parameter OIDs can change with the parse context. Custom
         // OIDs resolved inside a transaction may disappear after rollback.
         let cacheable = status != PostgresTransactionStatus::FailedTransaction
@@ -150,7 +150,10 @@ impl StatementCache {
 
 #[cfg(test)]
 mod tests {
-    use super::super::receive::{Exchange, Frame, ResultMode};
+    use super::super::{
+        PostgresFormat,
+        receive::{Exchange, Frame, ResultMode},
+    };
     use super::*;
 
     #[test]
@@ -167,7 +170,13 @@ mod tests {
             next_slot: 0,
         };
         let request = cache
-            .request("BEGIN", &[], &[], PostgresTransactionStatus::Idle)
+            .request(
+                "BEGIN",
+                &[],
+                &[],
+                PostgresFormat::Binary.into(),
+                PostgresTransactionStatus::Idle,
+            )
             .unwrap();
         assert!(matches!(request.phase, Phase::CloseQuery));
 
