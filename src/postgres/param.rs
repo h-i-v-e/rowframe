@@ -292,6 +292,14 @@ impl<'a> EncodedParameter<'a> {
         }
     }
 
+    pub(super) fn payload_len(&self) -> usize {
+        match self.value {
+            Payload::Null => 0,
+            Payload::Borrowed(bytes) => bytes.len(),
+            Payload::Inline(_, len) | Payload::Written(_, len) => len,
+        }
+    }
+
     pub(super) fn bytes<'b>(&'b self, buffer: &'b [u8]) -> Option<&'b [u8]> {
         match &self.value {
             Payload::Null => None,

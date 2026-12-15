@@ -31,6 +31,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn frame_end(&self) -> Result<Option<usize>, Error> {
         let [_, a, b, c, d, ..] = self.buffer[self.unread()] else {
             return Ok(None);
@@ -45,6 +46,7 @@ impl<'a> Reader<'a> {
         Ok((end <= self.available).then_some(end))
     }
 
+    #[inline]
     pub(super) fn take_frame(&mut self, end: usize) -> Frame<'_> {
         let start = self.cursor;
         self.cursor = end;
@@ -229,6 +231,7 @@ pub(super) struct CompletedExchange {
 pub(super) struct Exchange {
     phase: Phase,
     mode: ResultMode,
+    rows: Range<usize>,
     command: Option<ExecuteResult>,
     server_error: Option<Error>,
     result_error: Option<Error>,
@@ -241,6 +244,7 @@ impl Exchange {
         Self {
             phase,
             mode,
+            rows: 0..0,
             command: None,
             server_error: None,
             result_error: None,
@@ -281,7 +285,31 @@ impl Exchange {
     }
 
     // Only a complete exchange can return a reusable query or server error.
+    #[inline]
     pub(super) fn accept_with_notifications(
+        &mut self,
+        frame: Frame<'_>,
+        on_notification: impl FnOnce(&[u8]) -> Result<(), Error>,
+    ) -> Result<Option<CompletedExchange>, Error> {
+        // DataRow is the only repeated frame of an extended query. It never
+        // advances the phase, even when we must drain a column count error.
+        if frame.tag == b'D' && matches!(self.phase, Phase::Execute) && self.server_error.is_none()
+        {
+            let count = data_row_column_count(frame.body)?;
+            if let ResultMode::Rows(Some(expected)) = self.mode
+                && expected != count
+            {
+                self.result_error.get_or_insert(Error::ColumnCount {
+                    expected,
+                    actual: count,
+                });
+            }
+            return Ok(None);
+        }
+        self.accept_control(frame, on_notification)
+    }
+
+    fn accept_control(
         &mut self,
         frame: Frame<'_>,
         on_notification: impl FnOnce(&[u8]) -> Result<(), Error>,
@@ -311,13 +339,8 @@ impl Exchange {
                 ) {
                     self.result_error.take().map_or_else(
                         || {
-                            let end = if matches!(self.mode, ResultMode::Discard) {
-                                0
-                            } else {
-                                frame.start
-                            };
                             Ok(ExchangeOutput {
-                                rows: 0..end,
+                                rows: self.rows.clone(),
                                 command: self.command,
                                 #[cfg(feature = "postgres-async")]
                                 invalidates_prepared: self.session_effects.prepared
@@ -346,16 +369,11 @@ impl Exchange {
             (Phase::ClosePortal, b'3', []) => Phase::Ready,
             (Phase::ParsePrepare, b'1', []) => Phase::Ready,
             (Phase::ParseQuery, b'1', []) => Phase::Bind,
-            (Phase::Bind, b'2', []) => Phase::Execute,
-            (Phase::Execute, b'D', body) => {
-                let count = data_row_column_count(body)?;
-                if let ResultMode::Rows(Some(expected)) = self.mode
-                    && expected != count
-                {
-                    self.result_error.get_or_insert(Error::ColumnCount {
-                        expected,
-                        actual: count,
-                    });
+            (Phase::Bind, b'2', []) => {
+                // Keep ParseComplete, BindComplete and CommandComplete out of
+                // every subsequent pass over the borrowed response.
+                if matches!(self.mode, ResultMode::Rows(_)) {
+                    self.rows.start = frame.start + HEADER_LEN;
                 }
                 Phase::Execute
             }
@@ -375,6 +393,9 @@ impl Exchange {
                     self.session_effects.record_command(tag);
                 }
                 if matches!(phase, Phase::Execute) {
+                    if matches!(self.mode, ResultMode::Rows(_)) {
+                        self.rows.end = frame.start;
+                    }
                     Phase::Ready
                 } else {
                     Phase::SimpleQuery { completed: true }
@@ -643,6 +664,54 @@ mod tests {
     }
 
     #[test]
+    fn response_range_excludes_control_frames_and_preserves_interleaved_notices() {
+        let rows = b"D\0\0\0\x06\0\0N\0\0\0\x05\0D\0\0\0\x06\0\0";
+        let mut buffer = [
+            &b"1\0\0\0\x042\0\0\0\x04"[..],
+            rows,
+            b"C\0\0\0\x0dSELECT 2\0Z\0\0\0\x05I",
+            b"N\0\0",
+        ]
+        .concat();
+        let length = buffer.len();
+        let mut reader = Reader::new(&mut buffer, 0..length);
+        let mut exchange = Exchange::new(Phase::ParseQuery, ResultMode::Rows(Some(0)));
+        let output = loop {
+            let end = reader.frame_end().unwrap().unwrap();
+            if let Some(done) = exchange.accept(reader.take_frame(end)).unwrap() {
+                break done.result.unwrap();
+            }
+        };
+        assert_eq!(reader.unread(), length - 3..length);
+        assert_eq!(&buffer[output.rows], rows);
+    }
+
+    #[test]
+    fn data_row_fast_path_preserves_protocol_errors() {
+        let row = |body| Frame {
+            start: 0,
+            tag: b'D',
+            body,
+        };
+        let mut exchange = Exchange::new(Phase::Execute, ResultMode::Rows(Some(1)));
+        assert!(matches!(
+            exchange.accept(row(b"\0\x01")),
+            Err(Error::Protocol(_))
+        ));
+        exchange
+            .accept(Frame {
+                start: 0,
+                tag: b'E',
+                body: b"C42601\0\0",
+            })
+            .unwrap();
+        assert!(matches!(
+            exchange.accept(row(b"\0\0")),
+            Err(Error::Protocol("unexpected frame after PostgreSQL error"))
+        ));
+    }
+
+    #[test]
     fn exchange_uses_command_metadata_only_for_execute() {
         let complete = || Frame {
             start: 0,
@@ -657,7 +726,7 @@ mod tests {
         let mut query = Exchange::new(Phase::Execute, ResultMode::Rows(None));
         assert!(query.accept(complete()).unwrap().is_none());
         let output = query.accept(ready()).unwrap().unwrap().result.unwrap();
-        assert_eq!(output.rows, 0..17);
+        assert_eq!(output.rows, 0..0);
         assert!(output.command.is_none());
 
         let mut command = Exchange::new(Phase::Execute, ResultMode::Command);

@@ -16,6 +16,7 @@ impl<'a> Response<'a> {
     }
 
     /// Iterates over the rows in response order.
+    #[inline]
     pub fn rows(&self) -> Rows<'a> {
         Rows {
             remaining: self.bytes,
@@ -38,6 +39,7 @@ pub struct Rows<'a> {
 impl<'a> Iterator for Rows<'a> {
     type Item = Row<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((&tag, frame)) = mem::take(&mut self.remaining).split_first() {
             let (length, body) = frame.split_first_chunk::<4>()?;
@@ -75,6 +77,7 @@ pub struct Row<'a> {
 
 impl<'a> Row<'a> {
     /// Iterates over fields in column order, validating lengths as each field is read.
+    #[inline]
     pub fn fields(&self) -> Fields<'a> {
         Fields {
             remaining: self.payload,
@@ -94,7 +97,9 @@ impl<'a> Row<'a> {
         Ok(Field::new(value, self.formats.format(0)))
     }
 
-    pub(crate) fn require_field_count(&self, expected: usize) -> Result<(), Error> {
+    /// Check the DataRow header against the expected number of columns.
+    #[inline]
+    pub fn require_field_count(&self, expected: usize) -> Result<(), Error> {
         if self.field_count != expected {
             return Err(Error::ColumnCount {
                 expected,
@@ -129,6 +134,7 @@ impl<'a> Fields<'a> {
 impl<'a> Iterator for Fields<'a> {
     type Item = Result<Field<'a>, Error>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let column = self.column;
         if column == self.field_count {
@@ -151,6 +157,7 @@ impl<'a> Iterator for Fields<'a> {
 
 impl FusedIterator for Fields<'_> {}
 
+#[inline]
 fn take_field<'a>(remaining: &mut &'a [u8]) -> Result<Option<&'a [u8]>, Error> {
     let (length, payload) = remaining
         .split_first_chunk::<4>()

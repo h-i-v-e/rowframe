@@ -301,12 +301,23 @@ enum FormatCodes {
 }
 
 impl FormatCodes {
-    fn new(count: u16, mut formats: impl Iterator<Item = PostgresFormat>) -> Self {
-        match formats.next() {
-            Some(first) if formats.any(|format| format != first) => Self::PerField(count),
+    fn parameters(count: u16, params: &[EncodedParameter<'_>]) -> Result<(Self, usize), Error> {
+        let first = params.first().map(|param| param.format);
+        let mut mixed = false;
+        // Each length prefix occupies four bytes, including for SQL NULL.
+        let mut length = 4 * usize::from(count);
+        for param in params {
+            mixed |= Some(param.format) != first;
+            length = length
+                .checked_add(param.payload_len())
+                .ok_or(Error::InvalidInput("PostgreSQL message is too large"))?;
+        }
+        let codes = match first {
+            _ if mixed => Self::PerField(count),
             Some(PostgresFormat::Binary) => Self::AllBinary,
             _ => Self::DefaultText,
-        }
+        };
+        Ok((codes, length))
     }
 
     fn count(&self) -> u16 {
@@ -345,7 +356,7 @@ fn bind<'a>(
     formats: PostgresFormats<'a>,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
     let count = parameter_count(params.len())?;
-    let param_formats = FormatCodes::new(count, params.iter().map(|param| param.format));
+    let (param_formats, parameter_length) = FormatCodes::parameters(count, params)?;
     let (result_formats, result_column_formats): (_, &[_]) = match formats {
         PostgresFormats::Uniform(PostgresFormat::Text) => (FormatCodes::DefaultText, &[]),
         PostgresFormats::Uniform(PostgresFormat::Binary) => (FormatCodes::AllBinary, &[]),
@@ -356,20 +367,14 @@ fn bind<'a>(
         }
     };
 
-    let parameter_lengths = params
-        .iter()
-        .flat_map(|param| [4, param.bytes(buffer).map_or(0, <[u8]>::len)]);
-    let length = message_length(
-        [
-            UNNAMED.len(),
-            name.len(),
-            param_formats.len(),
-            2,
-            result_formats.len(),
-        ]
-        .into_iter()
-        .chain(parameter_lengths),
-    )?;
+    let length = message_length([
+        UNNAMED.len(),
+        name.len(),
+        param_formats.len(),
+        2,
+        parameter_length,
+        result_formats.len(),
+    ])?;
     let value_parts = params.iter().flat_map(|param| {
         let value = param.bytes(buffer);
         // The Bind message length above bounds each individual parameter length.
@@ -377,16 +382,14 @@ fn bind<'a>(
         once(Part::inline(length.to_be_bytes())).chain(value.map(Part::Borrowed))
     });
 
-    Ok([
-        Part::header(b'B', length),
-        Part::Borrowed(UNNAMED),
-        Part::Borrowed(name),
-    ]
-    .into_iter()
-    .chain(param_formats.parts(params.iter().map(|param| param.format)))
-    .chain(once(Part::inline(count.to_be_bytes())))
-    .chain(value_parts)
-    .chain(result_formats.parts(result_column_formats.iter().copied())))
+    // The unnamed portal is a single NUL immediately after the Bind header.
+    let [a, b, c, d] = length.to_be_bytes();
+    Ok([Part::inline([b'B', a, b, c, d, 0]), Part::Borrowed(name)]
+        .into_iter()
+        .chain(param_formats.parts(params.iter().map(|param| param.format)))
+        .chain(once(Part::inline(count.to_be_bytes())))
+        .chain(value_parts)
+        .chain(result_formats.parts(result_column_formats.iter().copied())))
 }
 
 #[cfg(test)]

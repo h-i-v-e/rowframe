@@ -34,6 +34,7 @@ impl FieldFormats<'_> {
         }
     }
 
+    #[inline]
     pub(crate) fn format(self, column: usize) -> FieldFormat {
         match self {
             Self::Uniform(format) => format,
@@ -102,6 +103,7 @@ impl<'a> Field<'a> {
         self.value.is_none()
     }
 
+    #[inline]
     fn required(self) -> Result<&'a [u8], Error> {
         self.value.ok_or(Error::NullField)
     }
@@ -164,6 +166,7 @@ where
 }
 
 impl<'a> FromSql<'a> for &'a [u8] {
+    #[inline]
     fn from_sql(field: Field<'a>) -> Result<Self, Error> {
         field.required()
     }
@@ -179,6 +182,7 @@ impl<'a, const N: usize> FromSql<'a> for &'a [u8; N] {
 }
 
 impl<'a> FromSql<'a> for &'a str {
+    #[inline]
     fn from_sql(field: Field<'a>) -> Result<Self, Error> {
         str::from_utf8(field.required()?).map_err(|_| Error::DecodeField { target: "&str" })
     }
@@ -203,6 +207,7 @@ impl FromSql<'_> for char {
 }
 
 impl FromSql<'_> for bool {
+    #[inline]
     fn from_sql(field: Field<'_>) -> Result<Self, Error> {
         match (field.format, field.required()?) {
             (FieldFormat::Text, b"t" | b"true") | (FieldFormat::Binary, [1]) => Ok(true),
@@ -228,6 +233,7 @@ macro_rules! numeric {
     ($($kind:ty => $binary:expr),+ $(,)?) => {
         $(
             impl FromSql<'_> for $kind {
+                #[inline]
                 fn from_sql(field: Field<'_>) -> Result<Self, Error> {
                     field.number(stringify!($kind), $binary)
                 }

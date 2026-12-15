@@ -49,18 +49,20 @@ impl StatementCache {
         formats: PostgresFormats<'a>,
         status: PostgresTransactionStatus,
     ) -> Result<CachedRequest<impl Iterator<Item = Part<'a>> + use<'a>>, Error> {
-        // Inferred parameter OIDs can change with the parse context. Custom
-        // OIDs resolved inside a transaction may disappear after rollback.
-        let cacheable = status != PostgresTransactionStatus::FailedTransaction
-            && params.iter().all(|param| {
-                param.ty != ParamType::Infer
-                    && (status == PostgresTransactionStatus::Idle
-                        || types::name(types::oid(param.ty)).is_some())
-            });
-        if cacheable
+        // Only explicit OIDs can enter the cache, so an idle hit already
+        // proves that no parameter needs inference. Transaction-local types
+        // may disappear on rollback and must not reuse cached statements.
+        let can_reuse = match status {
+            PostgresTransactionStatus::Idle => true,
+            PostgresTransactionStatus::InTransaction => params
+                .iter()
+                .all(|param| types::name(types::oid(param.ty)).is_some()),
+            PostgresTransactionStatus::FailedTransaction => false,
+        };
+        if can_reuse
             && let Some(slot) = self.slots.iter().position(|entry| {
                 entry.as_ref().is_some_and(|key| {
-                    key.sql == sql
+                    (std::ptr::eq(key.sql, sql) || key.sql == sql)
                         && key
                             .types
                             .iter()
@@ -80,7 +82,9 @@ impl StatementCache {
         validate_sql(sql)?;
         // A plan parsed in a transaction may capture temporary changes to
         // settings or result types that end at COMMIT as well as ROLLBACK.
-        if !cacheable || status != PostgresTransactionStatus::Idle {
+        if status != PostgresTransactionStatus::Idle
+            || params.iter().any(|param| param.ty == ParamType::Infer)
+        {
             let message = encode::cached_query(b"\0", Some(sql), false, params, buffer, formats)?;
             return Ok(CachedRequest {
                 pending: None,
@@ -155,6 +159,44 @@ mod tests {
         receive::{Exchange, Frame, ResultMode},
     };
     use super::*;
+
+    #[test]
+    fn hits_require_explicit_matching_oids_and_a_reusable_transaction_state() {
+        use PostgresTransactionStatus::{FailedTransaction, Idle, InTransaction};
+        const SQL: &str = "SELECT $1";
+        let custom = types::from_oid(50_000);
+        let mut cache = StatementCache {
+            slots: [ParamType::Integer, custom]
+                .map(|ty| {
+                    Some(StatementKey {
+                        sql: SQL,
+                        types: vec![ty],
+                    })
+                })
+                .into(),
+            next_slot: 0,
+        };
+        for (ty, status, hit) in [
+            (ParamType::Integer, Idle, true),
+            (ParamType::Integer, InTransaction, true),
+            (ParamType::Integer, FailedTransaction, false),
+            (custom, Idle, true),
+            (custom, InTransaction, false),
+            (ParamType::Infer, Idle, false),
+            (ParamType::Infer, InTransaction, false),
+        ] {
+            let params = [EncodedParameter::null(ty)];
+            let request = cache
+                .request(SQL, &params, &[], PostgresFormat::Binary.into(), status)
+                .unwrap();
+            assert_eq!(
+                matches!(request.phase, Phase::Bind),
+                hit,
+                "{ty:?} {status:?}"
+            );
+            assert!(request.pending.is_none());
+        }
+    }
 
     #[test]
     fn replacing_a_cached_statement_with_begin_invalidates_the_displaced_key() {
