@@ -109,13 +109,24 @@ assert_eq!(sqlite_columns, columns);
 
 The analyzer binds names within joins, nested queries and CTEs, resolves compound query output by position, and supports `INSERT`, `UPDATE`, and `DELETE` projections with `RETURNING`. Type inference covers literals, casts, operators, conditional expressions, common window and aggregate functions, and built-in signatures. It reports unsupported SQL, unknown or ambiguous references, missing output aliases, and unresolved result types as `QueryTypeError`. Use `infer_columns_with_options` for placeholder type hints. PostgreSQL also accepts a schema search path and additional scalar function signatures.
 
-PostgreSQL built-in metadata comes from the PostgreSQL 18 bootstrap catalog. SQLite built-ins follow the bundled SQLite version. The supported subset uses schema tables, derived queries, and CTEs as `FROM` sources. Table-valued functions, mutually recursive CTEs, and expression wildcards produce unsupported-construct errors.
+PostgreSQL built-in metadata comes from the PostgreSQL 18 bootstrap catalog. SQLite built-ins follow the bundled SQLite version. Both analyzers bind schema tables, derived queries, and CTEs as `FROM` sources. Mutually recursive CTEs and expression wildcards produce unsupported-construct errors.
+
+PostgreSQL also binds functions in `FROM`, including correlated calls, `WITH ORDINALITY`, and `ROWS FROM`. The analyzer uses the selected overload to determine the result shape. A function can return one scalar column, declared output columns, or the fields of a named composite type. An anonymous `record` result needs a typed column list at the call site. The analyzer checks `COLLATE` syntax and built-in type compatibility without looking up collation names on a server. Use a catalog snapshot to expand system row types such as `pg_catalog.pg_class`, whose fields depend on the server version.
+
+```sql
+SELECT entry.value, entry.position
+FROM unnest($1::bigint[]) WITH ORDINALITY AS entry(value, position)
+```
+
+Function output columns are conservatively nullable. The ordinal is non-null for rows emitted by the function. Outer joins can introduce nulls, and `ROWS FROM` and multi-array `unnest` can pad shorter results with nulls. Function sources do not imply a single-row bound.
 
 Use the same `SqliteOptions` as the migration when analyzing a translated SQLite schema. Direct SQLite references report types from the declaration or selected storage representation. SQLite values can vary by row in ordinary tables. When an expression can return different storage classes, or its result type depends on an untyped column, `infer_columns` returns a type error. Use an explicit cast to choose a representation. [SQLite typing rules](https://www.sqlite.org/datatype3.html)
 
 ### Analyze queries against a PostgreSQL catalog snapshot
 
 Export metadata from an idle connection to a database with your migrations applied. Supply the exact names of the namespaces your queries use. The exporter reads the catalog in a read-only, repeatable-read transaction and produces deterministic, versioned JSON. Once saved, that JSON supplies the analyzer offline.
+
+The exporter writes version 2 snapshots. Readers also accept version 1 snapshots, which lack routine and composite metadata. Upgrade readers before regenerating a shared snapshot.
 
 The optional `postgres-catalog-cli` feature provides the `schema-conform-catalog`
 binary. Build it with the following command and run it against a local fixture
@@ -166,7 +177,7 @@ println!("{:?}", query.row_bound);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The snapshot includes tables, partitioned tables, views, materialized views, column types and nullability, and enum labels. It keeps extension and user-defined types by qualified name. View columns are nullable for analysis. Row-bound inference uses immediately enforced primary and unique keys with simple columns and compatible equality semantics. Partial and expression indexes and keys on legacy inheritance parents are excluded from those proofs. Snapshot schemas can only be used for analysis.
+The snapshot includes tables, partitioned tables, views, materialized views, column types and nullability, enum labels, and signatures of scalar and set-returning functions in the selected namespaces. It also includes composite definitions reached through columns and routine signatures, including arrays and nested fields in other namespaces. It keeps extension and user-defined types by qualified name. View columns are nullable for analysis. Row-bound inference uses immediately enforced primary and unique keys with simple columns and compatible equality semantics. Partial and expression indexes and keys on legacy inheritance parents are excluded from those proofs. Snapshot schemas can only be used for analysis.
 
 To describe the same SQL against multiple schemas or sets of parameter hints, use `postgres::ParsedQuery::parse` once and call `describe` for each analysis.
 

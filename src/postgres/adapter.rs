@@ -130,6 +130,8 @@ pub(super) fn prepared(schema: &Schema) -> Result<(Cow<'_, model::Schema>, &Obje
     static EMPTY: Objects = Objects {
         routines: Vec::new(),
         triggers: Vec::new(),
+        #[cfg(feature = "query-analysis")]
+        composites: Vec::new(),
     };
     if let Some((model, objects)) = schema.native_postgres() {
         return Ok((Cow::Borrowed(model), objects));

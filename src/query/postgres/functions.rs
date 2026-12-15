@@ -1,18 +1,50 @@
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause,
-    FunctionArguments, ObjectNamePart, Value, WindowFrameBound, WindowType,
+    FunctionArguments, ObjectName, ObjectNamePart, Value, WindowFrameBound, WindowType,
 };
 
-use crate::query::{ExprType, error_unsupported, type_mismatch};
+use crate::postgres::query_routines::RoutineSignature;
+use crate::query::{
+    ExprType, Projection, error_unsupported, resolve::ExpressionSite, type_mismatch,
+};
 use crate::schema::{ColumnType, IntegerWidth};
 
 use super::catalog::{self, FunctionKind, Signature};
-use super::overload::{self, Candidate, Overload};
-use super::{ExpressionContext, Result, types};
+use super::overload::{
+    self, Candidate, CandidateResult, CatalogResolution, Overload, Resolved, TypeId, Variadic,
+};
+use super::{ExpressionContext, Result, types, variadic_syntax};
+
+pub(super) enum TableFunctionResult {
+    Scalar { ty: ExprType, name: Option<String> },
+    Columns(Vec<Projection>),
+    Record,
+}
+
+#[derive(Default)]
+struct ArgumentNames {
+    count: usize,
+    // Positional calls need only the count, even when checking many overloads.
+    by_position: Vec<Option<String>>,
+    explicit_variadic: bool,
+}
+
+impl ArgumentNames {
+    fn push(&mut self, name: Option<String>) {
+        if name.is_some() && self.by_position.is_empty() {
+            self.by_position.reserve(self.count + 1);
+            self.by_position.resize(self.count, None);
+        }
+        if name.is_some() || !self.by_position.is_empty() {
+            self.by_position.push(name);
+        }
+        self.count += 1;
+    }
+}
 
 impl ExpressionContext<'_, '_> {
     pub(super) fn function(&self, function: &Function) -> Result {
-        let (schema, name, keyword) = self.function_name(function)?;
+        let (schema, name, keyword) = self.function_name(&function.name)?;
         if function.uses_odbc_syntax
             || !matches!(function.parameters, FunctionArguments::None)
             || function.null_treatment.is_some()
@@ -50,6 +82,11 @@ impl ExpressionContext<'_, '_> {
         let distinct = arguments.is_some_and(|args| args.duplicate_treatment.is_some());
         let star = matches!(args, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]);
         let (mut names, mut inputs) = self.arguments(if star { &[] } else { args })?;
+        if names.explicit_variadic && (distinct || !function.within_group.is_empty()) {
+            return Err(type_mismatch(
+                "invalid clauses for a VARIADIC function call",
+            ));
+        }
         let direct_count = inputs.len();
         for order in &function.within_group {
             names.push(None);
@@ -79,37 +116,164 @@ impl ExpressionContext<'_, '_> {
             && function.over.is_none()
             && function.filter.is_none()
             && function.within_group.is_empty()
-            && names.iter().all(Option::is_none)
+            && let Some(result) = self.plain_function_candidates(
+                schema.as_deref(),
+                &name,
+                &names,
+                &inputs,
+                &mut candidates,
+            )
         {
-            self.registered_functions(schema.as_deref(), &name, inputs.len(), &mut candidates);
-            let found_exact = candidates.iter().any(|candidate| {
-                candidate.args.iter().zip(&inputs).all(|(target, input)| {
-                    types::expr_id(input)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|source| source == *target)
-                })
-            });
-            if !found_exact
-                && (schema.is_none() || schema.as_deref() == Some("pg_catalog"))
-                && let Some(result) = self.function_cast(&name, &inputs)
-            {
-                return result;
-            }
+            return result;
         }
         let name = function.name.to_string();
-        overload::resolve(
+        let resolved = overload::resolve(
             self.analyzer,
             &name,
             &inputs,
             candidates,
             Overload::Function,
-        )?
-        .result()
+        )?;
+        if self.scope.site != ExpressionSite::Ordinary
+            && let Resolved::Catalog(resolution) = &resolved
+        {
+            validate_function_site(self.scope.site, resolution.declaration())?;
+        }
+        resolved.result()
     }
 
-    fn function_name(&self, function: &Function) -> Result<(Option<String>, String, bool)> {
-        match function.name.0.as_slice() {
+    pub(super) fn table_function(
+        &self,
+        function: &ObjectName,
+        args: &[FunctionArg],
+    ) -> Result<TableFunctionResult> {
+        let (schema, name, keyword) = self.function_name(function)?;
+        if keyword && let Some(result) = self.conditional_function(&name, args) {
+            return self.table_expression(result?);
+        }
+        let (names, inputs) = self.arguments(args)?;
+        let mut candidates = Vec::new();
+        if let Some(position) = self.search_position(schema.as_deref(), "pg_catalog") {
+            candidates.extend(
+                catalog::functions(&name)
+                    .filter(|signature| {
+                        matches!(
+                            signature.kind,
+                            FunctionKind::Regular | FunctionKind::SetReturning
+                        )
+                    })
+                    .filter_map(|signature| builtin_candidate(signature, &names, position)),
+            );
+        }
+        if let Some(ty) = self.plain_function_candidates(
+            schema.as_deref(),
+            &name,
+            &names,
+            &inputs,
+            &mut candidates,
+        ) {
+            return self.table_expression(ty?);
+        }
+
+        let Resolved::Catalog(resolution) = overload::resolve(
+            self.analyzer,
+            &function.to_string(),
+            &inputs,
+            candidates,
+            Overload::Function,
+        )?
+        else {
+            unreachable!("a PostgreSQL function resolves through the catalog");
+        };
+        self.table_function_result(&resolution)
+    }
+
+    fn table_expression(&self, ty: ExprType) -> Result<TableFunctionResult> {
+        if let ExprType::Known(data_type) = &ty
+            && let Some(composite) = self.table_function_composite(data_type)?
+        {
+            return Ok(composite);
+        }
+        Ok(TableFunctionResult::Scalar { ty, name: None })
+    }
+
+    fn table_function_composite(
+        &self,
+        data_type: &ColumnType,
+    ) -> Result<Option<TableFunctionResult>> {
+        let dialect = &self.analyzer.dialect;
+        if let Some(columns) = dialect.schema.postgres_composite_columns(data_type) {
+            let columns = columns
+                .map(|(name, ty)| function_column(name, ty.clone()))
+                .collect();
+            return Ok(Some(TableFunctionResult::Columns(columns)));
+        }
+        if let Some(identity) = data_type.postgres_base_type_name()
+            && (types::is_builtin_composite(identity)
+                || (identity.starts_with("pg_catalog.")
+                    && !dialect.custom_types.contains(identity)))
+        {
+            return Err(error_unsupported(format!(
+                "PostgreSQL composite fields for {identity} require catalog metadata"
+            )));
+        }
+        Ok(None)
+    }
+
+    fn table_function_result(
+        &self,
+        resolution: &CatalogResolution<'_>,
+    ) -> Result<TableFunctionResult> {
+        let data_type = resolution.result()?;
+        if let Some(composite) = self.table_function_composite(&data_type)? {
+            return Ok(composite);
+        }
+
+        let record = data_type.postgres_base_type_name() == Some("record");
+        let name = match resolution.declaration() {
+            CandidateResult::Builtin { columns, .. } => {
+                let columns = columns.split_ascii_whitespace().map(|column| {
+                    column
+                        .split_once(':')
+                        .expect("catalog output column name:type")
+                });
+                if record && columns.clone().take(2).count() == 2 {
+                    return columns
+                        .map(|(name, data_type)| {
+                            resolution
+                                .builtin_column(data_type)
+                                .map(|ty| function_column(name, ty))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                        .map(TableFunctionResult::Columns);
+                }
+                columns.map(|(name, _)| name).next()
+            }
+            CandidateResult::Routine(signature) => {
+                let columns = signature.result.columns.as_deref().unwrap_or_default();
+                if record && columns.len() >= 2 {
+                    return routine_projections(
+                        columns
+                            .iter()
+                            .map(|column| (column.name.as_str(), &column.data_type)),
+                        resolution,
+                    );
+                }
+                columns.first().map(|column| column.name.as_str())
+            }
+            CandidateResult::Registered(_) => None,
+        };
+        if record {
+            return Ok(TableFunctionResult::Record);
+        }
+        Ok(TableFunctionResult::Scalar {
+            ty: ExprType::Known(data_type),
+            name: name.map(str::to_owned),
+        })
+    }
+
+    fn function_name(&self, function: &ObjectName) -> Result<(Option<String>, String, bool)> {
+        match function.0.as_slice() {
             [ObjectNamePart::Identifier(name)] => Ok((
                 None,
                 self.analyzer.identifier(name),
@@ -124,10 +288,25 @@ impl ExpressionContext<'_, '_> {
                 false,
             )),
             _ => Err(error_unsupported(format!(
-                "PostgreSQL function name {}",
-                function.name
+                "PostgreSQL function name {function}"
             ))),
         }
+    }
+
+    fn conditional_function(&self, name: &str, args: &[FunctionArg]) -> Option<Result> {
+        Some(match name {
+            "coalesce" | "least" | "greatest" if !args.is_empty() => self
+                .positional_arguments(args)
+                .and_then(|types| self.analyzer.common_type(&types)),
+            "nullif" if args.len() == 2 => self.positional_arguments(args).and_then(|inputs| {
+                let equality = self.operator("=", &inputs)?;
+                equality
+                    .argument(0)?
+                    .map(ExprType::Known)
+                    .ok_or_else(|| type_mismatch("cannot resolve NULLIF type"))
+            }),
+            _ => return None,
+        })
     }
 
     fn special_function(
@@ -166,6 +345,9 @@ impl ExpressionContext<'_, '_> {
         {
             return Some(Err(type_mismatch(format!("invalid clauses for {name}"))));
         }
+        if let Some(result) = self.conditional_function(name, args) {
+            return Some(result);
+        }
         Some(match name {
             "current_date" if matches!(function.args, FunctionArguments::None) => {
                 Ok(ExprType::Known(ColumnType::Date))
@@ -178,16 +360,9 @@ impl ExpressionContext<'_, '_> {
             {
                 types::column("name").map(ExprType::Known)
             }
-            "coalesce" | "least" | "greatest" if !args.is_empty() => self
-                .positional_arguments(args)
-                .and_then(|types| self.analyzer.common_type(&types)),
-            "nullif" if args.len() == 2 => self.positional_arguments(args).and_then(|inputs| {
-                let equality = self.operator("=", &inputs)?;
-                equality
-                    .argument(0)?
-                    .map(ExprType::Known)
-                    .ok_or_else(|| type_mismatch("cannot resolve NULLIF type"))
-            }),
+            "grouping" if self.scope.site != ExpressionSite::Ordinary => {
+                Err(type_mismatch("grouping operations are not allowed here"))
+            }
             "grouping" if !args.is_empty() => self
                 .positional_arguments(args)
                 .map(|_| ExprType::Known(ColumnType::Integer(IntegerWidth::Regular))),
@@ -285,10 +460,10 @@ impl ExpressionContext<'_, '_> {
         Ok(())
     }
 
-    fn arguments(&self, args: &[FunctionArg]) -> Result<(Vec<Option<String>>, Vec<ExprType>)> {
-        let mut names = Vec::with_capacity(args.len());
+    fn arguments(&self, args: &[FunctionArg]) -> Result<(ArgumentNames, Vec<ExprType>)> {
+        let mut names = ArgumentNames::default();
         let mut inputs = Vec::with_capacity(args.len());
-        for arg in args {
+        for (index, arg) in args.iter().enumerate() {
             let (name, arg) = match arg {
                 FunctionArg::Unnamed(arg) => (None, arg),
                 FunctionArg::Named {
@@ -300,14 +475,25 @@ impl ExpressionContext<'_, '_> {
                     name: Expr::Identifier(name),
                     arg,
                     operator: FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment,
-                } => (Some(self.analyzer.identifier(name)), arg),
+                } => (Some(name), arg),
                 _ => {
                     return Err(error_unsupported(format!(
                         "PostgreSQL function argument {arg}"
                     )));
                 }
             };
-            if name.is_none() && names.iter().any(Option::is_some) {
+            if name.is_some_and(variadic_syntax::is_explicit) {
+                if index + 1 != args.len() {
+                    return Err(type_mismatch(
+                        "VARIADIC must mark the last function argument",
+                    ));
+                }
+                names.explicit_variadic = true;
+            }
+            let name = name
+                .filter(|name| !variadic_syntax::is_positional(name))
+                .map(|name| self.analyzer.identifier(name));
+            if name.is_none() && !names.by_position.is_empty() {
                 return Err(type_mismatch(
                     "positional PostgreSQL function argument follows named argument",
                 ));
@@ -369,6 +555,38 @@ impl ExpressionContext<'_, '_> {
         allowed.then(|| types::column(name).map(ExprType::Known))
     }
 
+    fn plain_function_candidates<'a>(
+        &'a self,
+        schema: Option<&str>,
+        name: &str,
+        names: &ArgumentNames,
+        inputs: &[ExprType],
+        candidates: &mut Vec<Candidate<'a>>,
+    ) -> Option<Result> {
+        for (namespace, signatures) in self.analyzer.dialect.schema.postgres_routines(name, schema)
+        {
+            if let Some(position) = self.search_position(schema, namespace) {
+                candidates.extend(
+                    signatures
+                        .iter()
+                        .filter_map(|signature| routine_candidate(signature, names, position)),
+                );
+            }
+        }
+        if !names.by_position.is_empty() {
+            return None;
+        }
+        self.registered_functions(schema, name, inputs.len(), candidates);
+        if schema.is_some_and(|schema| schema != "pg_catalog")
+            || candidates
+                .iter()
+                .any(|candidate| candidate.has_exact_args(inputs))
+        {
+            return None;
+        }
+        self.function_cast(name, inputs)
+    }
+
     fn search_position(
         &self,
         explicit_schema: Option<&str>,
@@ -405,34 +623,40 @@ impl ExpressionContext<'_, '_> {
         arity: usize,
         candidates: &mut Vec<Candidate<'a>>,
     ) {
-        candidates.extend(
-            self.analyzer
-                .options
-                .functions
+        for function in &self.analyzer.options.functions {
+            if function.name != name || function.args.len() != arity {
+                continue;
+            }
+            let Some(search_position) = self.search_position(schema, &function.schema) else {
+                continue;
+            };
+            let args = function
+                .args
                 .iter()
-                .filter_map(|function| {
-                    if function.name != name || function.args.len() != arity {
-                        return None;
-                    }
-                    let search_position = self.search_position(schema, &function.schema)?;
-                    let args = function
-                        .args
-                        .iter()
-                        .map(types::id)
-                        .collect::<Option<Vec<_>>>()?;
-                    Some(Candidate {
-                        args,
-                        result: "",
-                        expanded_variadic: false,
-                        search_position,
-                        registered_result: Some(&function.output),
-                    })
-                }),
-        );
+                .map(TypeId::declared)
+                .collect::<Vec<_>>();
+            if candidates.iter().any(|candidate| {
+                candidate.search_position == search_position
+                    && matches!(candidate.result, CandidateResult::Routine(signature)
+                        if signature.args.len() == args.len() && signature.args.iter().zip(&args)
+                            .all(|(declared, id)| TypeId::declared(&declared.data_type) == *id))
+            }) {
+                continue;
+            }
+            candidates.push(Candidate {
+                args,
+                result: CandidateResult::Registered(&function.output),
+                variadic: Variadic::None,
+                search_position,
+            });
+        }
     }
 
     pub(super) fn builtin(&self, name: &str, inputs: &[ExprType]) -> Result {
-        let names = vec![None; inputs.len()];
+        let names = ArgumentNames {
+            count: inputs.len(),
+            ..ArgumentNames::default()
+        };
         let candidates = catalog::functions(name)
             .filter_map(|signature| builtin_candidate(signature, &names, 0))
             .collect();
@@ -466,6 +690,34 @@ fn json_object_entry(arg: &FunctionArg) -> bool {
     )
 }
 
+// Check the selected overload. A scalar overload with the same name remains legal.
+fn validate_function_site(site: ExpressionSite, declaration: CandidateResult<'_>) -> Result<()> {
+    let kind = match declaration {
+        CandidateResult::Builtin { kind, .. } => kind,
+        CandidateResult::Routine(signature) if signature.returns_set => FunctionKind::SetReturning,
+        _ => return Ok(()),
+    };
+    let kind = match kind {
+        FunctionKind::Regular => return Ok(()),
+        FunctionKind::SetReturning if site == ExpressionSite::TableArgument => {
+            return Err(type_mismatch(
+                "set-returning functions must appear at top level of FROM",
+            ));
+        }
+        FunctionKind::SetReturning => "set-returning",
+        FunctionKind::Window => "window",
+        _ => "aggregate",
+    };
+    let context = match site {
+        ExpressionSite::TableArgument => "functions in FROM",
+        ExpressionSite::RowFilter => "row filters",
+        ExpressionSite::Ordinary => return Ok(()),
+    };
+    Err(type_mismatch(format!(
+        "{kind} functions are not allowed in {context}"
+    )))
+}
+
 fn function_kind_matches(
     kind: FunctionKind,
     function: &Function,
@@ -488,7 +740,9 @@ fn function_kind_matches(
             && !distinct;
     }
     match kind {
-        FunctionKind::Regular => function.filter.is_none() && !inline_order && !distinct && !star,
+        FunctionKind::Regular | FunctionKind::SetReturning => {
+            function.filter.is_none() && !inline_order && !distinct && !star
+        }
         FunctionKind::Aggregate => true,
         _ => false,
     }
@@ -496,53 +750,148 @@ fn function_kind_matches(
 
 fn builtin_candidate<'a>(
     signature: Signature,
-    supplied_names: &[Option<String>],
+    supplied_names: &ArgumentNames,
     search_position: usize,
 ) -> Option<Candidate<'a>> {
-    let mut args: Vec<_> = signature.args.split_ascii_whitespace().collect();
+    let mut args: Vec<_> = signature
+        .args
+        .split_ascii_whitespace()
+        .map(TypeId::Builtin)
+        .collect();
     let minimum = args.len() - signature.default_count;
-    let supplied = supplied_names.len();
-    let mut expanded_variadic = false;
-    if supplied_names.iter().any(Option::is_some) {
-        if supplied > args.len() {
+    let variadic = candidate_arguments(
+        &mut args,
+        supplied_names,
+        signature.named_args.split_ascii_whitespace().map(Some),
+        minimum,
+        signature.variadic.map(TypeId::Builtin),
+    )?;
+    Some(Candidate {
+        args,
+        result: CandidateResult::Builtin {
+            data_type: signature.result,
+            columns: signature.output_columns,
+            kind: signature.kind,
+        },
+        variadic,
+        search_position,
+    })
+}
+
+fn routine_candidate<'a>(
+    signature: &'a RoutineSignature,
+    supplied_names: &ArgumentNames,
+    search_position: usize,
+) -> Option<Candidate<'a>> {
+    let mut args: Vec<_> = signature
+        .args
+        .iter()
+        .map(|arg| TypeId::declared(&arg.data_type))
+        .collect();
+    let minimum = signature
+        .args
+        .iter()
+        .take_while(|arg| !arg.defaulted)
+        .count();
+    let variadic = signature
+        .args
+        .last()
+        .filter(|arg| arg.variadic)
+        .and_then(|arg| TypeId::declared(&arg.data_type).variadic_element());
+    let variadic = candidate_arguments(
+        &mut args,
+        supplied_names,
+        signature.args.iter().map(|arg| arg.name.as_deref()),
+        minimum,
+        variadic,
+    )?;
+    Some(Candidate {
+        args,
+        result: CandidateResult::Routine(signature),
+        variadic,
+        search_position,
+    })
+}
+
+fn candidate_arguments<'a>(
+    args: &mut Vec<TypeId<'a>>,
+    supplied: &ArgumentNames,
+    declared_names: impl Iterator<Item = Option<&'a str>>,
+    minimum: usize,
+    variadic: Option<TypeId<'a>>,
+) -> Option<Variadic> {
+    let count = supplied.count;
+    let explicit_any = supplied.explicit_variadic && variadic == Some(TypeId::Builtin("any"));
+    if !supplied.by_position.is_empty() {
+        // PostgreSQL cannot match named arguments against expanded variadics.
+        if count > args.len() || (variadic.is_some() && !supplied.explicit_variadic) {
             return None;
         }
-        let declared: Vec<_> = signature.named_args.split_ascii_whitespace().collect();
+        let declared: Vec<_> = declared_names.collect();
         if declared.len() != args.len() {
             return None;
         }
         let mut used = vec![false; args.len()];
-        let mut reordered = Vec::with_capacity(supplied);
-        for (index, supplied_name) in supplied_names.iter().enumerate() {
-            let position = match supplied_name {
-                Some(name) => declared.iter().position(|candidate| *candidate == name)?,
+        let mut reordered = Vec::with_capacity(count);
+        let mut last_position = 0;
+        for (index, name) in supplied.by_position.iter().enumerate() {
+            let position = match name {
+                Some(name) => declared
+                    .iter()
+                    .position(|candidate| *candidate == Some(name))?,
                 None => index,
             };
             if std::mem::replace(&mut used[position], true) {
                 return None;
             }
             reordered.push(args[position]);
+            last_position = position;
         }
         if !used[..minimum].iter().all(|matched| *matched) {
             return None;
         }
-        args = reordered;
-    } else if supplied >= args.len()
-        && let Some(variadic) = signature.variadic
+        *args = reordered;
+        if supplied.explicit_variadic && last_position + 1 != count {
+            return Some(Variadic::Misplaced);
+        }
+    } else if !supplied.explicit_variadic
+        && count >= args.len()
+        && let Some(variadic) = variadic
     {
         args.pop();
-        args.resize(supplied, variadic);
-        expanded_variadic = true;
-    } else if supplied >= minimum && supplied <= args.len() {
-        args.truncate(supplied);
+        args.resize(count, variadic);
+        return Some(Variadic::Expanded);
+    } else if count >= minimum && count <= args.len() {
+        args.truncate(count);
     } else {
         return None;
     }
-    Some(Candidate {
-        args,
-        result: signature.result,
-        expanded_variadic,
-        search_position,
-        registered_result: None,
+    Some(if explicit_any {
+        Variadic::ExplicitAny
+    } else {
+        Variadic::None
     })
+}
+
+fn routine_projections<'a>(
+    columns: impl Iterator<Item = (&'a str, &'a ColumnType)>,
+    resolution: &CatalogResolution<'_>,
+) -> Result<TableFunctionResult> {
+    columns
+        .map(|(name, data_type)| {
+            resolution
+                .declared_column(data_type)
+                .map(|ty| function_column(name, ty))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(TableFunctionResult::Columns)
+}
+
+fn function_column(name: &str, data_type: ColumnType) -> Projection {
+    Projection {
+        name: Some(name.to_owned()),
+        ty: ExprType::Known(data_type),
+        span: None,
+        nullable: true,
+    }
 }

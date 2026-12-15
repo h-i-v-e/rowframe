@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
     feature = "query-analysis",
     any(feature = "postgres", feature = "postgres-offline")
 ))]
-use crate::postgres::types::CustomTypes;
+use crate::postgres::{
+    query_routines::{QueryRoutines, RoutineSignature, qualified_type_name},
+    types::{CustomTypes, TypeReference},
+};
 use crate::{Error, MigrationOptions, model};
 
 pub use crate::model::{
@@ -47,6 +50,11 @@ pub enum Target<'a> {
 pub struct Schema {
     dialect: Dialect,
     logical: Result<LogicalSchema, Error>,
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    postgres_queries: QueryRoutines,
     #[cfg(feature = "postgres-offline")]
     postgres_mutation_targets: Option<BTreeSet<QualifiedName>>,
     #[cfg(any(
@@ -181,6 +189,11 @@ impl Schema {
         Ok(Self {
             dialect,
             logical,
+            #[cfg(all(
+                feature = "query-analysis",
+                any(feature = "postgres", feature = "postgres-offline")
+            ))]
+            postgres_queries: QueryRoutines::default(),
             #[cfg(feature = "postgres-offline")]
             postgres_mutation_targets: None,
             native,
@@ -195,12 +208,22 @@ impl Schema {
     /// managed enum types before their referencing tables in the DDL. An enum
     /// declaration takes precedence over the same name in `types`.
     pub fn parse_postgres_with_external_types(sql: &str, types: &[&str]) -> Result<Self, Error> {
-        let (physical, objects) = crate::postgres::parser::parse_analysis(sql, types, &[])?;
-        #[cfg(not(any(feature = "postgres", feature = "sqlite", feature = "mariadb")))]
+        let (physical, objects) = crate::postgres::parser::parse_analysis(sql, types, &[], false)?;
+        #[cfg(not(any(
+            feature = "postgres",
+            feature = "postgres-offline",
+            feature = "sqlite",
+            feature = "mariadb"
+        )))]
         let _ = objects;
         Ok(Self {
             dialect: Dialect::Postgres,
             logical: Ok(LogicalSchema::from_model(&physical)),
+            #[cfg(all(
+                feature = "query-analysis",
+                any(feature = "postgres", feature = "postgres-offline")
+            ))]
+            postgres_queries: QueryRoutines::from_ddl(&physical, &objects),
             #[cfg(feature = "postgres-offline")]
             postgres_mutation_targets: None,
             #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb"))]
@@ -227,9 +250,10 @@ impl Schema {
         external_types: &[&str],
         extensions: &[PostgresExtension<'_>],
     ) -> Result<Self, Error> {
-        let (physical, _) =
-            crate::postgres::parser::parse_analysis(sql, external_types, extensions)?;
-        Ok(Self::postgres_analysis(physical))
+        let (physical, objects) =
+            crate::postgres::parser::parse_analysis(sql, external_types, extensions, true)?;
+        let routines = QueryRoutines::from_ddl(&physical, &objects);
+        Ok(Self::postgres_analysis(physical, routines))
     }
 
     /// Load a versioned PostgreSQL catalog snapshot for offline query analysis.
@@ -238,8 +262,8 @@ impl Schema {
     /// Snapshot schemas are analysis-only and cannot be reconciled.
     #[cfg(feature = "postgres-offline")]
     pub fn from_postgres_catalog(snapshot: &str) -> Result<Self, Error> {
-        let (model, mutation_targets) = crate::postgres::query_catalog::import(snapshot)?;
-        let mut schema = Self::postgres_analysis(model);
+        let (model, mutation_targets, routines) = crate::postgres::query_catalog::import(snapshot)?;
+        let mut schema = Self::postgres_analysis(model, routines);
         schema.postgres_mutation_targets = Some(mutation_targets);
         Ok(schema)
     }
@@ -248,14 +272,76 @@ impl Schema {
         feature = "query-analysis",
         any(feature = "postgres", feature = "postgres-offline")
     ))]
-    fn postgres_analysis(model: model::Schema) -> Self {
+    fn postgres_analysis(model: model::Schema, postgres_queries: QueryRoutines) -> Self {
         Self {
             dialect: Dialect::Postgres,
             logical: Ok(LogicalSchema::from_model(&model)),
+            postgres_queries,
             #[cfg(feature = "postgres-offline")]
             postgres_mutation_targets: None,
             native: NativeSchema::PostgresAnalysis(model.postgres_types),
         }
+    }
+
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(crate) fn postgres_routines(
+        &self,
+        name: &str,
+        schema: Option<&str>,
+    ) -> impl Iterator<Item = (&str, &[RoutineSignature])> + use<'_> {
+        self.postgres_queries.signatures(name, schema)
+    }
+
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(crate) fn postgres_composite_columns(
+        &self,
+        data_type: &ColumnType,
+    ) -> Option<impl Iterator<Item = (&str, &ColumnType)>> {
+        let identity = data_type.postgres_base_type_name()?;
+        let composite = self.postgres_queries.composite_columns(identity);
+        let table = if composite.is_none() && self.dialect == Dialect::Postgres {
+            let name = qualified_type_name(identity)?;
+            self.logical.as_ref().ok()?.tables.get(&name)
+        } else {
+            None
+        };
+        (composite.is_some() || table.is_some()).then(|| {
+            composite
+                .into_iter()
+                .flatten()
+                .map(|column| (column.name.as_str(), &column.data_type))
+                .chain(
+                    table
+                        .into_iter()
+                        .flat_map(|table| &table.columns)
+                        .map(|column| (column.name.as_str(), &column.data_type)),
+                )
+        })
+    }
+
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(crate) fn postgres_composite_type(
+        &self,
+        reference: &TypeReference<'_>,
+        schema: &str,
+    ) -> Option<ColumnType> {
+        self.postgres_queries
+            .composite_type(reference, schema, &|name| {
+                self.dialect == Dialect::Postgres
+                    && self
+                        .logical
+                        .as_ref()
+                        .is_ok_and(|logical| logical.tables.contains_key(name))
+            })
     }
 
     #[cfg(all(

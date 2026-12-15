@@ -6,7 +6,8 @@ use crate::query::dialect::{JoinKind, QueryDialect};
 
 use super::{
     Analyzer, Ctes, Projection, QueryTypeError, Relation, Scope, close_columns, error_unsupported,
-    query, scope::identifier_path,
+    query,
+    scope::{LateralSource, identifier_path},
 };
 
 pub(in crate::query) fn target(
@@ -32,7 +33,14 @@ pub(in crate::query) fn from(
             joined.append(relation);
             joined = joins(analyzer, joined, &table.joins, parent, &[], ctes)?;
         } else {
-            let relation = table_with_joins(analyzer, table, parent, &[&joined], ctes)?;
+            let relation = table_with_joins(
+                analyzer,
+                table,
+                parent,
+                &[LateralSource::new(&joined, true)],
+                ctes,
+            )?;
+            joined.check_name_conflicts(analyzer, &relation)?;
             joined.append(relation);
         }
     }
@@ -43,7 +51,7 @@ fn table_with_joins(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     table: &TableWithJoins,
     parent: Option<&Scope<'_>>,
-    prior: &[&Relation],
+    prior: &[LateralSource<'_>],
     ctes: &Ctes<'_>,
 ) -> Result<Relation, QueryTypeError> {
     let relation = factor(analyzer, &table.relation, parent, prior, ctes)?;
@@ -55,7 +63,7 @@ fn joins(
     mut left: Relation,
     joins: &[Join],
     parent: Option<&Scope<'_>>,
-    prior: &[&Relation],
+    prior: &[LateralSource<'_>],
     ctes: &Ctes<'_>,
 ) -> Result<Relation, QueryTypeError> {
     for join in joins {
@@ -68,21 +76,23 @@ fn joins(
         let can_correlate = matches!(
             join.relation,
             TableFactor::Derived { lateral: true, .. } | TableFactor::NestedJoin { .. }
-        );
-        let mut right = if can_correlate && !matches!(kind, JoinKind::Right | JoinKind::Full) {
+        ) || analyzer.dialect.table_function_is_lateral(&join.relation);
+        let mut right = if can_correlate {
             let mut sources = Vec::with_capacity(prior.len() + 1);
             sources.extend_from_slice(prior);
-            sources.push(&left);
+            let accessible = !matches!(kind, JoinKind::Right | JoinKind::Full);
+            sources.push(LateralSource::new(&left, accessible));
             factor(analyzer, &join.relation, parent, &sources, ctes)?
         } else {
             factor(analyzer, &join.relation, parent, prior, ctes)?
         };
+        left.check_name_conflicts(analyzer, &right)?;
 
         let sources = [&left, &right];
         let join_scope = Scope::new(parent, &sources);
         let using = match constraint {
             JoinConstraint::On(expr) => {
-                analyzer.predicate(expr, &join_scope, ctes)?;
+                analyzer.row_filter(expr, &join_scope, ctes)?;
                 None
             }
             JoinConstraint::Using(columns) | JoinConstraint::UsingAlias(columns, _) => {
@@ -109,7 +119,7 @@ fn joins(
                 analyzer.dialect.rules().joins.using_keys_first,
             );
             if let JoinConstraint::UsingAlias(_, alias) = constraint {
-                left.add_binding(analyzer.identifier(alias), merged);
+                left.add_using_binding(analyzer.identifier(alias), merged)?;
             }
         } else {
             left.append(right);
@@ -122,7 +132,7 @@ pub(in crate::query) fn factor(
     analyzer: &Analyzer<'_, impl QueryDialect>,
     factor: &TableFactor,
     parent: Option<&Scope<'_>>,
-    prior: &[&Relation],
+    prior: &[LateralSource<'_>],
     ctes: &Ctes<'_>,
 ) -> Result<Relation, QueryTypeError> {
     match factor {
@@ -130,8 +140,12 @@ pub(in crate::query) fn factor(
             name,
             alias,
             args: None,
+            with_ordinality,
             ..
         } => {
+            if *with_ordinality {
+                return Err(error_unsupported("WITH ORDINALITY on a named table"));
+            }
             if let [reference] = &name.0[..]
                 && let Some(reference) = reference.as_ident()
             {
@@ -154,7 +168,7 @@ pub(in crate::query) fn factor(
             alias,
             ..
         } => {
-            let lateral_scope = Scope::new(parent, prior);
+            let lateral_scope = Scope::lateral(parent, prior);
             let subquery_parent = if *lateral {
                 if !analyzer.dialect.rules().joins.lateral {
                     return Err(error_unsupported("LATERAL"));
@@ -177,9 +191,12 @@ pub(in crate::query) fn factor(
             }
             Ok(relation)
         }
-        _ => Err(error_unsupported(
-            "table-valued function or table expression",
-        )),
+        _ => analyzer.dialect.bind_table_function(
+            analyzer,
+            factor,
+            &Scope::lateral(parent, prior),
+            ctes,
+        ),
     }
 }
 

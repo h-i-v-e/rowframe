@@ -1,10 +1,10 @@
-use sqlparser::ast::{Expr, Ident, SetOperator, SetQuantifier};
+use sqlparser::ast::{Expr, Ident, SetOperator, SetQuantifier, TableFactor};
 
 use crate::{QueryTypeError, QueryTypeOptions, schema::ColumnType};
 
 use super::{
-    Analyzer, ExprType, Projection,
-    resolve::{Ctes, Scope},
+    Analyzer, ExprType, Projection, error_unsupported,
+    resolve::{Ctes, Relation, Scope},
 };
 
 pub(super) trait QueryDialect: Sized {
@@ -13,6 +13,20 @@ pub(super) trait QueryDialect: Sized {
         names: &[String],
         options: &QueryTypeOptions,
     ) -> Option<(Vec<String>, Vec<Projection>)>;
+    fn table_function_is_lateral(&self, _factor: &TableFactor) -> bool {
+        false
+    }
+    fn bind_table_function(
+        &self,
+        _analyzer: &Analyzer<'_, Self>,
+        _factor: &TableFactor,
+        _scope: &Scope<'_>,
+        _ctes: &Ctes<'_>,
+    ) -> Result<Relation, QueryTypeError> {
+        Err(error_unsupported(
+            "table-valued function or table expression",
+        ))
+    }
     fn expression(
         &self,
         analyzer: &Analyzer<'_, Self>,
@@ -103,6 +117,7 @@ pub(super) struct JoinRules {
     pub left_to_right: bool,
     pub using_aliases: bool,
     pub lateral: bool,
+    pub unique_relation_names: bool,
     pub unique_using_keys: bool,
     pub using_keys_first: bool,
 }

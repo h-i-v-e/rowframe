@@ -4,7 +4,10 @@ use sqlparser::ast::{
     TrimWhereField, UnaryOperator, Value,
 };
 
-use crate::schema::{ColumnType, IntegerWidth};
+use crate::{
+    postgres::types::TypeReference,
+    schema::{ColumnType, IntegerWidth},
+};
 
 use super::{
     Analyzer, Ctes, ExprType, QueryTypeError, Scope, error_unsupported,
@@ -13,16 +16,22 @@ use super::{
 
 mod catalog;
 mod dialect;
+mod from_functions;
 mod functions;
 mod overload;
 mod row_bound;
+mod table_syntax;
 mod types;
+mod variadic_syntax;
 
 pub use dialect::ParsedQuery;
 pub(super) use dialect::Postgres;
 pub(crate) use dialect::{describe_postgres, infer_postgres};
 use overload::{Candidate, Overload, Resolved};
+pub(crate) use types::column as postgres_builtin_column;
 pub(super) use types::common_type;
+#[cfg(feature = "postgres-offline")]
+pub(crate) use types::is_builtin_composite;
 
 type Result<T = ExprType> = std::result::Result<T, QueryTypeError>;
 
@@ -294,15 +303,36 @@ impl ExpressionContext<'_, '_> {
     }
 
     fn data_type(&self, data_type: &DataType) -> Result<ColumnType> {
-        if let Some(name) = self
-            .analyzer
-            .dialect
-            .custom_types
-            .resolve(data_type, &self.analyzer.options.search_path)
-        {
-            return Ok(ColumnType::from_postgres(name));
+        let Some(reference) = TypeReference::parse(data_type) else {
+            return types::data_type(data_type);
+        };
+        let dialect = &self.analyzer.dialect;
+        let unsupported = || error_unsupported(format!("PostgreSQL type {data_type}"));
+        for schema in reference.schemas(&self.analyzer.options.search_path) {
+            if schema == "pg_catalog" && reference.is_builtin() {
+                if reference.has_modifiers() {
+                    return types::data_type(data_type);
+                }
+                let column = types::column(&reference.name)?;
+                if !reference.array || matches!(column, ColumnType::Array(_)) {
+                    return Ok(column);
+                }
+                let array = ColumnType::Array(Box::new(column));
+                return types::id(&array)
+                    .is_some()
+                    .then_some(array)
+                    .ok_or_else(unsupported);
+            }
+            if let Some(spelling) = dialect.custom_types.query_type(&reference, schema) {
+                return spelling
+                    .map(ColumnType::from_postgres)
+                    .ok_or_else(unsupported);
+            }
+            if let Some(ty) = dialect.schema.postgres_composite_type(&reference, schema) {
+                return Ok(ty);
+            }
         }
-        types::data_type(data_type)
+        Err(unsupported())
     }
 
     fn require(&self, ty: &ExprType, expected: &ColumnType) -> Result<()> {
@@ -359,7 +389,7 @@ impl ExpressionContext<'_, '_> {
             .result()
     }
 
-    fn operator<'a>(&self, name: &str, inputs: &[ExprType]) -> Result<Resolved<'a>> {
+    fn operator<'a>(&self, name: &str, inputs: &'a [ExprType]) -> Result<Resolved<'a>> {
         if matches!(name, "=" | "<>" | "<" | ">" | "<=" | ">=")
             && let Some(argument) = inputs.iter().find_map(|input| match input {
                 ExprType::Known(ty) if self.analyzer.dialect.is_enum_type(ty) => Some(ty),
@@ -383,14 +413,8 @@ impl ExpressionContext<'_, '_> {
         }
         let candidates = catalog::operators(name)
             .filter_map(|(args, result)| {
-                let args: Vec<_> = args.split_ascii_whitespace().collect();
-                (args.len() == inputs.len()).then_some(Candidate {
-                    args,
-                    result,
-                    expanded_variadic: false,
-                    search_position: 0,
-                    registered_result: None,
-                })
+                let candidate = Candidate::operator(args, result);
+                (candidate.args.len() == inputs.len()).then_some(candidate)
             })
             .collect();
         overload::resolve(self.analyzer, name, inputs, candidates, Overload::Operator)
@@ -422,7 +446,8 @@ impl ExpressionContext<'_, '_> {
                 _ => ExprType::Null,
             }
         };
-        let resolved = self.operator(&operator_name(op)?, &[left, right_element])?;
+        let inputs = [left, right_element];
+        let resolved = self.operator(&operator_name(op)?, &inputs)?;
         if !scalar_subquery && matches!(right_type, ExprType::Parameter(_)) {
             let element = resolved
                 .argument(1)?
@@ -561,9 +586,14 @@ impl ExpressionContext<'_, '_> {
         match element {
             ExprType::Known(ty @ ColumnType::Array(_)) => Ok(ExprType::Known(ty)),
             ExprType::Known(element) => {
+                let dialect = &self.analyzer.dialect;
                 let custom = element
                     .postgres_base_type_name()
-                    .is_some_and(|name| self.analyzer.dialect.custom_types.contains(name));
+                    .is_some_and(|name| dialect.custom_types.contains(name))
+                    || dialect
+                        .schema
+                        .postgres_composite_columns(&element)
+                        .is_some();
                 let array = ColumnType::Array(Box::new(element));
                 if types::id(&array).is_some() || custom {
                     Ok(ExprType::Known(array))
@@ -585,12 +615,31 @@ impl ExpressionContext<'_, '_> {
                 "PostgreSQL requires parentheses around a subscripted array constructor",
             ));
         }
-        let root = self.infer(root)?;
+        // SQLparser represents a qualified column before a subscript as
+        // an identifier followed by dot accesses. Parenthesized expressions
+        // remain separate, since their dots select composite fields.
+        let (root, chain) = if let Expr::Identifier(qualifier) = root
+            && matches!(chain.first(), Some(AccessExpr::Dot(Expr::Identifier(_))))
+        {
+            let path: Vec<_> = std::iter::once(self.analyzer.identifier(qualifier))
+                .chain(chain.iter().map_while(|access| match access {
+                    AccessExpr::Dot(Expr::Identifier(name)) => Some(self.analyzer.identifier(name)),
+                    _ => None,
+                }))
+                .collect();
+            let ty = self.scope.lookup(self.analyzer, &path)?.ty.clone();
+            (ty, &chain[path.len() - 1..])
+        } else {
+            (self.infer(root)?, chain)
+        };
         let ExprType::Known(root) = root else {
             return Err(type_mismatch(
                 "cannot determine the type of subscripted expression",
             ));
         };
+        if chain.is_empty() {
+            return Ok(ExprType::Known(root));
+        }
         let id = types::id(&root);
         let element = match &root {
             ColumnType::Array(element) => *element.clone(),

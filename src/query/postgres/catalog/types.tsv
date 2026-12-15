@@ -154,7 +154,7 @@ pg_snapshot	U	b	_pg_snapshot
 pg_type	C	c	_pg_type	
 point	G	b	_point	
 polygon	G	b	_polygon	
-record	P	p		
+record	P	p	_record	
 refcursor	U	b	_refcursor	
 regclass	N	b	_regclass	
 regcollation	N	b	_regcollation	

@@ -152,6 +152,7 @@ static RULES: BindingRules = BindingRules {
         left_to_right: true,
         using_aliases: false,
         lateral: false,
+        unique_relation_names: false,
         unique_using_keys: false,
         using_keys_first: false,
     },

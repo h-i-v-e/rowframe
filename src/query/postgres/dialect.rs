@@ -4,7 +4,7 @@ use std::{
 };
 
 use sqlparser::{
-    ast::{Expr, Ident, Statement},
+    ast::{Expr, Ident, Statement, TableFactor},
     dialect::PostgreSqlDialect,
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -20,11 +20,15 @@ use crate::{
 use super::super::{
     Analyzer, ExprType, Projection, QueryDescription, ResultColumn,
     dialect::{BindingRules, CteRules, DmlRules, JoinKind, JoinRules, QueryDialect},
-    resolve::{Ctes, Scope},
+    resolve::{Ctes, ExpressionSite, Relation, Scope},
     returning, single_statement, type_mismatch,
 };
 
-use super::row_bound::row_bound;
+use super::{
+    row_bound::row_bound,
+    table_syntax::{self, TableSyntax},
+    variadic_syntax,
+};
 
 /// One PostgreSQL statement parsed independently of the schema and type hints.
 ///
@@ -33,6 +37,7 @@ use super::row_bound::row_bound;
 pub struct ParsedQuery {
     statement: Statement,
     placeholders: BTreeMap<Location, String>,
+    table_syntax: TableSyntax,
 }
 
 impl ParsedQuery {
@@ -46,10 +51,11 @@ impl ParsedQuery {
                 _ => None,
             })
             .collect();
-        let statement = parse_statement(tokens)?;
+        let (statement, table_syntax) = parse_statement(tokens)?;
         Ok(Self {
             statement,
             placeholders,
+            table_syntax,
         })
     }
 
@@ -68,7 +74,7 @@ impl ParsedQuery {
         tables: &BTreeMap<QualifiedName, Table>,
         options: &QueryTypeOptions,
     ) -> Result<QueryDescription, QueryTypeError> {
-        let dialect = Postgres::new(schema, tables);
+        let dialect = Postgres::new(schema, tables, &self.table_syntax);
         let mut analyzer = Analyzer::new(dialect, options);
         analyzer.parameter_locations = Some(RefCell::default());
         analyzer.allow_commands = true;
@@ -103,8 +109,8 @@ pub(crate) fn infer_postgres(
     options: &QueryTypeOptions,
 ) -> Result<Vec<ResultColumn>, QueryTypeError> {
     let tables = schema.tables()?;
-    let statement = parse_statement(tokenize(sql)?)?;
-    Analyzer::new(Postgres::new(schema, tables), options).infer(&statement)
+    let (statement, table_syntax) = parse_statement(tokenize(sql)?)?;
+    Analyzer::new(Postgres::new(schema, tables, &table_syntax), options).infer(&statement)
 }
 
 pub(crate) fn describe_postgres(
@@ -117,13 +123,21 @@ pub(crate) fn describe_postgres(
 }
 
 pub(in crate::query) struct Postgres<'a> {
+    pub(super) schema: &'a Schema,
+    pub(super) table_syntax: &'a TableSyntax,
     tables: &'a BTreeMap<QualifiedName, Table>,
     pub(super) custom_types: &'a CustomTypes,
 }
 
 impl<'a> Postgres<'a> {
-    fn new(schema: &'a Schema, tables: &'a BTreeMap<QualifiedName, Table>) -> Self {
+    fn new(
+        schema: &'a Schema,
+        tables: &'a BTreeMap<QualifiedName, Table>,
+        table_syntax: &'a TableSyntax,
+    ) -> Self {
         Self {
+            schema,
+            table_syntax,
             tables,
             custom_types: schema.postgres_types(),
         }
@@ -166,29 +180,48 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>, ParserError> {
     Ok(Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location()?)
 }
 
-fn parse_statement(tokens: Vec<TokenWithSpan>) -> Result<Statement, QueryTypeError> {
-    let statements = parse_tokens(&PostgreSqlDialect {}, tokens)?;
-    single_statement(statements)
+fn parse_statement(
+    mut tokens: Vec<TokenWithSpan>,
+) -> Result<(Statement, TableSyntax), QueryTypeError> {
+    let dialect = PostgreSqlDialect {};
+    let mut has_variadic = false;
+    for token in &mut tokens {
+        if let Token::Word(word) = &mut token.token {
+            match word.keyword {
+                // The dedicated UNNEST parser loses named argument structure.
+                Keyword::UNNEST => word.keyword = Keyword::NoKeyword,
+                Keyword::VARIADIC => has_variadic = true,
+                _ => {}
+            }
+        }
+    }
+    if has_variadic {
+        tokens = variadic_syntax::adapt(tokens);
+    }
+    let syntax = table_syntax::adapt(&dialect, &mut tokens)?;
+    let statement = single_statement(parse_tokens(&dialect, tokens, |parser| {
+        parser.parse_statements()
+    })?)?;
+    Ok((statement, syntax))
 }
 
-fn parse_tokens(
+pub(super) fn parse_tokens<T>(
     dialect: &PostgreSqlDialect,
     mut tokens: Vec<TokenWithSpan>,
-) -> Result<Vec<Statement>, ParserError> {
+    parse: impl Fn(&mut Parser<'_>) -> Result<T, ParserError>,
+) -> Result<T, ParserError> {
     let might_use_extra_strength = tokens.iter().enumerate().any(|(index, token)| {
         is_keyword(token, Keyword::FOR) && extra_lock_keywords(&tokens[index + 1..]).is_some()
     });
     if !might_use_extra_strength {
-        return Parser::new(dialect)
-            .with_tokens_with_locations(tokens)
-            .parse_statements();
+        return parse(&mut Parser::new(dialect).with_tokens_with_locations(tokens));
     }
 
     // sqlparser only models FOR UPDATE and FOR SHARE. Retry at its lock
     // parser's error so FOR in expressions (such as SUBSTRING) is left alone.
     loop {
         let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens.clone());
-        let result = parser.parse_statements();
+        let result = parse(&mut parser);
         if !matches!(&result, Err(ParserError::ParserError(message))
             if message.starts_with("Expected: one of UPDATE or SHARE, found:"))
         {
@@ -209,7 +242,7 @@ fn parse_tokens(
     }
 }
 
-fn extra_lock_keywords(tokens: &[TokenWithSpan]) -> Option<(usize, Option<usize>)> {
+pub(super) fn extra_lock_keywords(tokens: &[TokenWithSpan]) -> Option<(usize, Option<usize>)> {
     let mut words = tokens
         .iter()
         .enumerate()
@@ -250,6 +283,25 @@ impl QueryDialect for Postgres<'_> {
             })
             .collect();
         Some((vec![name.schema.clone(), name.name.clone()], columns))
+    }
+
+    fn table_function_is_lateral(&self, factor: &TableFactor) -> bool {
+        super::from_functions::is_table_function(factor)
+    }
+
+    fn bind_table_function(
+        &self,
+        analyzer: &Analyzer<'_, Self>,
+        factor: &TableFactor,
+        scope: &Scope<'_>,
+        ctes: &Ctes<'_>,
+    ) -> Result<Relation, QueryTypeError> {
+        let context = super::ExpressionContext {
+            analyzer,
+            scope: &scope.at(ExpressionSite::TableArgument),
+            ctes,
+        };
+        super::from_functions::bind(&context, factor)
     }
 
     fn expression(
@@ -404,6 +456,7 @@ static RULES: BindingRules = BindingRules {
         left_to_right: false,
         using_aliases: true,
         lateral: true,
+        unique_relation_names: true,
         unique_using_keys: true,
         using_keys_first: true,
     },

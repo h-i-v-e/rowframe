@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::postgres::{Client, IsolationLevel};
+use ::postgres::{Client, IsolationLevel, Row};
 
 use super::{
     Catalog, CatalogColumn, CatalogKey, CatalogRelation, CatalogType, CatalogTypeRef, KeyKind,
-    RelationKind, VERSION, invalid, valid_namespace,
+    RelationKind, VERSION, invalid, routines, valid_namespace,
 };
 use crate::Error;
 use crate::postgres::{adapter::require_idle_connection, database_error};
@@ -20,12 +20,15 @@ const RELATIONS: &str = r#"
 const COLUMNS: &str = r#"
     SELECT c.oid AS relation_oid, a.attname::text AS name, base.oid AS type_oid,
            ns.nspname::text AS type_schema, base.typname::text AS type_name,
-           element.oid IS NOT NULL AS is_array,
+           element.oid IS NOT NULL AS is_array, base.typtype = 'c' AS is_composite,
            CASE WHEN ns.nspname = 'pg_catalog' AND NOT EXISTS (
                SELECT FROM pg_catalog.pg_depend AS d
                 WHERE d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = base.oid
                   AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
-           ) THEN pg_catalog.format_type(base.oid, a.atttypmod) END AS builtin_spelling,
+           ) THEN CASE WHEN base.typtype = 'c'
+                  THEN 'pg_catalog.' || pg_catalog.quote_ident(base.typname)
+                  ELSE pg_catalog.format_type(base.oid, a.atttypmod) END
+           END AS builtin_spelling,
            CASE WHEN a.atttypmod >= 0 THEN pg_catalog.substr(
                pg_catalog.format_type(base.oid, a.atttypmod),
                pg_catalog.length(pg_catalog.format_type(base.oid, NULL)) + 1
@@ -124,8 +127,9 @@ const KEYS: &str = r#"
 ///
 /// Pass exact, case-sensitive namespace names and an idle client. The exporter uses a
 /// read-only, repeatable-read transaction. It captures relation columns, enum labels,
-/// custom type identities, and keys suitable for query row bounds. Include
-/// `information_schema` explicitly to capture its relations.
+/// custom type identities, keys suitable for query row bounds, function overloads, and
+/// composite field definitions used by the selected namespaces.
+/// Include `information_schema` explicitly to capture its relations.
 ///
 /// # Errors
 ///
@@ -181,28 +185,15 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
         );
     }
     let mut custom_oids = BTreeSet::new();
+    let mut column_composite_oids = BTreeSet::new();
     for row in tx.query(COLUMNS, &[&namespaces])? {
         let relation = relations
             .get_mut(&row.try_get::<_, u32>("relation_oid")?)
             .ok_or_else(|| invalid("column references an unknown relation"))?;
-        let data_type = match row.try_get::<_, Option<String>>("builtin_spelling")? {
-            Some(spelling) => CatalogTypeRef::Builtin {
-                spelling,
-                name: row.try_get("type_name")?,
-                array: row.try_get("is_array")?,
-            },
-            None => {
-                custom_oids.insert(row.try_get::<_, u32>("type_oid")?);
-                CatalogTypeRef::Custom {
-                    schema: row.try_get("type_schema")?,
-                    name: row.try_get("type_name")?,
-                    array: row.try_get("is_array")?,
-                    modifiers: row
-                        .try_get::<_, Option<String>>("type_modifiers")?
-                        .filter(|modifiers| !modifiers.is_empty()),
-                }
-            }
-        };
+        let data_type = CatalogTypeRef::from_row(&row, &mut custom_oids)?;
+        if row.try_get("is_composite")? {
+            column_composite_oids.insert(row.try_get("type_oid")?);
+        }
         relation.columns.push(CatalogColumn {
             name: row.try_get("name")?,
             nullable: row.try_get("nullable")?,
@@ -224,6 +215,8 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
             columns: row.try_get("columns")?,
         });
     }
+    let (routines, composites) =
+        routines::export(&mut tx, namespaces, column_composite_oids, &mut custom_oids)?;
     let custom_oids: Vec<_> = custom_oids.into_iter().collect();
     let types = tx
         .query(TYPES, &[&namespaces, &custom_oids])?
@@ -249,9 +242,39 @@ pub fn export_query_catalog(client: &mut Client, namespaces: &[&str]) -> Result<
         namespaces: found,
         types,
         relations,
+        routines,
+        composites,
     };
     let mut json =
         serde_json::to_string_pretty(&catalog).map_err(|error| invalid(error.to_string()))?;
     json.push('\n');
     Ok(json)
+}
+
+impl CatalogTypeRef {
+    pub(super) fn from_row(
+        row: &Row,
+        custom_oids: &mut BTreeSet<u32>,
+    ) -> Result<Self, ::postgres::Error> {
+        Ok(
+            match row.try_get::<_, Option<String>>("builtin_spelling")? {
+                Some(spelling) => Self::Builtin {
+                    spelling,
+                    name: row.try_get("type_name")?,
+                    array: row.try_get("is_array")?,
+                },
+                None => {
+                    custom_oids.insert(row.try_get("type_oid")?);
+                    Self::Custom {
+                        schema: row.try_get("type_schema")?,
+                        name: row.try_get("type_name")?,
+                        array: row.try_get("is_array")?,
+                        modifiers: row
+                            .try_get::<_, Option<String>>("type_modifiers")?
+                            .filter(|modifiers| !modifiers.is_empty()),
+                    }
+                }
+            },
+        )
+    }
 }

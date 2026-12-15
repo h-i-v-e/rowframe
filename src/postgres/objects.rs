@@ -26,6 +26,11 @@ mod privileges;
 pub(crate) struct Objects {
     pub routines: Vec<Routine>,
     pub triggers: Vec<Trigger>,
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(super) composites: Vec<super::query_routines::DeclaredComposite>,
 }
 
 #[derive(Debug)]
@@ -36,6 +41,11 @@ pub(crate) struct Routine {
     pub arguments: String,
     #[cfg(feature = "postgres")]
     pub suffix: String,
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(super) query: Option<super::query_routines::DeclaredRoutine>,
 }
 
 #[derive(Debug)]
@@ -308,7 +318,7 @@ impl Routine {
         };
         let arguments = definition
             .args
-            .into_iter()
+            .iter()
             .flatten()
             .filter(|arg| arg.mode != Some(ArgMode::Out))
             .map(|arg| {
@@ -318,6 +328,20 @@ impl Routine {
             .collect::<Vec<_>>()
             .join(", ");
         consume_routine_body(parser)?;
+        #[cfg(all(
+            feature = "query-analysis",
+            any(feature = "postgres", feature = "postgres-offline")
+        ))]
+        let query = (keyword == "FUNCTION")
+            .then(|| {
+                super::query_routines::DeclaredRoutine::parse(
+                    definition.args.unwrap_or_default(),
+                    &sql[signature_end..token_start(sql, parser)],
+                )
+            })
+            .transpose()
+            .ok()
+            .flatten();
         #[cfg(not(feature = "postgres"))]
         let _ = keyword;
         Ok(Self {
@@ -329,6 +353,11 @@ impl Routine {
             suffix: sql[parameters_start..token_start(sql, parser)]
                 .trim_end()
                 .to_owned(),
+            #[cfg(all(
+                feature = "query-analysis",
+                any(feature = "postgres", feature = "postgres-offline")
+            ))]
+            query,
         })
     }
 

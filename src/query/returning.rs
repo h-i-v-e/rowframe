@@ -149,7 +149,7 @@ fn analyze_conflict(
             target_scope.resolve_ref(analyzer, std::slice::from_ref(column))?;
         }
         if let Some(predicate) = predicate {
-            analyzer.predicate(predicate, target_scope, ctes)?;
+            analyzer.row_filter(predicate, target_scope, ctes)?;
         }
     }
 
@@ -168,7 +168,7 @@ fn analyze_conflict(
         assign(analyzer, assignment, target_scope, &scope, ctes)?;
     }
     if let Some(predicate) = &update.selection {
-        analyzer.predicate(predicate, &scope, ctes)?;
+        analyzer.row_filter(predicate, &scope, ctes)?;
     }
     Ok(())
 }
@@ -247,6 +247,7 @@ fn analyze_update(
             return Err(error_unsupported("UPDATE FROM before SET"));
         }
     };
+    relation.check_name_conflicts(analyzer, &auxiliary)?;
     let targets = [&relation];
     let target_scope = Scope::new(None, &targets);
     let sources = [&relation, &auxiliary];
@@ -255,7 +256,7 @@ fn analyze_update(
         assign(analyzer, assignment, &target_scope, &scope, ctes)?;
     }
     if let Some(predicate) = &update.selection {
-        analyzer.predicate(predicate, &scope, ctes)?;
+        analyzer.row_filter(predicate, &scope, ctes)?;
     }
     target.project(analyzer, items, &relation, &scope, ctes)
 }
@@ -281,10 +282,11 @@ fn analyze_delete(
         None => Relation::default(),
         Some(_) => return Err(error_unsupported("DELETE USING")),
     };
+    relation.check_name_conflicts(analyzer, &auxiliary)?;
     let sources = [&relation, &auxiliary];
     let scope = Scope::new(None, &sources);
     if let Some(predicate) = &delete.selection {
-        analyzer.predicate(predicate, &scope, ctes)?;
+        analyzer.row_filter(predicate, &scope, ctes)?;
     }
     target.project(analyzer, items, &relation, &scope, ctes)
 }

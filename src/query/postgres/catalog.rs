@@ -7,6 +7,8 @@
 
 use std::sync::OnceLock;
 
+use crate::postgres::types::builtin_type_row;
+
 struct Table {
     data: &'static str,
     rows: OnceLock<Vec<&'static str>>,
@@ -32,7 +34,6 @@ impl Table {
     }
 }
 
-static TYPES: Table = Table::new(include_str!("catalog/types.tsv"));
 static FUNCTIONS: Table = Table::new(include_str!("catalog/functions.tsv"));
 static OPERATORS: Table = Table::new(include_str!("catalog/operators.tsv"));
 static CASTS: Table = Table::new(include_str!("catalog/casts.tsv"));
@@ -48,7 +49,7 @@ pub(super) struct PgType {
 }
 
 pub(super) fn pg_type(name: &str) -> Option<PgType> {
-    let mut fields = TYPES.matching(name).next()?;
+    let mut fields = builtin_type_row(name)?.split('\t');
     let name = fields.next()?;
     let category = fields.next()?.as_bytes()[0];
     Some(PgType {
@@ -69,11 +70,15 @@ pub(super) struct Signature {
     pub default_count: usize,
     pub named_args: &'static str,
     pub direct_args: usize,
+    // Space-separated name:type pairs extracted from pg_proc OUT, INOUT and TABLE arguments.
+    pub output_columns: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FunctionKind {
     Regular,
+    // The signature table uses "s" for ordinary functions with pg_proc.proretset.
+    SetReturning,
     Aggregate,
     Window,
     Ordered,
@@ -88,6 +93,7 @@ pub(super) fn functions(name: &str) -> impl Iterator<Item = Signature> + use<> {
             result: fields.next()?,
             variadic: fields.next().filter(|field| !field.is_empty()),
             kind: match fields.next()? {
+                "s" => FunctionKind::SetReturning,
                 "a" => FunctionKind::Aggregate,
                 "w" => FunctionKind::Window,
                 "o" => FunctionKind::Ordered,
@@ -97,6 +103,7 @@ pub(super) fn functions(name: &str) -> impl Iterator<Item = Signature> + use<> {
             default_count: fields.next()?.parse().ok()?,
             named_args: fields.next()?,
             direct_args: fields.next()?.parse().ok()?,
+            output_columns: fields.next().unwrap_or_default(),
         })
     })
 }

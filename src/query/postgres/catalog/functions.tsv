@@ -20,7 +20,7 @@ abs	int8	int8		f	0		0
 abs	numeric	numeric		f	0		0
 aclcontains	_aclitem aclitem	bool		f	0		0
 acldefault	char oid	_aclitem		f	0		0
-aclexplode	_aclitem	record		f	0	acl	0
+aclexplode	_aclitem	record		s	0	acl	0	grantor:oid grantee:oid privilege_type:text is_grantable:bool
 aclinsert	_aclitem aclitem	_aclitem		f	0		0
 aclitemeq	aclitem aclitem	bool		f	0		0
 aclitemout	aclitem	cstring		f	0		0
@@ -653,17 +653,17 @@ gcd	int4 int4	int4		f	0		0
 gcd	int8 int8	int8		f	0		0
 gcd	numeric numeric	numeric		f	0		0
 gen_random_uuid		uuid		f	0		0
-generate_series	int4 int4	int4		f	0		0
-generate_series	int4 int4 int4	int4		f	0		0
-generate_series	int8 int8	int8		f	0		0
-generate_series	int8 int8 int8	int8		f	0		0
-generate_series	numeric numeric	numeric		f	0		0
-generate_series	numeric numeric numeric	numeric		f	0		0
-generate_series	timestamp timestamp interval	timestamp		f	0		0
-generate_series	timestamptz timestamptz interval	timestamptz		f	0		0
-generate_series	timestamptz timestamptz interval text	timestamptz		f	0		0
-generate_subscripts	anyarray int4	int4		f	0		0
-generate_subscripts	anyarray int4 bool	int4		f	0		0
+generate_series	int4 int4	int4		s	0		0
+generate_series	int4 int4 int4	int4		s	0		0
+generate_series	int8 int8	int8		s	0		0
+generate_series	int8 int8 int8	int8		s	0		0
+generate_series	numeric numeric	numeric		s	0		0
+generate_series	numeric numeric numeric	numeric		s	0		0
+generate_series	timestamp timestamp interval	timestamp		s	0		0
+generate_series	timestamptz timestamptz interval	timestamptz		s	0		0
+generate_series	timestamptz timestamptz interval text	timestamptz		s	0		0
+generate_subscripts	anyarray int4	int4		s	0		0
+generate_subscripts	anyarray int4 bool	int4		s	0		0
 get_bit	bit int4	int4		f	0		0
 get_bit	bytea int8	int4		f	0		0
 get_byte	bytea int4	int4		f	0		0
@@ -1099,15 +1099,15 @@ json_agg	anyelement	json		a	0		0
 json_agg_strict	anyelement	json		a	0		0
 json_array_element	json int4	json		f	0	from_json element_index	0
 json_array_element_text	json int4	text		f	0	from_json element_index	0
-json_array_elements	json	json		f	0	from_json	0
-json_array_elements_text	json	text		f	0	from_json	0
+json_array_elements	json	json		s	0	from_json	0	value:json
+json_array_elements_text	json	text		s	0	from_json	0	value:text
 json_array_length	json	int4		f	0		0
 json_build_array		json		f	0		0
 json_build_array	any	json	any	f	0		0
 json_build_object		json		f	0		0
 json_build_object	any	json	any	f	0		0
-json_each	json	record		f	0	from_json	0
-json_each_text	json	record		f	0	from_json	0
+json_each	json	record		s	0	from_json	0	key:text value:json
+json_each_text	json	record		s	0	from_json	0	key:text value:text
 json_extract_path	json _text	json	text	f	0	from_json path_elems	0
 json_extract_path_text	json _text	text	text	f	0	from_json path_elems	0
 json_object	_text	json		f	0		0
@@ -1118,14 +1118,14 @@ json_object_agg_unique	any any	json		a	0	key value	0
 json_object_agg_unique_strict	any any	json		a	0	key value	0
 json_object_field	json text	json		f	0	from_json field_name	0
 json_object_field_text	json text	text		f	0	from_json field_name	0
-json_object_keys	json	text		f	0		0
+json_object_keys	json	text		s	0		0
 json_out	json	cstring		f	0		0
 json_populate_record	anyelement json bool	anyelement		f	1	base from_json use_json_as_text	0
-json_populate_recordset	anyelement json bool	anyelement		f	1	base from_json use_json_as_text	0
+json_populate_recordset	anyelement json bool	anyelement		s	1	base from_json use_json_as_text	0
 json_send	json	bytea		f	0		0
 json_strip_nulls	json bool	json		f	1	target strip_in_arrays	0
 json_to_record	json	record		f	0		0
-json_to_recordset	json	record		f	0		0
+json_to_recordset	json	record		s	0		0
 json_to_tsvector	json jsonb	tsvector		f	0		0
 json_to_tsvector	regconfig json jsonb	tsvector		f	0		0
 json_typeof	json	text		f	0		0
@@ -1133,8 +1133,8 @@ jsonb_agg	anyelement	jsonb		a	0		0
 jsonb_agg_strict	anyelement	jsonb		a	0		0
 jsonb_array_element	jsonb int4	jsonb		f	0	from_json element_index	0
 jsonb_array_element_text	jsonb int4	text		f	0	from_json element_index	0
-jsonb_array_elements	jsonb	jsonb		f	0	from_json	0
-jsonb_array_elements_text	jsonb	text		f	0	from_json	0
+jsonb_array_elements	jsonb	jsonb		s	0	from_json	0	value:jsonb
+jsonb_array_elements_text	jsonb	text		s	0	from_json	0	value:text
 jsonb_array_length	jsonb	int4		f	0		0
 jsonb_build_array		jsonb		f	0		0
 jsonb_build_array	any	jsonb	any	f	0		0
@@ -1148,8 +1148,8 @@ jsonb_delete	jsonb _text	jsonb	text	f	0	from_json path_elems	0
 jsonb_delete	jsonb int4	jsonb		f	0		0
 jsonb_delete	jsonb text	jsonb		f	0		0
 jsonb_delete_path	jsonb _text	jsonb		f	0		0
-jsonb_each	jsonb	record		f	0	from_json	0
-jsonb_each_text	jsonb	record		f	0	from_json	0
+jsonb_each	jsonb	record		s	0	from_json	0	key:text value:jsonb
+jsonb_each_text	jsonb	record		s	0	from_json	0	key:text value:text
 jsonb_eq	jsonb jsonb	bool		f	0		0
 jsonb_exists	jsonb text	bool		f	0		0
 jsonb_exists_all	jsonb _text	bool		f	0		0
@@ -1172,7 +1172,7 @@ jsonb_object_agg_unique	any any	jsonb		a	0	key value	0
 jsonb_object_agg_unique_strict	any any	jsonb		a	0	key value	0
 jsonb_object_field	jsonb text	jsonb		f	0	from_json field_name	0
 jsonb_object_field_text	jsonb text	text		f	0	from_json field_name	0
-jsonb_object_keys	jsonb	text		f	0		0
+jsonb_object_keys	jsonb	text		s	0		0
 jsonb_out	jsonb	cstring		f	0		0
 jsonb_path_exists	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
 jsonb_path_exists_opr	jsonb jsonpath	bool		f	0		0
@@ -1180,22 +1180,22 @@ jsonb_path_exists_tz	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent
 jsonb_path_match	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
 jsonb_path_match_opr	jsonb jsonpath	bool		f	0		0
 jsonb_path_match_tz	jsonb jsonpath jsonb bool	bool		f	2	target path vars silent	0
-jsonb_path_query	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query	jsonb jsonpath jsonb bool	jsonb		s	2	target path vars silent	0
 jsonb_path_query_array	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
 jsonb_path_query_array_tz	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
 jsonb_path_query_first	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
 jsonb_path_query_first_tz	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
-jsonb_path_query_tz	jsonb jsonpath jsonb bool	jsonb		f	2	target path vars silent	0
+jsonb_path_query_tz	jsonb jsonpath jsonb bool	jsonb		s	2	target path vars silent	0
 jsonb_populate_record	anyelement jsonb	anyelement		f	0		0
 jsonb_populate_record_valid	anyelement jsonb	bool		f	0		0
-jsonb_populate_recordset	anyelement jsonb	anyelement		f	0		0
+jsonb_populate_recordset	anyelement jsonb	anyelement		s	0		0
 jsonb_pretty	jsonb	text		f	0		0
 jsonb_send	jsonb	bytea		f	0		0
 jsonb_set	jsonb _text jsonb bool	jsonb		f	1	jsonb_in path replacement create_if_missing	0
 jsonb_set_lax	jsonb _text jsonb bool text	jsonb		f	2	jsonb_in path replacement create_if_missing null_value_treatment	0
 jsonb_strip_nulls	jsonb bool	jsonb		f	1	target strip_in_arrays	0
 jsonb_to_record	jsonb	record		f	0		0
-jsonb_to_recordset	jsonb	record		f	0		0
+jsonb_to_recordset	jsonb	record		s	0		0
 jsonb_to_tsvector	jsonb jsonb	tsvector		f	0		0
 jsonb_to_tsvector	regconfig jsonb jsonb	tsvector		f	0		0
 jsonb_typeof	jsonb	text		f	0		0
@@ -1617,12 +1617,12 @@ pg_advisory_xact_lock	int4 int4	void		f	0		0
 pg_advisory_xact_lock	int8	void		f	0		0
 pg_advisory_xact_lock_shared	int4 int4	void		f	0		0
 pg_advisory_xact_lock_shared	int8	void		f	0		0
-pg_available_extension_versions		record		f	0		0
-pg_available_extensions		record		f	0		0
-pg_available_wal_summaries		record		f	0		0
+pg_available_extension_versions		record		s	0		0	name:name version:text superuser:bool trusted:bool relocatable:bool schema:name requires:_name comment:text
+pg_available_extensions		record		s	0		0	name:name default_version:text comment:text
+pg_available_wal_summaries		record		s	0		0	tli:int8 start_lsn:pg_lsn end_lsn:pg_lsn
 pg_backend_pid		int4		f	0		0
 pg_backup_start	text bool	pg_lsn		f	1	label fast	0
-pg_backup_stop	bool	record		f	1	wait_for_archive	0
+pg_backup_stop	bool	record		f	1	wait_for_archive	0	lsn:pg_lsn labelfile:text spcmapfile:text
 pg_basetype	regtype	regtype		f	0		0
 pg_blocking_pids	int4	_int4		f	0		0
 pg_cancel_backend	int4	bool		f	0		0
@@ -1638,19 +1638,19 @@ pg_column_is_updatable	regclass int2 bool	bool		f	0		0
 pg_column_size	any	int4		f	0		0
 pg_column_toast_chunk_id	any	oid		f	0		0
 pg_conf_load_time		timestamptz		f	0		0
-pg_config		record		f	0		0
-pg_control_checkpoint		record		f	0		0
-pg_control_init		record		f	0		0
-pg_control_recovery		record		f	0		0
-pg_control_system		record		f	0		0
+pg_config		record		s	0		0	name:text setting:text
+pg_control_checkpoint		record		f	0		0	checkpoint_lsn:pg_lsn redo_lsn:pg_lsn redo_wal_file:text timeline_id:int4 prev_timeline_id:int4 full_page_writes:bool next_xid:text next_oid:oid next_multixact_id:xid next_multi_offset:xid oldest_xid:xid oldest_xid_dbid:oid oldest_active_xid:xid oldest_multi_xid:xid oldest_multi_dbid:oid oldest_commit_ts_xid:xid newest_commit_ts_xid:xid checkpoint_time:timestamptz
+pg_control_init		record		f	0		0	max_data_alignment:int4 database_block_size:int4 blocks_per_segment:int4 wal_block_size:int4 bytes_per_wal_segment:int4 max_identifier_length:int4 max_index_columns:int4 max_toast_chunk_size:int4 large_object_chunk_size:int4 float8_pass_by_value:bool data_page_checksum_version:int4 default_char_signedness:bool
+pg_control_recovery		record		f	0		0	min_recovery_end_lsn:pg_lsn min_recovery_end_timeline:int4 backup_start_lsn:pg_lsn backup_end_lsn:pg_lsn end_of_backup_record_required:bool
+pg_control_system		record		f	0		0	pg_control_version:int4 catalog_version_no:int4 system_identifier:int8 pg_control_last_modified:timestamptz
 pg_conversion_is_visible	oid	bool		f	0		0
-pg_copy_logical_replication_slot	name name	record		f	0	src_slot_name dst_slot_name	0
-pg_copy_logical_replication_slot	name name bool	record		f	0	src_slot_name dst_slot_name temporary	0
-pg_copy_logical_replication_slot	name name bool name	record		f	0	src_slot_name dst_slot_name temporary plugin	0
-pg_copy_physical_replication_slot	name name	record		f	0	src_slot_name dst_slot_name	0
-pg_copy_physical_replication_slot	name name bool	record		f	0	src_slot_name dst_slot_name temporary	0
-pg_create_logical_replication_slot	name name bool bool bool	record		f	3	slot_name plugin temporary twophase failover	0
-pg_create_physical_replication_slot	name bool bool	record		f	2	slot_name immediately_reserve temporary	0
+pg_copy_logical_replication_slot	name name	record		f	0	src_slot_name dst_slot_name	0	slot_name:name lsn:pg_lsn
+pg_copy_logical_replication_slot	name name bool	record		f	0	src_slot_name dst_slot_name temporary	0	slot_name:name lsn:pg_lsn
+pg_copy_logical_replication_slot	name name bool name	record		f	0	src_slot_name dst_slot_name temporary plugin	0	slot_name:name lsn:pg_lsn
+pg_copy_physical_replication_slot	name name	record		f	0	src_slot_name dst_slot_name	0	slot_name:name lsn:pg_lsn
+pg_copy_physical_replication_slot	name name bool	record		f	0	src_slot_name dst_slot_name temporary	0	slot_name:name lsn:pg_lsn
+pg_create_logical_replication_slot	name name bool bool bool	record		f	3	slot_name plugin temporary twophase failover	0	slot_name:name lsn:pg_lsn
+pg_create_physical_replication_slot	name bool bool	record		f	2	slot_name immediately_reserve temporary	0	slot_name:name lsn:pg_lsn
 pg_create_restore_point	text	pg_lsn		f	0		0
 pg_current_logfile		text		f	0		0
 pg_current_logfile	text	text		f	0		0
@@ -1660,7 +1660,7 @@ pg_current_wal_insert_lsn		pg_lsn		f	0		0
 pg_current_wal_lsn		pg_lsn		f	0		0
 pg_current_xact_id		xid8		f	0		0
 pg_current_xact_id_if_assigned		xid8		f	0		0
-pg_cursor		record		f	0		0
+pg_cursor		record		s	0		0	name:text statement:text is_holdable:bool is_binary:bool is_scrollable:bool creation_time:timestamptz
 pg_database_collation_actual_version	oid	text		f	0		0
 pg_database_size	name	int8		f	0		0
 pg_database_size	oid	int8		f	0		0
@@ -1672,19 +1672,19 @@ pg_describe_object	oid oid int4	text		f	0		0
 pg_drop_replication_slot	name	void		f	0		0
 pg_encoding_max_length	int4	int4		f	0		0
 pg_encoding_to_char	int4	name		f	0		0
-pg_event_trigger_ddl_commands		record		f	0		0
-pg_event_trigger_dropped_objects		record		f	0		0
-pg_event_trigger_table_rewrite_oid		oid		f	0		0
+pg_event_trigger_ddl_commands		record		s	0		0	classid:oid objid:oid objsubid:int4 command_tag:text object_type:text schema_name:text object_identity:text in_extension:bool command:pg_ddl_command
+pg_event_trigger_dropped_objects		record		s	0		0	classid:oid objid:oid objsubid:int4 original:bool normal:bool is_temporary:bool object_type:text schema_name:text object_name:text object_identity:text address_names:_text address_args:_text
+pg_event_trigger_table_rewrite_oid		oid		f	0		0	oid:oid
 pg_event_trigger_table_rewrite_reason		int4		f	0		0
 pg_export_snapshot		text		f	0		0
 pg_extension_config_dump	regclass text	void		f	0		0
-pg_extension_update_paths	name	record		f	0	name	0
+pg_extension_update_paths	name	record		s	0	name	0	source:text target:text path:text
 pg_filenode_relation	oid oid	regclass		f	0		0
 pg_function_is_visible	oid	bool		f	0		0
 pg_get_acl	oid oid int4	_aclitem		f	0	classid objid objsubid	0
-pg_get_aios		record		f	0		0
-pg_get_backend_memory_contexts		record		f	0		0
-pg_get_catalog_foreign_keys		record		f	0		0
+pg_get_aios		record		s	0		0	pid:int4 io_id:int4 io_generation:int8 state:text operation:text off:int8 length:int8 target:text handle_data_len:int2 raw_result:int4 result:text target_desc:text f_sync:bool f_localmem:bool f_buffered:bool
+pg_get_backend_memory_contexts		record		s	0		0	name:text ident:text type:text level:int4 path:_int4 total_bytes:int8 total_nblocks:int8 free_bytes:int8 free_chunks:int8 used_bytes:int8
+pg_get_catalog_foreign_keys		record		s	0		0	fktable:regclass fkcols:_text pktable:regclass pkcols:_text is_array:bool is_opt:bool
 pg_get_constraintdef	oid	text		f	0		0
 pg_get_constraintdef	oid bool	text		f	0		0
 pg_get_expr	pg_node_tree oid	text		f	0		0
@@ -1697,21 +1697,21 @@ pg_get_function_sqlbody	oid	text		f	0		0
 pg_get_functiondef	oid	text		f	0		0
 pg_get_indexdef	oid	text		f	0		0
 pg_get_indexdef	oid int4 bool	text		f	0		0
-pg_get_keywords		record		f	0		0
-pg_get_loaded_modules		record		f	0		0
-pg_get_multixact_members	xid	record		f	0	multixid	0
-pg_get_object_address	text _text _text	record		f	0	type object_names object_args	0
+pg_get_keywords		record		s	0		0	word:text catcode:char barelabel:bool catdesc:text baredesc:text
+pg_get_loaded_modules		record		s	0		0	module_name:text version:text file_name:text
+pg_get_multixact_members	xid	record		s	0	multixid	0	xid:xid mode:text
+pg_get_object_address	text _text _text	record		f	0	type object_names object_args	0	classid:oid objid:oid objsubid:int4
 pg_get_partition_constraintdef	oid	text		f	0		0
 pg_get_partkeydef	oid	text		f	0		0
-pg_get_publication_tables	_text	record	text	f	0	pubname	0
+pg_get_publication_tables	_text	record	text	s	0	pubname	0	pubid:oid relid:oid attrs:int2vector qual:pg_node_tree
 pg_get_replica_identity_index	regclass	regclass		f	0		0
-pg_get_replication_slots		record		f	0		0
+pg_get_replication_slots		record		s	0		0	slot_name:name plugin:name slot_type:text datoid:oid temporary:bool active:bool active_pid:int4 xmin:xid catalog_xmin:xid restart_lsn:pg_lsn confirmed_flush_lsn:pg_lsn wal_status:text safe_wal_size:int8 two_phase:bool two_phase_at:pg_lsn inactive_since:timestamptz conflicting:bool invalidation_reason:text failover:bool synced:bool
 pg_get_ruledef	oid	text		f	0		0
 pg_get_ruledef	oid bool	text		f	0		0
-pg_get_sequence_data	regclass	record		f	0	sequence_oid	0
+pg_get_sequence_data	regclass	record		f	0	sequence_oid	0	last_value:int8 is_called:bool
 pg_get_serial_sequence	text text	text		f	0		0
-pg_get_shmem_allocations		record		f	0		0
-pg_get_shmem_allocations_numa		record		f	0		0
+pg_get_shmem_allocations		record		s	0		0	name:text off:int8 size:int8 allocated_size:int8
+pg_get_shmem_allocations_numa		record		s	0		0	name:text numa_node:int4 size:int8
 pg_get_statisticsobjdef	oid	text		f	0		0
 pg_get_statisticsobjdef_columns	oid	text		f	0		0
 pg_get_statisticsobjdef_expressions	oid	_text		f	0		0
@@ -1723,58 +1723,58 @@ pg_get_viewdef	oid bool	text		f	0		0
 pg_get_viewdef	oid int4	text		f	0		0
 pg_get_viewdef	text	text		f	0		0
 pg_get_viewdef	text bool	text		f	0		0
-pg_get_wait_events		record		f	0		0
+pg_get_wait_events		record		s	0		0	type:text name:text description:text
 pg_get_wal_replay_pause_state		text		f	0		0
-pg_get_wal_resource_managers		record		f	0		0
-pg_get_wal_summarizer_state		record		f	0		0
+pg_get_wal_resource_managers		record		s	0		0	rm_id:int4 rm_name:text rm_builtin:bool
+pg_get_wal_summarizer_state		record		f	0		0	summarized_tli:int8 summarized_lsn:pg_lsn pending_lsn:pg_lsn summarizer_pid:int4
 pg_has_role	name name text	bool		f	0		0
 pg_has_role	name oid text	bool		f	0		0
 pg_has_role	name text	bool		f	0		0
 pg_has_role	oid name text	bool		f	0		0
 pg_has_role	oid oid text	bool		f	0		0
 pg_has_role	oid text	bool		f	0		0
-pg_hba_file_rules		record		f	0		0
-pg_ident_file_mappings		record		f	0		0
-pg_identify_object	oid oid int4	record		f	0	classid objid objsubid	0
-pg_identify_object_as_address	oid oid int4	record		f	0	classid objid objsubid	0
+pg_hba_file_rules		record		s	0		0	rule_number:int4 file_name:text line_number:int4 type:text database:_text user_name:_text address:text netmask:text auth_method:text options:_text error:text
+pg_ident_file_mappings		record		s	0		0	map_number:int4 file_name:text line_number:int4 map_name:text sys_name:text pg_username:text error:text
+pg_identify_object	oid oid int4	record		f	0	classid objid objsubid	0	type:text schema:text name:text identity:text
+pg_identify_object_as_address	oid oid int4	record		f	0	classid objid objsubid	0	type:text object_names:_text object_args:_text
 pg_import_system_collations	regnamespace	int4		f	0		0
 pg_index_column_has_property	regclass int4 text	bool		f	0		0
 pg_index_has_property	regclass text	bool		f	0		0
 pg_indexam_has_property	oid text	bool		f	0		0
 pg_indexam_progress_phasename	oid int8	text		f	0		0
 pg_indexes_size	regclass	int8		f	0		0
-pg_input_error_info	text text	record		f	0	value type_name	0
+pg_input_error_info	text text	record		f	0	value type_name	0	message:text detail:text hint:text sql_error_code:text
 pg_input_is_valid	text text	bool		f	0		0
 pg_is_in_recovery		bool		f	0		0
 pg_is_other_temp_schema	oid	bool		f	0		0
 pg_is_wal_replay_paused		bool		f	0		0
 pg_isolation_test_session_is_blocked	int4 _int4	bool		f	0		0
 pg_jit_available		bool		f	0		0
-pg_last_committed_xact		record		f	0		0
+pg_last_committed_xact		record		f	0		0	xid:xid timestamp:timestamptz roident:oid
 pg_last_wal_receive_lsn		pg_lsn		f	0		0
 pg_last_wal_replay_lsn		pg_lsn		f	0		0
 pg_last_xact_replay_timestamp		timestamptz		f	0		0
-pg_listening_channels		text		f	0		0
-pg_lock_status		record		f	0		0
+pg_listening_channels		text		s	0		0
+pg_lock_status		record		s	0		0	locktype:text database:oid relation:oid page:int4 tuple:int2 virtualxid:text transactionid:xid classid:oid objid:oid objsubid:int2 virtualtransaction:text pid:int4 mode:text granted:bool fastpath:bool waitstart:timestamptz
 pg_log_backend_memory_contexts	int4	bool		f	0		0
 pg_log_standby_snapshot		pg_lsn		f	0		0
 pg_logical_emit_message	bool text bytea bool	pg_lsn		f	1	transactional prefix message flush	0
 pg_logical_emit_message	bool text text bool	pg_lsn		f	1	transactional prefix message flush	0
-pg_logical_slot_get_binary_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
-pg_logical_slot_get_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
-pg_logical_slot_peek_binary_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
-pg_logical_slot_peek_changes	name pg_lsn int4 _text	record	text	f	1	slot_name upto_lsn upto_nchanges options	0
-pg_ls_archive_statusdir		record		f	0		0
-pg_ls_dir	text	text		f	0		0
-pg_ls_dir	text bool bool	text		f	0		0
-pg_ls_logdir		record		f	0		0
-pg_ls_logicalmapdir		record		f	0		0
-pg_ls_logicalsnapdir		record		f	0		0
-pg_ls_replslotdir	text	record		f	0	slot_name	0
-pg_ls_summariesdir		record		f	0		0
-pg_ls_tmpdir		record		f	0		0
-pg_ls_tmpdir	oid	record		f	0	tablespace	0
-pg_ls_waldir		record		f	0		0
+pg_logical_slot_get_binary_changes	name pg_lsn int4 _text	record	text	s	1	slot_name upto_lsn upto_nchanges options	0	lsn:pg_lsn xid:xid data:bytea
+pg_logical_slot_get_changes	name pg_lsn int4 _text	record	text	s	1	slot_name upto_lsn upto_nchanges options	0	lsn:pg_lsn xid:xid data:text
+pg_logical_slot_peek_binary_changes	name pg_lsn int4 _text	record	text	s	1	slot_name upto_lsn upto_nchanges options	0	lsn:pg_lsn xid:xid data:bytea
+pg_logical_slot_peek_changes	name pg_lsn int4 _text	record	text	s	1	slot_name upto_lsn upto_nchanges options	0	lsn:pg_lsn xid:xid data:text
+pg_ls_archive_statusdir		record		s	0		0	name:text size:int8 modification:timestamptz
+pg_ls_dir	text	text		s	0		0
+pg_ls_dir	text bool bool	text		s	0		0
+pg_ls_logdir		record		s	0		0	name:text size:int8 modification:timestamptz
+pg_ls_logicalmapdir		record		s	0		0	name:text size:int8 modification:timestamptz
+pg_ls_logicalsnapdir		record		s	0		0	name:text size:int8 modification:timestamptz
+pg_ls_replslotdir	text	record		s	0	slot_name	0	name:text size:int8 modification:timestamptz
+pg_ls_summariesdir		record		s	0		0	name:text size:int8 modification:timestamptz
+pg_ls_tmpdir		record		s	0		0	name:text size:int8 modification:timestamptz
+pg_ls_tmpdir	oid	record		s	0	tablespace	0	name:text size:int8 modification:timestamptz
+pg_ls_waldir		record		s	0		0	name:text size:int8 modification:timestamptz
 pg_lsn	numeric	pg_lsn		f	0		0
 pg_lsn_cmp	pg_lsn pg_lsn	int4		f	0		0
 pg_lsn_eq	pg_lsn pg_lsn	bool		f	0		0
@@ -1792,7 +1792,7 @@ pg_lsn_out	pg_lsn	cstring		f	0		0
 pg_lsn_pli	pg_lsn numeric	pg_lsn		f	0		0
 pg_lsn_send	pg_lsn	bytea		f	0		0
 pg_lsn_smaller	pg_lsn pg_lsn	pg_lsn		f	0		0
-pg_mcv_list_items	pg_mcv_list	record		f	0	mcv_list	0
+pg_mcv_list_items	pg_mcv_list	record		s	0	mcv_list	0	index:int4 values:_text nulls:_bool frequency:float8 base_frequency:float8
 pg_mcv_list_out	pg_mcv_list	cstring		f	0		0
 pg_mcv_list_send	pg_mcv_list	bytea		f	0		0
 pg_my_temp_schema		oid		f	0		0
@@ -1807,13 +1807,13 @@ pg_numa_available		bool		f	0		0
 pg_opclass_is_visible	oid	bool		f	0		0
 pg_operator_is_visible	oid	bool		f	0		0
 pg_opfamily_is_visible	oid	bool		f	0		0
-pg_options_to_table	_text	record		f	0	options_array	0
-pg_partition_ancestors	regclass	regclass		f	0	partitionid	0
+pg_options_to_table	_text	record		s	0	options_array	0	option_name:text option_value:text
+pg_partition_ancestors	regclass	regclass		s	0	partitionid	0	relid:regclass
 pg_partition_root	regclass	regclass		f	0		0
-pg_partition_tree	regclass	record		f	0	rootrelid	0
+pg_partition_tree	regclass	record		s	0	rootrelid	0	relid:regclass parentrelid:regclass isleaf:bool level:int4
 pg_postmaster_start_time		timestamptz		f	0		0
-pg_prepared_statement		record		f	0		0
-pg_prepared_xact		record		f	0		0
+pg_prepared_statement		record		s	0		0	name:text statement:text prepare_time:timestamptz parameter_types:_regtype result_types:_regtype from_sql:bool generic_plans:int8 custom_plans:int8
+pg_prepared_xact		record		s	0		0	transaction:xid gid:text prepared:timestamptz ownerid:oid dbid:oid
 pg_promote	bool int4	bool		f	2	wait wait_seconds	0
 pg_read_binary_file	text	bytea		f	0		0
 pg_read_binary_file	text bool	bytea		f	0		0
@@ -1841,17 +1841,17 @@ pg_replication_origin_session_reset		void		f	0		0
 pg_replication_origin_session_setup	text	void		f	0		0
 pg_replication_origin_xact_reset		void		f	0		0
 pg_replication_origin_xact_setup	pg_lsn timestamptz	void		f	0		0
-pg_replication_slot_advance	name pg_lsn	record		f	0	slot_name upto_lsn	0
+pg_replication_slot_advance	name pg_lsn	record		f	0	slot_name upto_lsn	0	slot_name:name end_lsn:pg_lsn
 pg_restore_attribute_stats	any	bool	any	f	0	kwargs	0
 pg_restore_relation_stats	any	bool	any	f	0	kwargs	0
 pg_rotate_logfile		bool		f	0		0
 pg_safe_snapshot_blocking_pids	int4	_int4		f	0		0
 pg_sequence_last_value	regclass	int8		f	0		0
-pg_sequence_parameters	oid	record		f	0	sequence_oid	0
+pg_sequence_parameters	oid	record		f	0	sequence_oid	0	start_value:int8 minimum_value:int8 maximum_value:int8 increment:int8 cycle_option:bool cache_size:int8 data_type:oid
 pg_settings_get_flags	text	_text		f	0		0
-pg_show_all_file_settings		record		f	0		0
-pg_show_all_settings		record		f	0		0
-pg_show_replication_origin_status		record		f	0		0
+pg_show_all_file_settings		record		s	0		0	sourcefile:text sourceline:int4 seqno:int4 name:text setting:text applied:bool error:text
+pg_show_all_settings		record		s	0		0	name:text setting:text unit:text category:text short_desc:text extra_desc:text context:text vartype:text source:text min_val:text max_val:text enumvals:_text boot_val:text reset_val:text sourcefile:text sourceline:int4 pending_restart:bool
+pg_show_replication_origin_status		record		s	0		0	local_id:oid external_id:text remote_lsn:pg_lsn local_lsn:pg_lsn
 pg_size_bytes	text	int8		f	0		0
 pg_size_pretty	int8	text		f	0		0
 pg_size_pretty	numeric	text		f	0		0
@@ -1860,17 +1860,17 @@ pg_sleep_for	interval	void		f	0		0
 pg_sleep_until	timestamptz	void		f	0		0
 pg_snapshot_out	pg_snapshot	cstring		f	0		0
 pg_snapshot_send	pg_snapshot	bytea		f	0		0
-pg_snapshot_xip	pg_snapshot	xid8		f	0		0
+pg_snapshot_xip	pg_snapshot	xid8		s	0		0
 pg_snapshot_xmax	pg_snapshot	xid8		f	0		0
 pg_snapshot_xmin	pg_snapshot	xid8		f	0		0
-pg_split_walfile_name	text	record		f	0	file_name	0
+pg_split_walfile_name	text	record		f	0	file_name	0	segment_number:numeric timeline_id:int8
 pg_stat_clear_snapshot		void		f	0		0
-pg_stat_file	text	record		f	0	filename	0
-pg_stat_file	text bool	record		f	0	filename missing_ok	0
+pg_stat_file	text	record		f	0	filename	0	size:int8 access:timestamptz modification:timestamptz change:timestamptz creation:timestamptz isdir:bool
+pg_stat_file	text bool	record		f	0	filename missing_ok	0	size:int8 access:timestamptz modification:timestamptz change:timestamptz creation:timestamptz isdir:bool
 pg_stat_force_next_flush		void		f	0		0
-pg_stat_get_activity	int4	record		f	0	pid	0
+pg_stat_get_activity	int4	record		s	0	pid	0	datid:oid pid:int4 usesysid:oid application_name:text state:text query:text wait_event_type:text wait_event:text xact_start:timestamptz query_start:timestamptz backend_start:timestamptz state_change:timestamptz client_addr:inet client_hostname:text client_port:int4 backend_xid:xid backend_xmin:xid backend_type:text ssl:bool sslversion:text sslcipher:text sslbits:int4 ssl_client_dn:text ssl_client_serial:numeric ssl_issuer_dn:text gss_auth:bool gss_princ:text gss_enc:bool gss_delegation:bool leader_pid:int4 query_id:int8
 pg_stat_get_analyze_count	oid	int8		f	0		0
-pg_stat_get_archiver		record		f	0		0
+pg_stat_get_archiver		record		f	0		0	archived_count:int8 last_archived_wal:text last_archived_time:timestamptz failed_count:int8 last_failed_wal:text last_failed_time:timestamptz stats_reset:timestamptz
 pg_stat_get_autoanalyze_count	oid	int8		f	0		0
 pg_stat_get_autovacuum_count	oid	int8		f	0		0
 pg_stat_get_backend_activity	int4	text		f	0		0
@@ -1878,15 +1878,15 @@ pg_stat_get_backend_activity_start	int4	timestamptz		f	0		0
 pg_stat_get_backend_client_addr	int4	inet		f	0		0
 pg_stat_get_backend_client_port	int4	int4		f	0		0
 pg_stat_get_backend_dbid	int4	oid		f	0		0
-pg_stat_get_backend_idset		int4		f	0		0
-pg_stat_get_backend_io	int4	record		f	0	backend_pid	0
+pg_stat_get_backend_idset		int4		s	0		0
+pg_stat_get_backend_io	int4	record		s	0	backend_pid	0	backend_type:text object:text context:text reads:int8 read_bytes:numeric read_time:float8 writes:int8 write_bytes:numeric write_time:float8 writebacks:int8 writeback_time:float8 extends:int8 extend_bytes:numeric extend_time:float8 hits:int8 evictions:int8 reuses:int8 fsyncs:int8 fsync_time:float8 stats_reset:timestamptz
 pg_stat_get_backend_pid	int4	int4		f	0		0
 pg_stat_get_backend_start	int4	timestamptz		f	0		0
-pg_stat_get_backend_subxact	int4	record		f	0	bid	0
+pg_stat_get_backend_subxact	int4	record		f	0	bid	0	subxact_count:int4 subxact_overflowed:bool
 pg_stat_get_backend_userid	int4	oid		f	0		0
 pg_stat_get_backend_wait_event	int4	text		f	0		0
 pg_stat_get_backend_wait_event_type	int4	text		f	0		0
-pg_stat_get_backend_wal	int4	record		f	0	backend_pid	0
+pg_stat_get_backend_wal	int4	record		f	0	backend_pid	0	wal_records:int8 wal_fpi:int8 wal_bytes:numeric wal_buffers_full:int8 stats_reset:timestamptz
 pg_stat_get_backend_xact_start	int4	timestamptz		f	0		0
 pg_stat_get_bgwriter_buf_written_clean		int8		f	0		0
 pg_stat_get_bgwriter_maxwritten_clean		int8		f	0		0
@@ -1944,7 +1944,7 @@ pg_stat_get_function_calls	oid	int8		f	0		0
 pg_stat_get_function_self_time	oid	float8		f	0		0
 pg_stat_get_function_total_time	oid	float8		f	0		0
 pg_stat_get_ins_since_vacuum	oid	int8		f	0		0
-pg_stat_get_io		record		f	0		0
+pg_stat_get_io		record		s	0		0	backend_type:text object:text context:text reads:int8 read_bytes:numeric read_time:float8 writes:int8 write_bytes:numeric write_time:float8 writebacks:int8 writeback_time:float8 extends:int8 extend_bytes:numeric extend_time:float8 hits:int8 evictions:int8 reuses:int8 fsyncs:int8 fsync_time:float8 stats_reset:timestamptz
 pg_stat_get_last_analyze_time	oid	timestamptz		f	0		0
 pg_stat_get_last_autoanalyze_time	oid	timestamptz		f	0		0
 pg_stat_get_last_autovacuum_time	oid	timestamptz		f	0		0
@@ -1953,13 +1953,13 @@ pg_stat_get_lastscan	oid	timestamptz		f	0		0
 pg_stat_get_live_tuples	oid	int8		f	0		0
 pg_stat_get_mod_since_analyze	oid	int8		f	0		0
 pg_stat_get_numscans	oid	int8		f	0		0
-pg_stat_get_progress_info	text	record		f	0	cmdtype	0
-pg_stat_get_recovery_prefetch		record		f	0		0
-pg_stat_get_replication_slot	text	record		f	0	slot_name	0
-pg_stat_get_slru		record		f	0		0
+pg_stat_get_progress_info	text	record		s	0	cmdtype	0	pid:int4 datid:oid relid:oid param1:int8 param2:int8 param3:int8 param4:int8 param5:int8 param6:int8 param7:int8 param8:int8 param9:int8 param10:int8 param11:int8 param12:int8 param13:int8 param14:int8 param15:int8 param16:int8 param17:int8 param18:int8 param19:int8 param20:int8
+pg_stat_get_recovery_prefetch		record		s	0		0	stats_reset:timestamptz prefetch:int8 hit:int8 skip_init:int8 skip_new:int8 skip_fpw:int8 skip_rep:int8 wal_distance:int4 block_distance:int4 io_depth:int4
+pg_stat_get_replication_slot	text	record		f	0	slot_name	0	slot_name:text spill_txns:int8 spill_count:int8 spill_bytes:int8 stream_txns:int8 stream_count:int8 stream_bytes:int8 total_txns:int8 total_bytes:int8 stats_reset:timestamptz
+pg_stat_get_slru		record		s	0		0	name:text blks_zeroed:int8 blks_hit:int8 blks_read:int8 blks_written:int8 blks_exists:int8 flushes:int8 truncates:int8 stats_reset:timestamptz
 pg_stat_get_snapshot_timestamp		timestamptz		f	0		0
-pg_stat_get_subscription	oid	record		f	0	subid	0
-pg_stat_get_subscription_stats	oid	record		f	0	subid	0
+pg_stat_get_subscription	oid	record		s	0	subid	0	subid:oid relid:oid pid:int4 leader_pid:int4 received_lsn:pg_lsn last_msg_send_time:timestamptz last_msg_receipt_time:timestamptz latest_end_lsn:pg_lsn latest_end_time:timestamptz worker_type:text
+pg_stat_get_subscription_stats	oid	record		f	0	subid	0	subid:oid apply_error_count:int8 sync_error_count:int8 confl_insert_exists:int8 confl_update_origin_differs:int8 confl_update_exists:int8 confl_update_missing:int8 confl_delete_origin_differs:int8 confl_delete_missing:int8 confl_multiple_unique_conflicts:int8 stats_reset:timestamptz
 pg_stat_get_total_analyze_time	oid	float8		f	0		0
 pg_stat_get_total_autoanalyze_time	oid	float8		f	0		0
 pg_stat_get_total_autovacuum_time	oid	float8		f	0		0
@@ -1972,9 +1972,9 @@ pg_stat_get_tuples_newpage_updated	oid	int8		f	0		0
 pg_stat_get_tuples_returned	oid	int8		f	0		0
 pg_stat_get_tuples_updated	oid	int8		f	0		0
 pg_stat_get_vacuum_count	oid	int8		f	0		0
-pg_stat_get_wal		record		f	0		0
-pg_stat_get_wal_receiver		record		f	0		0
-pg_stat_get_wal_senders		record		f	0		0
+pg_stat_get_wal		record		f	0		0	wal_records:int8 wal_fpi:int8 wal_bytes:numeric wal_buffers_full:int8 stats_reset:timestamptz
+pg_stat_get_wal_receiver		record		f	0		0	pid:int4 status:text receive_start_lsn:pg_lsn receive_start_tli:int4 written_lsn:pg_lsn flushed_lsn:pg_lsn received_tli:int4 last_msg_send_time:timestamptz last_msg_receipt_time:timestamptz latest_end_lsn:pg_lsn latest_end_time:timestamptz slot_name:text sender_host:text sender_port:int4 conninfo:text
+pg_stat_get_wal_senders		record		s	0		0	pid:int4 state:text sent_lsn:pg_lsn write_lsn:pg_lsn flush_lsn:pg_lsn replay_lsn:pg_lsn write_lag:interval flush_lag:interval replay_lag:interval sync_priority:int4 sync_state:text reply_time:timestamptz
 pg_stat_get_xact_blocks_fetched	oid	int8		f	0		0
 pg_stat_get_xact_blocks_hit	oid	int8		f	0		0
 pg_stat_get_xact_function_calls	oid	int8		f	0		0
@@ -2003,14 +2003,14 @@ pg_switch_wal		pg_lsn		f	0		0
 pg_sync_replication_slots		void		f	0		0
 pg_table_is_visible	oid	bool		f	0		0
 pg_table_size	regclass	int8		f	0		0
-pg_tablespace_databases	oid	oid		f	0		0
+pg_tablespace_databases	oid	oid		s	0		0
 pg_tablespace_location	oid	text		f	0		0
 pg_tablespace_size	name	int8		f	0		0
 pg_tablespace_size	oid	int8		f	0		0
 pg_terminate_backend	int4 int8	bool		f	1	pid timeout	0
-pg_timezone_abbrevs_abbrevs		record		f	0		0
-pg_timezone_abbrevs_zone		record		f	0		0
-pg_timezone_names		record		f	0		0
+pg_timezone_abbrevs_abbrevs		record		s	0		0	abbrev:text utc_offset:interval is_dst:bool
+pg_timezone_abbrevs_zone		record		s	0		0	abbrev:text utc_offset:interval is_dst:bool
+pg_timezone_names		record		s	0		0	name:text abbrev:text utc_offset:interval is_dst:bool
 pg_total_relation_size	regclass	int8		f	0		0
 pg_trigger_depth		int4		f	0		0
 pg_try_advisory_lock	int4 int4	bool		f	0		0
@@ -2031,11 +2031,11 @@ pg_visible_in_snapshot	xid8 pg_snapshot	bool		f	0		0
 pg_wal_lsn_diff	pg_lsn pg_lsn	numeric		f	0		0
 pg_wal_replay_pause		void		f	0		0
 pg_wal_replay_resume		void		f	0		0
-pg_wal_summary_contents	int8 pg_lsn pg_lsn	record		f	0	tli start_lsn end_lsn	0
+pg_wal_summary_contents	int8 pg_lsn pg_lsn	record		s	0	tli start_lsn end_lsn	0	relfilenode:oid reltablespace:oid reldatabase:oid relforknumber:int2 relblocknumber:int8 is_limit_block:bool
 pg_walfile_name	pg_lsn	text		f	0		0
-pg_walfile_name_offset	pg_lsn	record		f	0	lsn	0
+pg_walfile_name_offset	pg_lsn	record		f	0	lsn	0	file_name:text file_offset:int4
 pg_xact_commit_timestamp	xid	timestamptz		f	0		0
-pg_xact_commit_timestamp_origin	xid	record		f	0	xid	0
+pg_xact_commit_timestamp_origin	xid	record		f	0	xid	0	timestamp:timestamptz roident:oid
 pg_xact_status	xid8	text		f	0		0
 phraseto_tsquery	regconfig text	tsquery		f	0		0
 phraseto_tsquery	text	tsquery		f	0		0
@@ -2187,8 +2187,8 @@ regexp_like	text text	bool		f	0	string pattern	0
 regexp_like	text text text	bool		f	0	string pattern flags	0
 regexp_match	text text	_text		f	0	string pattern	0
 regexp_match	text text text	_text		f	0	string pattern flags	0
-regexp_matches	text text	_text		f	0	string pattern	0
-regexp_matches	text text text	_text		f	0	string pattern flags	0
+regexp_matches	text text	_text		s	0	string pattern	0
+regexp_matches	text text text	_text		s	0	string pattern flags	0
 regexp_replace	text text text	text		f	0	string pattern replacement	0
 regexp_replace	text text text int4	text		f	0	string pattern replacement start	0
 regexp_replace	text text text int4 int4	text		f	0	string pattern replacement start N	0
@@ -2196,8 +2196,8 @@ regexp_replace	text text text int4 int4 text	text		f	0	string pattern replacemen
 regexp_replace	text text text text	text		f	0	string pattern replacement flags	0
 regexp_split_to_array	text text	_text		f	0	string pattern	0
 regexp_split_to_array	text text text	_text		f	0	string pattern flags	0
-regexp_split_to_table	text text	text		f	0	string pattern	0
-regexp_split_to_table	text text text	text		f	0	string pattern flags	0
+regexp_split_to_table	text text	text		s	0	string pattern	0
+regexp_split_to_table	text text text	text		s	0	string pattern flags	0
 regexp_substr	text text	text		f	0	string pattern	0
 regexp_substr	text text int4	text		f	0	string pattern start	0
 regexp_substr	text text int4 int4	text		f	0	string pattern start N	0
@@ -2304,8 +2304,8 @@ string_agg	bytea bytea	bytea		a	0	value delimiter	0
 string_agg	text text	text		a	0	value delimiter	0
 string_to_array	text text	_text		f	0		0
 string_to_array	text text text	_text		f	0		0
-string_to_table	text text	text		f	0		0
-string_to_table	text text text	text		f	0		0
+string_to_table	text text	text		s	0		0
+string_to_table	text text text	text		s	0		0
 strip	tsvector	tsvector		f	0		0
 strpos	text text	int4		f	0		0
 substr	bytea int4	bytea		f	0		0
@@ -2563,8 +2563,8 @@ trunc	macaddr	macaddr		f	0		0
 trunc	macaddr8	macaddr8		f	0		0
 trunc	numeric	numeric		f	0		0
 trunc	numeric int4	numeric		f	0		0
-ts_debug	regconfig text	record		f	0	config document	0
-ts_debug	text	record		f	0	document	0
+ts_debug	regconfig text	record		s	0	config document	0	alias:text description:text token:text dictionaries:_regdictionary dictionary:regdictionary lexemes:_text
+ts_debug	text	record		s	0	document	0	alias:text description:text token:text dictionaries:_regdictionary dictionary:regdictionary lexemes:_text
 ts_delete	tsvector _text	tsvector		f	0		0
 ts_delete	tsvector text	tsvector		f	0		0
 ts_filter	tsvector _char	tsvector		f	0		0
@@ -2585,8 +2585,8 @@ ts_match_qv	tsquery tsvector	bool		f	0		0
 ts_match_tq	text tsquery	bool		f	0		0
 ts_match_tt	text text	bool		f	0		0
 ts_match_vq	tsvector tsquery	bool		f	0		0
-ts_parse	oid text	record		f	0	parser_oid txt	0
-ts_parse	text text	record		f	0	parser_name txt	0
+ts_parse	oid text	record		s	0	parser_oid txt	0	tokid:int4 token:text
+ts_parse	text text	record		s	0	parser_name txt	0	tokid:int4 token:text
 ts_rank	_float4 tsvector tsquery	float4		f	0		0
 ts_rank	_float4 tsvector tsquery int4	float4		f	0		0
 ts_rank	tsvector tsquery	float4		f	0		0
@@ -2597,10 +2597,10 @@ ts_rank_cd	tsvector tsquery	float4		f	0		0
 ts_rank_cd	tsvector tsquery int4	float4		f	0		0
 ts_rewrite	tsquery text	tsquery		f	0		0
 ts_rewrite	tsquery tsquery tsquery	tsquery		f	0		0
-ts_stat	text	record		f	0	query	0
-ts_stat	text text	record		f	0	query weights	0
-ts_token_type	oid	record		f	0	parser_oid	0
-ts_token_type	text	record		f	0	parser_name	0
+ts_stat	text	record		s	0	query	0	word:text ndoc:int4 nentry:int4
+ts_stat	text text	record		s	0	query weights	0	word:text ndoc:int4 nentry:int4
+ts_token_type	oid	record		s	0	parser_oid	0	tokid:int4 alias:text description:text
+ts_token_type	text	record		s	0	parser_name	0	tokid:int4 alias:text description:text
 tsm_handler_out	tsm_handler	cstring		f	0		0
 tsmultirange		tsmultirange		f	0		0
 tsmultirange	_tsrange	tsmultirange	tsrange	f	0		0
@@ -2648,7 +2648,7 @@ txid_current_if_assigned		int8		f	0		0
 txid_current_snapshot		txid_snapshot		f	0		0
 txid_snapshot_out	txid_snapshot	cstring		f	0		0
 txid_snapshot_send	txid_snapshot	bytea		f	0		0
-txid_snapshot_xip	txid_snapshot	int8		f	0		0
+txid_snapshot_xip	txid_snapshot	int8		s	0		0
 txid_snapshot_xmax	txid_snapshot	int8		f	0		0
 txid_snapshot_xmin	txid_snapshot	int8		f	0		0
 txid_status	int8	text		f	0		0
@@ -2659,9 +2659,9 @@ unique_key_recheck		trigger		f	0		0
 unistr	text	text		f	0		0
 unknownout	unknown	cstring		f	0		0
 unknownsend	unknown	bytea		f	0		0
-unnest	anyarray	anyelement		f	0		0
-unnest	anymultirange	anyrange		f	0		0
-unnest	tsvector	record		f	0	tsvector	0
+unnest	anyarray	anyelement		s	0		0
+unnest	anymultirange	anyrange		s	0		0
+unnest	tsvector	record		s	0	tsvector	0	lexeme:text positions:_int2 weights:_text
 upper	anymultirange	anyelement		f	0		0
 upper	anyrange	anyelement		f	0		0
 upper	text	text		f	0		0

@@ -25,6 +25,10 @@ mod sqlite;
 use dialect::QueryDialect;
 #[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 pub use postgres::ParsedQuery;
+#[cfg(feature = "postgres-offline")]
+pub(crate) use postgres::is_builtin_composite;
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+pub(crate) use postgres::postgres_builtin_column;
 #[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 pub(crate) use postgres::{describe_postgres, infer_postgres};
 use resolve::{Ctes, Scope};
@@ -88,7 +92,8 @@ pub struct QuerySpan {
 /// Additional information available to schema-only query analysis.
 #[derive(Clone, Debug, Default)]
 pub struct QueryTypeOptions {
-    /// PostgreSQL namespace lookup order. An empty list uses `public` for tables and custom types.
+    /// PostgreSQL namespace lookup order. An empty list uses `public` for tables and types.
+    /// Type lookup searches `pg_catalog` first unless this list explicitly places it elsewhere.
     pub search_path: Vec<String>,
     /// Hints keyed by SQL placeholder spelling, such as `$1`, `?1`, or `:name`.
     /// A hint keyed by `?` supplies the type for bare SQLite placeholders.
@@ -310,6 +315,17 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
             .try_into()
             .map_err(|_| type_mismatch("scalar subquery must return one column"))?;
         Ok(self.output_type(column.ty))
+    }
+
+    fn row_filter(
+        &self,
+        expr: &Expr,
+        scope: &Scope<'_>,
+        ctes: &Ctes<'_>,
+    ) -> Result<(), QueryTypeError> {
+        #[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+        let scope = &scope.at(resolve::ExpressionSite::RowFilter);
+        self.predicate(expr, scope, ctes)
     }
 
     fn predicate(

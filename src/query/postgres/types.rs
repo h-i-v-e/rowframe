@@ -48,7 +48,14 @@ pub(super) fn id(ty: &ColumnType) -> Option<&'static str> {
                 "character" => "bpchar",
                 "\"char\"" => "char",
                 "bit varying" => "varbit",
-                _ => catalog::pg_type(base)?.name,
+                _ => match base.strip_prefix("pg_catalog.") {
+                    Some(name) => {
+                        catalog::pg_type(name)
+                            .filter(|ty| ty.category == b'C')?
+                            .name
+                    }
+                    None => catalog::pg_type(base)?.name,
+                },
             }
         }
     })
@@ -64,25 +71,51 @@ pub(super) fn expr_id(ty: &ExprType) -> Result<Option<&'static str>, QueryTypeEr
     }
 }
 
-pub(super) fn column(name: &str) -> Result<ColumnType, QueryTypeError> {
-    if let Some(element) = catalog::pg_type(name).and_then(|ty| ty.element)
+pub(super) fn is_collatable(ty: &ColumnType) -> bool {
+    match ty {
+        ColumnType::Array(element) => is_collatable(element),
+        _ => matches!(
+            id(ty),
+            Some(
+                "text"
+                    | "bpchar"
+                    | "varchar"
+                    | "name"
+                    | "pg_node_tree"
+                    | "pg_ndistinct"
+                    | "pg_dependencies"
+                    | "pg_mcv_list"
+                    | "pg_brin_bloom_summary"
+                    | "pg_brin_minmax_multi_summary"
+            )
+        ),
+    }
+}
+
+pub(crate) fn column(name: &str) -> Result<ColumnType, QueryTypeError> {
+    let unsupported = || error_unsupported(format!("PostgreSQL type {name}"));
+    let ty = catalog::pg_type(name).ok_or_else(unsupported)?;
+    if let Some(element) = ty.element
         && name.starts_with('_')
     {
         return column(element).map(|element| ColumnType::Array(Box::new(element)));
     }
+    if ty.pseudo && !matches!(name, "record" | "void") {
+        return Err(unsupported());
+    }
     let spelling = match name {
+        name if ty.category == b'C' => format!("pg_catalog.{name}"),
         "bpchar" => "character".to_owned(),
         "varbit" => "bit varying".to_owned(),
         "char" => "\"char\"".to_owned(),
         "bit" => "bit".to_owned(),
         _ => crate::postgres::sql::canonical_type(name).unwrap_or_else(|| name.to_owned()),
     };
-    match catalog::pg_type(name) {
-        Some(ty) if !ty.pseudo || matches!(name, "record" | "void") => {
-            Ok(ColumnType::from_postgres(spelling))
-        }
-        _ => Err(error_unsupported(format!("PostgreSQL type {name}"))),
-    }
+    Ok(ColumnType::from_postgres(spelling))
+}
+
+pub(crate) fn is_builtin_composite(name: &str) -> bool {
+    catalog::pg_type(name).is_some_and(|ty| ty.category == b'C')
 }
 
 pub(super) fn data_type(data_type: &DataType) -> Result<ColumnType, QueryTypeError> {
@@ -169,7 +202,7 @@ pub(super) fn without_custom_modifiers(ty: &ColumnType) -> ColumnType {
     }
 }
 
-fn same_type(left: &ColumnType, right: &ColumnType) -> bool {
+pub(super) fn same_type(left: &ColumnType, right: &ColumnType) -> bool {
     match (left, right) {
         (ColumnType::Array(left), ColumnType::Array(right)) => same_type(left, right),
         (ColumnType::PostgresSpecific(_), ColumnType::PostgresSpecific(_)) => {
@@ -203,15 +236,14 @@ pub(super) fn binary_cast(source: &str, target: &str) -> bool {
     source == target || catalog::cast(source, target).is_some_and(|(_, binary)| binary)
 }
 
-pub(super) fn common_id<'a>(types: &[Option<&'a str>]) -> Option<&'a str> {
-    let mut types = types.iter().flatten();
-    let Some(&first) = types.next() else {
+pub(super) fn common_id<'a>(mut types: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let Some(first) = types.next() else {
         return Some("text");
     };
     let first_type = catalog::pg_type(first)?;
     let mut preferred = first_type.preferred;
     let mut candidate = first;
-    for &next in types {
+    for next in types {
         if next == candidate {
             continue;
         }
@@ -246,7 +278,7 @@ pub(in crate::query) fn common_type(types: &[ExprType]) -> Result<ExprType, Quer
         }
     }
     let ids = types.iter().map(expr_id).collect::<Result<Vec<_>, _>>()?;
-    let candidate = common_id(&ids)
+    let candidate = common_id(ids.iter().flatten().copied())
         .filter(|candidate| {
             ids.iter()
                 .flatten()

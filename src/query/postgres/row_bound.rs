@@ -692,7 +692,7 @@ fn is_fixed_value(context: &ExpressionContext<'_, '_>, expr: &Expr) -> bool {
             if !is_fixed_value(context, expr) {
                 return false;
             }
-            let (Ok(target), Ok(source)) = (types::data_type(data_type), context.infer(expr))
+            let (Ok(target), Ok(source)) = (context.data_type(data_type), context.infer(expr))
             else {
                 return false;
             };

@@ -5,20 +5,25 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error,
     model::{self, Constraint, ConstraintKind, Index, IndexColumn, QualifiedName},
+    query::is_builtin_composite,
 };
 
 use super::{
+    query_routines::QueryRoutines,
     sql::{canonical_type, valid_identifier},
     types::{CustomTypes, canonical_name},
 };
 
 #[cfg(feature = "postgres-catalog")]
 mod export;
+mod routines;
 
 #[cfg(feature = "postgres-catalog")]
 pub use export::export_query_catalog;
 
-const VERSION: u32 = 1;
+use routines::{CatalogComposite, CatalogRoutine};
+
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +32,10 @@ struct Catalog {
     namespaces: BTreeSet<String>,
     types: Vec<CatalogType>,
     relations: Vec<CatalogRelation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    routines: Vec<CatalogRoutine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    composites: Vec<CatalogComposite>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,7 +88,7 @@ struct CatalogColumn {
     data_type: CatalogTypeRef,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum CatalogTypeRef {
     Builtin {
@@ -112,10 +121,16 @@ enum KeyKind {
     UniqueIndex,
 }
 
-pub(crate) fn import(snapshot: &str) -> Result<(model::Schema, BTreeSet<QualifiedName>), Error> {
+pub(crate) fn import(
+    snapshot: &str,
+) -> Result<(model::Schema, BTreeSet<QualifiedName>, QueryRoutines), Error> {
     let catalog: Catalog =
         serde_json::from_str(snapshot).map_err(|error| invalid(error.to_string()))?;
-    if catalog.version != VERSION {
+    if catalog.version == 1 {
+        if !catalog.routines.is_empty() || !catalog.composites.is_empty() {
+            return Err(invalid("routine and composite metadata requires version 2"));
+        }
+    } else if catalog.version != VERSION {
         return Err(invalid(format!("unsupported version {}", catalog.version)));
     }
     if catalog.namespaces.is_empty() || catalog.namespaces.iter().any(|name| !valid_namespace(name))
@@ -170,14 +185,13 @@ pub(crate) fn import(snapshot: &str) -> Result<(model::Schema, BTreeSet<Qualifie
         }
     }
 
-    Ok((
-        model::Schema {
-            schemas: catalog.namespaces,
-            tables,
-            postgres_types: custom_types,
-        },
-        mutation_targets,
-    ))
+    let model = model::Schema {
+        schemas: catalog.namespaces,
+        tables,
+        postgres_types: custom_types,
+    };
+    let routines = routines::import(catalog.routines, catalog.composites, &model)?;
+    Ok((model, mutation_targets, routines))
 }
 
 impl CatalogRelation {
@@ -254,7 +268,18 @@ impl CatalogTypeRef {
                     ("varbit", _) => {
                         canonical_type(&spelling).unwrap_or_else(|| "bit varying".into())
                     }
-                    _ => canonical_type(&spelling).unwrap_or(name),
+                    _ => canonical_type(&spelling).unwrap_or_else(|| {
+                        // Match system row types to their namespace-qualified field definitions.
+                        if is_builtin_composite(&name) {
+                            return canonical_name("pg_catalog", &name);
+                        }
+                        if spelling.starts_with("pg_catalog.")
+                            && spelling == canonical_name("pg_catalog", &name)
+                        {
+                            return spelling;
+                        }
+                        name
+                    }),
                 };
                 (spelling, array)
             }

@@ -2,7 +2,7 @@ use sqlparser::ast::{Ident, ObjectName, TableAlias};
 
 use crate::query::dialect::QueryDialect;
 
-use super::{Analyzer, ExprType, Projection, QueryTypeError, error_unsupported};
+use super::{Analyzer, ExprType, Projection, QueryTypeError, error_unsupported, type_mismatch};
 
 #[derive(Default)]
 pub(in crate::query) struct Relation {
@@ -18,7 +18,7 @@ struct Binding {
 }
 
 impl Relation {
-    pub(super) fn new(columns: Vec<Projection>, path: Option<Vec<String>>) -> Self {
+    pub(in crate::query) fn new(columns: Vec<Projection>, path: Option<Vec<String>>) -> Self {
         let visible: Vec<_> = (0..columns.len()).collect();
         let bindings = path
             .map(|path| {
@@ -36,7 +36,7 @@ impl Relation {
         }
     }
 
-    pub(super) fn apply_alias(
+    pub(in crate::query) fn apply_alias(
         &mut self,
         analyzer: &Analyzer<'_, impl QueryDialect>,
         alias: &TableAlias,
@@ -67,6 +67,23 @@ impl Relation {
         self.columns.append(&mut other.columns);
     }
 
+    pub(in crate::query) fn check_name_conflicts(
+        &self,
+        analyzer: &Analyzer<'_, impl QueryDialect>,
+        other: &Self,
+    ) -> Result<(), QueryTypeError> {
+        if analyzer.dialect.rules().joins.unique_relation_names {
+            for left in &self.bindings {
+                for right in &other.bindings {
+                    if let Some(name) = left.conflict_with(right) {
+                        return Err(duplicate_relation_name(name));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn null_extend(&mut self) {
         for column in &mut self.columns {
             column.nullable = true;
@@ -79,7 +96,23 @@ impl Relation {
         index
     }
 
-    pub(super) fn add_binding(&mut self, name: String, columns: Vec<usize>) {
+    pub(super) fn add_using_binding(
+        &mut self,
+        name: String,
+        columns: Vec<usize>,
+    ) -> Result<(), QueryTypeError> {
+        if self
+            .bindings
+            .iter()
+            .any(|binding| binding.path.last() == Some(&name))
+        {
+            return Err(duplicate_relation_name(&name));
+        }
+        self.add_binding(name, columns);
+        Ok(())
+    }
+
+    fn add_binding(&mut self, name: String, columns: Vec<usize>) {
         self.bindings.push(Binding {
             path: vec![name],
             columns,
@@ -109,6 +142,20 @@ impl Relation {
 }
 
 impl Binding {
+    fn conflict_with(&self, other: &Self) -> Option<&str> {
+        let name = self.path.last()?;
+        if other.path.last() != Some(name) {
+            return None;
+        }
+        // Only unaliased PostgreSQL tables have a canonical schema-qualified path.
+        // Tables in different schemas can share an unqualified name.
+        let distinct_tables = matches!(
+            (&self.path[..], &other.path[..]),
+            ([left_schema, _], [right_schema, _]) if left_schema != right_schema
+        );
+        (!distinct_tables).then_some(name)
+    }
+
     fn matches(&self, analyzer: &Analyzer<'_, impl QueryDialect>, path: &[String]) -> bool {
         self.path.len() >= path.len()
             && self
@@ -120,14 +167,51 @@ impl Binding {
     }
 }
 
+fn duplicate_relation_name(name: &str) -> QueryTypeError {
+    type_mismatch(format!("table name \"{name}\" specified more than once"))
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::query) struct LateralSource<'a> {
+    relation: &'a Relation,
+    accessible: bool,
+}
+
+impl<'a> LateralSource<'a> {
+    pub(super) fn new(relation: &'a Relation, accessible: bool) -> Self {
+        Self {
+            relation,
+            accessible,
+        }
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::query) enum ExpressionSite {
+    #[default]
+    Ordinary,
+    TableArgument,
+    RowFilter,
+}
+
 #[derive(Default)]
 pub(in crate::query) struct Scope<'a> {
+    // Applies only at this query level. A subquery opens its own scope.
+    #[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+    pub(in crate::query) site: ExpressionSite,
     parent: Option<&'a Scope<'a>>,
     sources: &'a [&'a Relation],
+    lateral_sources: &'a [LateralSource<'a>],
     output_aliases: &'a [Projection],
 }
 
 impl<'a> Scope<'a> {
+    #[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+    pub(in crate::query) fn at(&self, site: ExpressionSite) -> Self {
+        Self { site, ..*self }
+    }
+
     pub(in crate::query) fn new(
         parent: Option<&'a Scope<'a>>,
         sources: &'a [&'a Relation],
@@ -135,8 +219,30 @@ impl<'a> Scope<'a> {
         Self {
             parent,
             sources,
-            output_aliases: &[],
+            ..Self::default()
         }
+    }
+
+    pub(super) fn lateral(parent: Option<&'a Scope<'a>>, sources: &'a [LateralSource<'a>]) -> Self {
+        Self {
+            parent,
+            lateral_sources: sources,
+            ..Self::default()
+        }
+    }
+
+    fn visible_sources(&self) -> impl Iterator<Item = &Relation> {
+        self.sources.iter().copied().chain(
+            self.lateral_sources
+                .iter()
+                .filter_map(|source| source.accessible.then_some(source.relation)),
+        )
+    }
+
+    fn blocked_sources(&self) -> impl Iterator<Item = &Relation> {
+        self.lateral_sources
+            .iter()
+            .filter_map(|source| (!source.accessible).then_some(source.relation))
     }
 
     pub(super) fn with_output_aliases(mut self, columns: &'a [Projection]) -> Self {
@@ -172,7 +278,7 @@ impl<'a> Scope<'a> {
         self.lookup(analyzer, &path)
     }
 
-    fn lookup(
+    pub(in crate::query) fn lookup(
         &self,
         analyzer: &Analyzer<'_, impl QueryDialect>,
         path: &[String],
@@ -190,6 +296,13 @@ impl<'a> Scope<'a> {
                 .ok_or_else(|| unknown_column(path));
         }
 
+        // An inaccessible lateral input still shadows an outer name.
+        if self
+            .blocked_sources()
+            .any(|source| source.namesake_indices(analyzer, name).next().is_some())
+        {
+            return Err(unknown_column(path));
+        }
         if let Some(column) = unique_column(analyzer, name, self.local_columns())
             .map_err(|()| ambiguous_column(path))?
         {
@@ -210,13 +323,11 @@ impl<'a> Scope<'a> {
     }
 
     pub(super) fn has_source(&self) -> bool {
-        self.sources.iter().any(|source| source.present)
+        self.visible_sources().any(|source| source.present)
     }
 
     pub(super) fn local_columns(&self) -> impl Iterator<Item = &Projection> {
-        self.sources
-            .iter()
-            .flat_map(|source| source.visible_columns())
+        self.visible_sources().flat_map(Relation::visible_columns)
     }
 
     pub(super) fn qualify(
@@ -233,7 +344,15 @@ impl<'a> Scope<'a> {
         analyzer: &Analyzer<'_, impl QueryDialect>,
         qualifier: &[String],
     ) -> Result<(&Relation, &Binding), QueryTypeError> {
-        let mut matches = self.sources.iter().flat_map(|&source| {
+        if self.blocked_sources().any(|source| {
+            source
+                .bindings
+                .iter()
+                .any(|binding| binding.matches(analyzer, qualifier))
+        }) {
+            return Err(unknown_column(qualifier));
+        }
+        let mut matches = self.visible_sources().flat_map(|source| {
             source
                 .bindings
                 .iter()

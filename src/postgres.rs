@@ -24,6 +24,11 @@ mod migration_plan;
 mod planner;
 #[cfg(feature = "postgres-offline")]
 pub(crate) mod query_catalog;
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
+pub(crate) mod query_routines;
 #[cfg(feature = "postgres")]
 mod type_migration;
 

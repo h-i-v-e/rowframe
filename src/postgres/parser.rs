@@ -42,13 +42,21 @@ pub(crate) fn parse(sql: &str) -> Result<Schema, Error> {
 
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
 pub(crate) fn parse_native(sql: &str) -> Result<(Schema, Objects), Error> {
-    parse_analysis(sql, &[], &[])
+    parse_analysis(sql, &[], &[], false)
 }
 
 pub(crate) fn parse_analysis(
     sql: &str,
     external_types: &[&str],
     extensions: &[PostgresExtension<'_>],
+    #[cfg_attr(
+        not(all(
+            feature = "query-analysis",
+            any(feature = "postgres", feature = "postgres-offline")
+        )),
+        allow(unused_variables)
+    )]
+    allow_query_types: bool,
 ) -> Result<(Schema, Objects), Error> {
     if sql.contains('\0') {
         return Err(Error::InvalidSchema("SQL contains a NUL byte".into()));
@@ -125,15 +133,35 @@ pub(crate) fn parse_analysis(
             Some(Keyword::TYPE) => {
                 let Statement::CreateType {
                     name,
-                    representation: Some(UserDefinedTypeRepresentation::Enum { labels }),
+                    representation,
                 } = parser.parse_create_type().map_err(invalid_sql)?
                 else {
-                    return Err(Error::Unsupported(
-                        "only CREATE TYPE AS ENUM is supported as a PostgreSQL type declaration"
-                            .into(),
-                    ));
+                    unreachable!("CREATE TYPE parser returns a type declaration");
                 };
-                types.declare_enum(&name, labels)?;
+                match representation {
+                    Some(UserDefinedTypeRepresentation::Enum { labels }) => {
+                        types.declare_enum(&name, labels)?;
+                    }
+                    #[cfg(all(
+                        feature = "query-analysis",
+                        any(feature = "postgres", feature = "postgres-offline")
+                    ))]
+                    Some(UserDefinedTypeRepresentation::Composite { attributes })
+                        if allow_query_types =>
+                    {
+                        let name = table_name(name)?;
+                        types.declare_query_composite(name.clone())?;
+                        objects
+                            .composites
+                            .push(super::query_routines::DeclaredComposite { name, attributes });
+                    }
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "only CREATE TYPE AS ENUM is supported as a PostgreSQL type declaration"
+                                .into(),
+                        ));
+                    }
+                }
             }
             Some(Keyword::TABLE) => {
                 optional_if_not_exists(&mut parser);

@@ -10,11 +10,12 @@ use schema_conform::{
 };
 
 #[test]
-fn describes_the_same_query_with_independent_hints() {
+fn describes_the_same_rows_from_query_with_independent_hints() {
     let schema = Schema::parse("", Dialect::Postgres).unwrap();
     let parsed = ParsedQuery::parse(
-        "SELECT $1 AS hinted, $1 + $2 AS sum
-            WINDOW w AS (ORDER BY 1 ROWS $3 PRECEDING)",
+        "SELECT r.* FROM ROWS FROM (generate_series($1, $2), generate_series(1, 2))
+            WITH ORDINALITY AS r(hinted, regular, ordinal)
+            WINDOW w AS (ORDER BY hinted ROWS $3 PRECEDING)",
     )
     .unwrap();
 
@@ -29,8 +30,8 @@ fn describes_the_same_query_with_independent_hints() {
         assert_eq!(description.parameter_types.get("$3"), None);
         assert_eq!(description.columns[0].name, "hinted");
         assert_eq!(description.columns[0].column_type, ty);
-        assert_eq!(description.columns[1].name, "sum");
-        assert_eq!(description.columns[1].column_type, ty);
+        assert_eq!(description.columns[1].name, "regular");
+        assert_eq!(description.columns[2].name, "ordinal");
     }
 }
 

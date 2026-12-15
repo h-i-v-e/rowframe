@@ -90,10 +90,12 @@ fn only_catalogs_with_direct_mutation_metadata_prove_returning_bounds() {
 
 #[test]
 fn rejects_unknown_version_and_keys_referencing_unknown_columns() {
-    let future = BUILTIN_ONLY.replace("\"version\": 1", "\"version\": 2");
+    let current = BUILTIN_ONLY.replace("\"version\": 1", "\"version\": 2");
+    Schema::from_postgres_catalog(&current).unwrap();
+    let future = BUILTIN_ONLY.replace("\"version\": 1", "\"version\": 3");
     assert!(matches!(
         Schema::from_postgres_catalog(&future),
-        Err(Error::InvalidSchema(message)) if message.contains("unsupported version 2")
+        Err(Error::InvalidSchema(message)) if message.contains("unsupported version 3")
     ));
     let malformed = BUILTIN_ONLY.replace("\"columns\": [\"id\"]", "\"columns\": [\"typo\"]");
     assert!(matches!(
@@ -427,4 +429,106 @@ fn exports_live_metadata_for_offline_analysis() {
             scale: Some(2)
         }))
     );
+}
+
+#[cfg(feature = "postgres-catalog")]
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn exports_independent_scalar_functions_and_scalar_overloads() {
+    let url = std::env::var("SCHEMA_CONFORM_TEST_DATABASE_URL").unwrap();
+    let mut client = Client::connect(&url, NoTls).unwrap();
+    let namespace = format!("sc_catalog_scalar_{}", std::process::id());
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {namespace};
+             CREATE FUNCTION {namespace}.lower(varchar) RETURNS bigint
+                 LANGUAGE sql AS $$ SELECT 1::bigint $$;
+             CREATE FUNCTION {namespace}.independent() RETURNS boolean
+                 LANGUAGE sql AS $$ SELECT true $$;"
+        ))
+        .unwrap();
+    let snapshot = export_query_catalog(&mut client, &[&namespace]);
+    client
+        .batch_execute(&format!("DROP SCHEMA {namespace} CASCADE"))
+        .unwrap();
+
+    let schema = Schema::from_postgres_catalog(&snapshot.unwrap()).unwrap();
+    let options = QueryTypeOptions {
+        search_path: vec![namespace],
+        ..Default::default()
+    };
+    for (sql, expected_name, expected_type) in [
+        (
+            "SELECT * FROM lower('label'::varchar)",
+            "lower",
+            ColumnType::Integer(IntegerWidth::Big),
+        ),
+        (
+            "SELECT * FROM independent()",
+            "independent",
+            ColumnType::Boolean,
+        ),
+    ] {
+        let description = describe_query(&schema, sql, &options).unwrap();
+        let [column] = description.columns.as_slice() else {
+            panic!(
+                "expected one column in {sql}, got {:?}",
+                description.columns
+            );
+        };
+        assert_eq!(column.name, expected_name, "{sql}");
+        assert_eq!(column.column_type, expected_type, "{sql}");
+    }
+}
+
+#[cfg(feature = "postgres-catalog")]
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn exports_nested_cross_namespace_composites_from_relations_and_routines() {
+    let url = std::env::var("SCHEMA_CONFORM_TEST_DATABASE_URL").unwrap();
+    let mut client = Client::connect(&url, NoTls).unwrap();
+    let namespace = format!("sc_catalog_composite_{}", std::process::id());
+    let shared = format!("{namespace}_shared");
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {namespace};
+             CREATE SCHEMA {shared};
+             CREATE TYPE {shared}.leaf AS (id bigint);
+             CREATE TYPE {shared}.parent AS (children {shared}.leaf[]);
+             CREATE TYPE {shared}.routine_result AS (flag boolean);
+             CREATE TABLE {namespace}.entry (parents {shared}.parent[] NOT NULL);
+             CREATE FUNCTION {namespace}.entry_flag() RETURNS {shared}.routine_result
+                 LANGUAGE sql AS $$ SELECT ROW(true)::{shared}.routine_result $$;"
+        ))
+        .unwrap();
+    let snapshot = export_query_catalog(&mut client, &[&namespace]);
+    client
+        .batch_execute(&format!("DROP SCHEMA {namespace}, {shared} CASCADE"))
+        .unwrap();
+
+    let schema = Schema::from_postgres_catalog(&snapshot.unwrap()).unwrap();
+    let options = QueryTypeOptions {
+        search_path: vec![namespace],
+        ..Default::default()
+    };
+    let nested = describe_query(
+        &schema,
+        "SELECT child.* FROM entry
+         CROSS JOIN LATERAL unnest(entry.parents) AS parent_row
+         CROSS JOIN LATERAL unnest(parent_row.children) AS child",
+        &options,
+    )
+    .unwrap();
+    let [column] = nested.columns.as_slice() else {
+        panic!("expected one nested field, got {:?}", nested.columns);
+    };
+    assert_eq!(column.name, "id");
+    assert_eq!(column.column_type, ColumnType::Integer(IntegerWidth::Big));
+
+    let result = describe_query(&schema, "SELECT * FROM entry_flag()", &options).unwrap();
+    let [column] = result.columns.as_slice() else {
+        panic!("expected one routine field, got {:?}", result.columns);
+    };
+    assert_eq!(column.name, "flag");
+    assert_eq!(column.column_type, ColumnType::Boolean);
 }

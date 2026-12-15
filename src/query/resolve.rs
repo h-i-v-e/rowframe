@@ -21,6 +21,8 @@ pub(super) use ctes::{Ctes, with_ctes};
 #[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 pub(super) use from::factor;
 pub(super) use from::{from, target};
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+pub(super) use scope::ExpressionSite;
 pub(super) use scope::{Relation, Scope, identifier_path};
 
 pub(super) fn query(
@@ -137,7 +139,10 @@ fn select_query(
     } else {
         Scope::new(parent, &sources)
     };
-    for predicate in [&select.selection, &select.having].into_iter().flatten() {
+    if let Some(predicate) = &select.selection {
+        analyzer.row_filter(predicate, &condition_scope, ctes)?;
+    }
+    if let Some(predicate) = &select.having {
         analyzer.predicate(predicate, &condition_scope, ctes)?;
     }
     group_by(analyzer, &select.group_by, &columns, &condition_scope, ctes)?;

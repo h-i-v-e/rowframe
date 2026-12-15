@@ -1,8 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::OnceLock,
+};
 
 use sqlparser::ast::{
-    ArrayElemTypeDef, CastKind, DataType, Expr, Ident, ObjectName, ObjectNamePart, TypeModifier,
-    Value,
+    ArrayElemTypeDef, CastKind, DataType, Expr, Ident, ObjectName, ObjectNamePart, TimezoneInfo,
+    TypeModifier, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -38,8 +42,111 @@ pub(super) enum CustomType {
 struct ResolvedType<'a> {
     name: &'a str,
     registered: &'a RegisteredType,
-    modifiers: &'a [TypeModifier],
+    modifiers: TypeModifiers<'a>,
     array: bool,
+}
+
+pub(crate) struct TypeReference<'a> {
+    pub(crate) schema: Option<Cow<'a, str>>,
+    pub(crate) name: Cow<'a, str>,
+    pub(crate) array: bool,
+    modifiers: TypeModifiers<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum TypeModifiers<'a> {
+    Parsed(&'a [TypeModifier]),
+    Number(u64),
+}
+
+pub(crate) fn builtin_type_row(name: &str) -> Option<&'static str> {
+    static ROWS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let rows = ROWS.get_or_init(|| {
+        include_str!("../query/postgres/catalog/types.tsv")
+            .lines()
+            .collect()
+    });
+    let index = rows
+        .binary_search_by_key(&name, |row| {
+            row.split_once('\t').expect("type catalog row").0
+        })
+        .ok()?;
+    Some(rows[index])
+}
+
+impl<'a> TypeReference<'a> {
+    pub(crate) fn parse(data_type: &'a DataType) -> Option<Self> {
+        let mut scalar = data_type;
+        while let DataType::Array(
+            ArrayElemTypeDef::SquareBracket(element, _) | ArrayElemTypeDef::Qualified(element, _),
+        ) = scalar
+        {
+            scalar = element;
+        }
+        let array = !std::ptr::eq(scalar, data_type);
+        if let DataType::Custom(name, modifiers) = scalar {
+            let (schema, name) = borrowed_name_parts(name)?;
+            return Some(Self {
+                schema,
+                name,
+                array,
+                modifiers: TypeModifiers::Parsed(modifiers),
+            });
+        }
+        // sqlparser has dedicated variants for some names that PostgreSQL resolves by namespace.
+        let (name, modifier) = match scalar {
+            DataType::Bool => ("bool", None),
+            DataType::Int2(modifier) => ("int2", *modifier),
+            DataType::Int4(modifier) => ("int4", *modifier),
+            DataType::Int8(modifier) => ("int8", *modifier),
+            DataType::Float4 => ("float4", None),
+            DataType::Float8 => ("float8", None),
+            DataType::VarBit(modifier) => ("varbit", *modifier),
+            DataType::Uuid => ("uuid", None),
+            DataType::Date => ("date", None),
+            DataType::Timestamp(modifier, TimezoneInfo::Tz) => ("timestamptz", *modifier),
+            DataType::Time(modifier, TimezoneInfo::Tz) => ("timetz", *modifier),
+            DataType::JSONB => ("jsonb", None),
+            DataType::Regclass => ("regclass", None),
+            DataType::Text => ("text", None),
+            DataType::Bytea => ("bytea", None),
+            _ => return None,
+        };
+        Some(Self {
+            schema: None,
+            name: Cow::Borrowed(name),
+            array,
+            modifiers: modifier.map_or(TypeModifiers::Parsed(&[]), TypeModifiers::Number),
+        })
+    }
+
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(crate) fn schemas<'b>(&'b self, path: &'b [String]) -> impl Iterator<Item = &'b str> {
+        let explicit = self.schema.as_deref();
+        let path = if explicit.is_some() { &[] } else { path };
+        let implicit_catalog =
+            explicit.is_none() && !path.iter().any(|schema| schema == "pg_catalog");
+        explicit
+            .into_iter()
+            .chain(implicit_catalog.then_some("pg_catalog"))
+            .chain((explicit.is_none() && path.is_empty()).then_some("public"))
+            .chain(path.iter().map(String::as_str))
+    }
+
+    pub(crate) fn is_builtin(&self) -> bool {
+        builtin_type_row(&self.name).is_some()
+    }
+
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(crate) fn has_modifiers(&self) -> bool {
+        !matches!(self.modifiers, TypeModifiers::Parsed([]))
+    }
 }
 
 impl CustomTypes {
@@ -69,6 +176,14 @@ impl CustomTypes {
             }
         };
         self.insert(name, ty, extension, true)
+    }
+
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(super) fn declare_query_composite(&mut self, name: QualifiedName) -> Result<(), Error> {
+        self.insert(name, CustomType::External, None, true)
     }
 
     pub(super) fn from_external(names: &[&str]) -> Result<Self, Error> {
@@ -206,45 +321,48 @@ impl CustomTypes {
             .map(|(identity, entry)| (identity.as_str(), &entry.name, &entry.kind))
     }
 
-    fn resolve_type<'a>(
+    fn resolve_type<'a>(&'a self, data_type: &'a DataType) -> Option<ResolvedType<'a>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let reference = TypeReference::parse(data_type)?;
+        if reference.schema.is_none() && reference.is_builtin() {
+            return None;
+        }
+        self.resolve_named(&reference, reference.schema.as_deref().unwrap_or("public"))
+    }
+
+    fn resolve_named<'a>(
         &'a self,
-        data_type: &'a DataType,
-        search_path: &[String],
+        reference: &TypeReference<'a>,
+        schema: &str,
     ) -> Option<ResolvedType<'a>> {
-        let mut scalar = data_type;
-        while let DataType::Array(
-            ArrayElemTypeDef::SquareBracket(element, _) | ArrayElemTypeDef::Qualified(element, _),
-        ) = scalar
-        {
-            scalar = element;
-        }
-        let DataType::Custom(name, modifiers) = scalar else {
-            return None;
-        };
-        let (schema, name) = name_parts(name)?;
-        let lookup = |schema| self.0.get_key_value(&canonical_name(schema, &name));
-        let (name, registered) = match schema.as_deref() {
-            Some(schema) => lookup(schema),
-            None if search_path.is_empty() => lookup("public"),
-            None => search_path.iter().find_map(|schema| lookup(schema)),
-        }?;
-        if !modifiers.is_empty() && matches!(registered.kind, CustomType::Enum(_)) {
-            return None;
-        }
+        let (name, registered) = self
+            .0
+            .get_key_value(&canonical_name(schema, &reference.name))?;
         Some(ResolvedType {
             name,
             registered,
-            modifiers,
-            array: !std::ptr::eq(scalar, data_type),
+            modifiers: reference.modifiers,
+            array: reference.array,
         })
     }
 
-    pub(crate) fn resolve(&self, data_type: &DataType, search_path: &[String]) -> Option<String> {
-        self.resolve_type(data_type, search_path)?.spelling(None)
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
+    pub(crate) fn query_type(
+        &self,
+        reference: &TypeReference<'_>,
+        schema: &str,
+    ) -> Option<Option<String>> {
+        self.resolve_named(reference, schema)
+            .map(|resolved| resolved.spelling(None))
     }
 
     pub(super) fn column_type(&self, data_type: &DataType) -> Option<(String, String)> {
-        let resolved = self.resolve_type(data_type, &[])?;
+        let resolved = self.resolve_type(data_type)?;
         Some((
             resolved.identity(),
             resolved.spelling(Some(&resolved.registered.name))?,
@@ -255,7 +373,7 @@ impl CustomTypes {
         if self.0.is_empty() {
             return None;
         }
-        self.resolve(&parse_type(sql)?, &[])
+        self.resolve_type(&parse_type(sql)?)?.spelling(None)
     }
 
     #[cfg(feature = "postgres")]
@@ -271,9 +389,9 @@ impl CustomTypes {
         sql.starts_with('"')
             && sql.contains('(')
             && parse_type(sql).is_some_and(|data_type| {
-                self.resolve_type(&data_type, &[]).is_some_and(|resolved| {
+                self.resolve_type(&data_type).is_some_and(|resolved| {
                     matches!(resolved.registered.kind, CustomType::External)
-                        && !resolved.modifiers.is_empty()
+                        && !matches!(resolved.modifiers, TypeModifiers::Parsed([]))
                 })
             })
     }
@@ -317,8 +435,8 @@ impl CustomTypes {
                 format: None,
                 ..
             } if self
-                .resolve_type(data_type, &[])
-                .is_some_and(|ty| ty.identity() == target) =>
+                .resolve_type(data_type)
+                .is_some_and(|ty| ty.has_valid_modifier_kind() && ty.identity() == target) =>
             {
                 self.default_value(expr, target)
             }
@@ -374,6 +492,11 @@ impl CustomTypes {
 }
 
 impl ResolvedType<'_> {
+    fn has_valid_modifier_kind(&self) -> bool {
+        matches!(self.modifiers, TypeModifiers::Parsed([]))
+            || matches!(self.registered.kind, CustomType::External)
+    }
+
     fn identity(&self) -> String {
         if self.array {
             format!("{}[]", self.name)
@@ -383,12 +506,19 @@ impl ResolvedType<'_> {
     }
 
     fn spelling(&self, physical: Option<&QualifiedName>) -> Option<String> {
-        let mut sql = physical.map_or_else(|| self.name.to_owned(), physical_base_name);
-        if !self.modifiers.is_empty() {
-            sql.push('(');
-            for (index, modifier) in self.modifiers.iter().enumerate() {
-                use std::fmt::Write;
+        use std::fmt::Write;
 
+        if !self.has_valid_modifier_kind() {
+            return None;
+        }
+        let mut sql = physical.map_or_else(|| self.name.to_owned(), physical_base_name);
+        if let TypeModifiers::Number(number) = self.modifiers {
+            write!(sql, "({number})").ok()?;
+        } else if let TypeModifiers::Parsed(modifiers) = self.modifiers
+            && !modifiers.is_empty()
+        {
+            sql.push('(');
+            for (index, modifier) in modifiers.iter().enumerate() {
                 if index != 0 {
                     sql.push(',');
                 }
@@ -480,11 +610,18 @@ fn declaration_name(name: &ObjectName) -> Result<QualifiedName, Error> {
     })
 }
 
-fn name_parts(name: &ObjectName) -> Option<(Option<String>, String)> {
-    fn identifier(ident: &Ident) -> Option<String> {
+pub(super) fn name_parts(name: &ObjectName) -> Option<(Option<String>, String)> {
+    let (schema, name) = borrowed_name_parts(name)?;
+    Some((schema.map(Cow::into_owned), name.into_owned()))
+}
+
+fn borrowed_name_parts(name: &ObjectName) -> Option<(Option<Cow<'_, str>>, Cow<'_, str>)> {
+    fn identifier(ident: &Ident) -> Option<Cow<'_, str>> {
         let name = match ident.quote_style {
-            None => ident.value.to_ascii_lowercase(),
-            Some('"') => ident.value.clone(),
+            None if ident.value.bytes().any(|part| part.is_ascii_uppercase()) => {
+                Cow::Owned(ident.value.to_ascii_lowercase())
+            }
+            None | Some('"') => Cow::Borrowed(ident.value.as_str()),
             _ => return None,
         };
         valid_identifier(&name).then_some(name)
@@ -500,8 +637,6 @@ fn name_parts(name: &ObjectName) -> Option<(Option<String>, String)> {
 }
 
 pub(super) fn canonical_name(schema: &str, name: &str) -> String {
-    use std::borrow::Cow;
-
     fn component(name: &str) -> Cow<'_, str> {
         let mut bytes = name.bytes();
         if bytes
