@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Compile-time SQL projections and row decoders for rowframe_query"
 license = "0BSD"
+repository.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

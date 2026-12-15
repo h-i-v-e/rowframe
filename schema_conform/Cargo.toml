@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Declarative SQL schema migrations for PostgreSQL, SQLite, and MariaDB"
 license = "0BSD AND PostgreSQL"
+repository.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

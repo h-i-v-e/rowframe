@@ -4,13 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Schema-checked async queries and derived row decoders for rowframe"
 license = "0BSD"
+repository.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
-
-[workspace]
-members = ["macros"]
-resolver = "3"
 
 [features]
 default = ["postgres-buffer-pool"]
