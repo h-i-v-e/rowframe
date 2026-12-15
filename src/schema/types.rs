@@ -22,7 +22,9 @@ pub enum ColumnType {
     Double,
     /// Decimal with optional precision and optional fractional scale.
     Decimal {
+        /// Maximum significant digits when the declaration specifies a precision.
         precision: Option<u16>,
+        /// Digits after the decimal point. A negative scale rounds to the left of it.
         scale: Option<i16>,
     },
     /// Unbounded text.
@@ -37,18 +39,25 @@ pub enum ColumnType {
     Date,
     /// Time with optional precision and zone offset.
     Time {
+        /// Fractional second digits, or `None` for the database default.
         precision: Option<u8>,
+        /// Whether the type includes a time zone offset.
         with_time_zone: bool,
     },
     /// Timestamp with optional precision and time-zone semantics.
     Timestamp {
+        /// Fractional second digits, or `None` for the database default.
         precision: Option<u8>,
+        /// Whether the declaration uses `WITH TIME ZONE` semantics.
         with_time_zone: bool,
     },
     /// Universally unique identifier.
     Uuid,
     /// JSON with optional PostgreSQL binary semantics.
-    Json { binary: bool },
+    Json {
+        /// `true` for PostgreSQL `jsonb`, `false` for `json`.
+        binary: bool,
+    },
     /// Array with a declared element type.
     Array(Box<ColumnType>),
     /// A PostgreSQL-native type or a schema-qualified custom type.
@@ -67,9 +76,19 @@ pub enum DefaultValue {
     /// Current date.
     CurrentDate,
     /// Current time with optional explicit precision and local-clock semantics.
-    CurrentTime { precision: Option<u8>, local: bool },
+    CurrentTime {
+        /// Fractional second digits, or `None` for the database default.
+        precision: Option<u8>,
+        /// `true` for `LOCALTIME`, `false` for `CURRENT_TIME`.
+        local: bool,
+    },
     /// Current timestamp with optional explicit precision and local-clock semantics.
-    CurrentTimestamp { precision: Option<u8>, local: bool },
+    CurrentTimestamp {
+        /// Fractional second digits, or `None` for the database default.
+        precision: Option<u8>,
+        /// `true` for `LOCALTIMESTAMP`, `false` for `CURRENT_TIMESTAMP`.
+        local: bool,
+    },
     /// Other normalized default expression understood by an adapter.
     Expression(String),
 }

@@ -1,4 +1,25 @@
-//! Declarative migrations for SQLite using a synchronous connection.
+//! Reconcile SQLite’s `main` database and infer SQLite result columns.
+//!
+//! [`migrate`] accepts native DDL or a PostgreSQL declaration. For a shared
+//! [`Schema`], call [`migrate_schema`] with the desired [`SqliteOptions`]
+//! in [`MigrationOptions`]. The adapter may rebuild a table to represent a
+//! change. It checks foreign keys before committing the migration.
+//!
+//! ```
+//! use schema_conform::sqlite::{migrate, SourceDialect};
+//!
+//! let mut db = rusqlite::Connection::open_in_memory()?;
+//! let ddl = "CREATE TABLE account (id INTEGER PRIMARY KEY, email TEXT)";
+//! let first = migrate(&mut db, ddl, SourceDialect::Sqlite, false)?;
+//! assert!(first.applied_statements > 0);
+//! let again = migrate(&mut db, ddl, SourceDialect::Sqlite, false)?;
+//! assert_eq!(again.applied_statements, 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! With `query-analysis`, pass the migration's storage options to
+//! `infer_columns` so translated UUID, date and numeric columns use the
+//! same representations in the query description and the database.
 
 use rusqlite::{Connection, TransactionBehavior, config::DbConfig};
 
@@ -93,6 +114,13 @@ pub fn migrate(
 }
 
 /// Parse and apply a desired schema using the supplied SQLite storage and migration options.
+///
+/// The source dialect selects the parser. To apply one declaration to several
+/// targets, use [`Schema::parse`] once and call [`migrate_schema`] for each.
+///
+/// # Errors
+///
+/// Returns an error for an active transaction, unrepresentable definitions, foreign key violations, or driver errors.
 pub fn migrate_with_options(
     connection: &mut Connection,
     schema_sql: &str,
@@ -104,6 +132,13 @@ pub fn migrate_with_options(
 }
 
 /// Apply a previously parsed schema to SQLite's `main` database.
+///
+/// Use the options supplied to [`Schema::validate_for`]. The adapter checks the
+/// live catalog and applies the required operations on the supplied connection.
+///
+/// # Errors
+///
+/// Returns an error for an active transaction, unrepresentable definitions, foreign key violations, or driver errors.
 pub fn migrate_schema(
     connection: &mut Connection,
     schema: &Schema,

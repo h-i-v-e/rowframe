@@ -47,11 +47,19 @@ pub struct MigrationReport {
 #[derive(Debug, Eq, PartialEq)]
 pub enum SkippedDrop {
     /// A table in a fully managed schema.
-    Table { schema: String, table: String },
+    Table {
+        /// Namespace containing the table.
+        schema: String,
+        /// Unqualified table name.
+        table: String,
+    },
     /// A column in a declared table.
     Column {
+        /// Namespace containing the table.
         schema: String,
+        /// Unqualified table name.
         table: String,
+        /// Name of the omitted column that remains in the live table.
         column: String,
     },
 }
@@ -67,12 +75,17 @@ pub enum Error {
     Unsupported(String),
     /// The operation requires a database adapter disabled at compile time.
     #[error("enable the {feature} Cargo feature to use this database adapter")]
-    FeatureDisabled { feature: &'static str },
+    FeatureDisabled {
+        /// Cargo feature to enable in the dependency declaration.
+        feature: &'static str,
+    },
     /// A desired schema could not be represented on a requested target.
     #[error("{target} schema validation failed: {source}")]
     TargetValidation {
+        /// Target adapter whose representation check failed.
         target: String,
         #[source]
+        /// Underlying validation or feature-selection error.
         source: Box<Error>,
     },
     /// The caller must finish its transaction before a PostgreSQL operation that owns one.
@@ -94,11 +107,21 @@ pub enum Error {
     /// An exception manifest or statement is invalid.
     #[cfg(feature = "postgres-exceptions")]
     #[error("invalid PostgreSQL migration exception {version}: {reason}")]
-    InvalidMigrationException { version: i64, reason: String },
+    InvalidMigrationException {
+        /// Version supplied by the exception manifest.
+        version: i64,
+        /// Which manifest or SQL validation rule failed.
+        reason: String,
+    },
     /// An exception's check did not prove that it had completed.
     #[cfg(feature = "postgres-exceptions")]
     #[error("PostgreSQL migration exception {version} check failed: {reason}")]
-    MigrationExceptionCheckFailed { version: i64, reason: String },
+    MigrationExceptionCheckFailed {
+        /// Version supplied by the exception manifest.
+        version: i64,
+        /// Why the postcondition could not be established.
+        reason: String,
+    },
     /// An exception ledger or its recorded history is invalid for this deployment.
     #[cfg(feature = "postgres-exceptions")]
     #[error("invalid PostgreSQL exception ledger: {0}")]
@@ -107,24 +130,30 @@ pub enum Error {
     #[cfg(feature = "postgres")]
     #[error("{operation}: {}", postgres_error_message(.source))]
     Database {
+        /// Operation that was in progress when the driver failed.
         operation: String,
         #[source]
+        /// Original driver error. Use its database error to inspect the SQLSTATE.
         source: ::postgres::Error,
     },
     /// SQLite rejected an operation or the connection failed.
     #[cfg(feature = "sqlite")]
     #[error("{operation}: {source}")]
     SqliteDatabase {
+        /// Operation that was in progress when the driver failed.
         operation: String,
         #[source]
+        /// Original SQLite driver error, including any extended result code.
         source: rusqlite::Error,
     },
     /// MariaDB rejected an operation or the connection failed.
     #[cfg(feature = "mariadb")]
     #[error("{operation}: {source}")]
     MariaDbDatabase {
+        /// Operation that was in progress when the driver failed.
         operation: String,
         #[source]
+        /// Original MariaDB driver error.
         source: mysql::Error,
     },
     /// Migration failed after MariaDB acknowledged one or more DDL statements.
@@ -132,8 +161,10 @@ pub enum Error {
         "MariaDB migration stopped after {applied_statements} committed DDL statements: {source}"
     )]
     MariaDbPartialMigration {
+        /// Number of DDL statements acknowledged before the failure.
         applied_statements: usize,
         #[source]
+        /// Failure that stopped the migration. Re-read the live schema before retrying.
         source: Box<Error>,
     },
 }

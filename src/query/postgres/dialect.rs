@@ -42,6 +42,12 @@ pub struct ParsedQuery {
 
 impl ParsedQuery {
     /// Parse exactly one PostgreSQL statement and retain its source locations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryTypeError`] for malformed input, multiple statements,
+    /// or unsupported syntax encountered during parsing. Parsing alone does
+    /// not resolve column or function names.
     pub fn parse(sql: &str) -> Result<Self, QueryTypeError> {
         let tokens = tokenize(sql)?;
         let placeholders = tokens
@@ -60,6 +66,14 @@ impl ParsedQuery {
     }
 
     /// Infer output columns, parameter types, and a row bound from the supplied schema.
+    ///
+    /// The syntax tree and placeholder locations are reused. Name resolution
+    /// and type inference run again with the supplied schema and hints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryTypeError`] for unsupported constructs and unresolved or
+    /// incompatible names and types, including an expression missing its alias.
     pub fn describe(
         &self,
         schema: &Schema,

@@ -39,6 +39,13 @@ pub fn migrate(
 }
 
 /// Parse and apply a schema written in any supported source dialect.
+///
+/// The source dialect selects the parser. To apply one declaration to several
+/// targets, use [`Schema::parse`] once and call [`migrate_schema`] for each.
+///
+/// # Errors
+///
+/// Returns an error for an active transaction, unsupported definitions, lock conflicts, or database errors.
 pub fn migrate_with_options(
     client: &mut Client,
     schema_sql: &str,
@@ -49,6 +56,13 @@ pub fn migrate_with_options(
 }
 
 /// Apply a previously parsed schema to PostgreSQL.
+///
+/// Use the options supplied to [`Schema::validate_for`]. The adapter checks the
+/// live catalog and applies the required operations on the supplied connection.
+///
+/// # Errors
+///
+/// Returns an error for an active transaction, unsupported definitions, lock conflicts, or database errors.
 pub fn migrate_schema(
     client: &mut Client,
     schema: &Schema,
@@ -69,6 +83,35 @@ pub fn migrate_schema(
 ///
 /// Coordinate out-of-band changes, particularly schema renames and changes to
 /// routines and types, with the migration advisory lock.
+///
+/// # Example
+///
+/// Reject plans that can remove objects, including implicit dependencies.
+/// The check also rejects deferred routines or triggers whose changes are
+/// unknown at planning time.
+///
+/// ```no_run
+/// use schema_conform::{Error, MigrationOptions, Schema};
+/// use schema_conform::postgres::{migrate_schema_with_policy, PostgresMigrationOperationKind};
+///
+/// # fn apply(client: &mut postgres::Client, schema: &Schema) -> Result<(), Error> {
+/// let report = migrate_schema_with_policy(client, schema, &MigrationOptions::default(), |plan| {
+///     let removes_objects = plan.operations.iter().any(|op| {
+///         op.kind == PostgresMigrationOperationKind::DropsObject || !op.implicit_drops.is_empty()
+///     });
+///     if removes_objects || !plan.is_complete() {
+///         return Err(Error::MigrationPlanRejected("manual review required".into()));
+///     }
+///     Ok(())
+/// })?;
+/// println!("Applied {} statements", report.applied_statements);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Propagates the policy's error or a schema, planning, or database failure.
 pub fn migrate_schema_with_policy(
     client: &mut Client,
     schema: &Schema,
@@ -103,6 +146,33 @@ pub fn plan(
 
 /// Preview a migration from a previously parsed schema on an idle PostgreSQL connection.
 /// See [`plan`] for the scope and behavior of the preview.
+///
+/// A preview can become stale before apply. For a decision that must hold
+/// when the DDL runs, use [`migrate_schema_with_policy`]. Inspect both
+/// [`PostgresMigrationPlan::operations`] and [`PostgresMigrationPlan::deferred_native_objects`].
+///
+/// # Example
+///
+/// ```no_run
+/// use schema_conform::{Dialect, MigrationOptions, Schema, postgres::plan_schema};
+///
+/// # fn preview(client: &mut postgres::Client) -> Result<(), schema_conform::Error> {
+/// let schema = Schema::parse("CREATE TABLE account (id bigint PRIMARY KEY)", Dialect::Postgres)?;
+/// let plan = plan_schema(client, &schema, &MigrationOptions::default())?;
+/// for operation in &plan.operations {
+///     println!("{:?} {}", operation.kind, operation.sql);
+/// }
+/// if !plan.is_complete() {
+///     println!("Review native objects before applying");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// An active transaction, an analysis-only schema, unsupported definitions,
+/// or a failed catalog read prevents the preview.
 pub fn plan_schema(
     client: &mut Client,
     schema: &Schema,

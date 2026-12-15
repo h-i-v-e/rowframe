@@ -1,3 +1,21 @@
+//! Export or verify a PostgreSQL catalog for offline query analysis.
+//!
+//! Build with `postgres-catalog-cli` and set `DATABASE_URL` to an accessible
+//! PostgreSQL database. The CLI uses the synchronous driver with `NoTls`.
+//! For a custom transport, call [`schema_conform::postgres::export_query_catalog`]
+//! with your own connected client.
+//!
+//! ```sh
+//! schema-conform-catalog export --schema public --schema app
+//! schema-conform-catalog check --schema public --schema app
+//! ```
+//!
+//! Both commands default to the `public` schema and `db/query-catalog.json`.
+//! Repeat `--schema` to select all required namespaces. Use `--output PATH` to
+//! choose another file, or `export --output -` to write JSON to stdout.
+//! `check` leaves the file untouched and returns a failing exit status for
+//! missing or different output, connection failures and invalid arguments.
+
 use std::env;
 use std::error::Error;
 use std::fs;

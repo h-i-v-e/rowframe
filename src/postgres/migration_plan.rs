@@ -54,10 +54,15 @@ pub struct PostgresMigrationOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PostgresMigrationAction {
+    /// Create a schema, type, table, or index.
     Create,
+    /// Add an element to an existing object, such as a column or constraint.
     Add,
+    /// Modify the properties of an existing object.
     Alter,
+    /// Remove an object. Consult the operation’s `implicit_drops` for known dependencies.
     Drop,
+    /// Check existing rows against a constraint that has yet to be validated.
     Validate,
 }
 
@@ -65,23 +70,36 @@ pub enum PostgresMigrationAction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PostgresMigrationTarget {
+    /// A namespace identified by its schema name.
     Schema(String),
+    /// A named PostgreSQL enum type.
     Enum {
+        /// Namespace containing the enum.
         schema: String,
+        /// Unqualified type name.
         name: String,
     },
+    /// A single table.
     Table(PostgresMigrationTable),
     /// One or more tables dropped together by a single statement.
     Tables(Vec<PostgresMigrationTable>),
+    /// A column on a specific table.
     Column {
+        /// Table containing the column.
         table: PostgresMigrationTable,
+        /// Unqualified column name.
         name: String,
     },
+    /// An index belonging to a table.
     Index {
+        /// Table being indexed.
         table: PostgresMigrationTable,
+        /// Unqualified index name.
         name: String,
     },
+    /// A table constraint, including a foreign key.
     Constraint {
+        /// Table on which the constraint is declared.
         table: PostgresMigrationTable,
         /// PostgreSQL chooses a name when a new declaration omits it.
         name: Option<String>,
@@ -91,7 +109,9 @@ pub enum PostgresMigrationTarget {
 /// A table's schema-qualified identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostgresMigrationTable {
+    /// Namespace containing the table.
     pub schema: String,
+    /// Unqualified table name.
     pub name: String,
 }
 
@@ -120,24 +140,40 @@ pub enum PostgresMigrationOperationKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PostgresImplicitDrop {
+    /// An index that depends on the dropped object.
     Index {
+        /// Namespace of the dependent object.
         schema: String,
+        /// Table associated with the dependency.
         table: String,
+        /// Unqualified index name.
         name: String,
     },
+    /// A constraint removed along with its dependency.
     Constraint {
+        /// Namespace of the dependent object.
         schema: String,
+        /// Table associated with the dependency.
         table: String,
+        /// Unqualified constraint name.
         name: String,
     },
+    /// A sequence owned by a column being removed.
     Sequence {
+        /// Namespace of the dependent object.
         schema: String,
+        /// Table associated with the dependency.
         table: String,
+        /// Unqualified sequence name.
         name: String,
     },
+    /// A trigger removed with its table or a referenced column.
     Trigger {
+        /// Namespace of the dependent object.
         schema: String,
+        /// Table associated with the dependency.
         table: String,
+        /// Unqualified trigger name.
         name: String,
     },
 }
@@ -146,15 +182,23 @@ pub enum PostgresImplicitDrop {
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DeferredPostgresObject {
+    /// A function whose deployed definition is checked during apply.
     Function {
+        /// Function identity including its argument types, so overloads remain distinct.
         signature: String,
     },
+    /// A procedure whose deployed definition is checked during apply.
     Procedure {
+        /// Procedure identity including its argument types.
         signature: String,
     },
+    /// A trigger whose definition depends on its table and trigger function.
     Trigger {
+        /// Namespace containing the table.
         schema: String,
+        /// Unqualified table name.
         table: String,
+        /// Trigger name scoped to this table.
         name: String,
     },
 }

@@ -180,7 +180,12 @@ pub enum MariaDbUnboundedNumeric {
     #[default]
     Reject,
     /// Use an explicitly bounded MariaDB `DECIMAL`.
-    Decimal { precision: u8, scale: u8 },
+    Decimal {
+        /// Total number of decimal digits, including fractional digits.
+        precision: u8,
+        /// Number of digits to the right of the decimal point.
+        scale: u8,
+    },
 }
 
 /// MariaDB conversion of a timestamp with a time zone.

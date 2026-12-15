@@ -1,4 +1,15 @@
-//! A reusable desired schema and validation for individual database targets.
+//! Inspect declarations and check their representation on each target.
+//!
+//! [`Schema::parse`] takes the dialect of the input. [`Schema::validate_for`] takes
+//! the target adapters and the same [`MigrationOptions`] that you plan to apply.
+//! This lets one parse serve several deployments. Validation has no connection
+//! and cannot detect conflicts with live objects or data.
+//!
+//! The common model exposes [`Table`], [`Column`] and [`Constraint`] values.
+//! A native declaration can be usable by its own adapter even when
+//! [`Schema::tables`] cannot represent it in the common model. Query-only
+//! PostgreSQL declarations and catalog snapshots also support inspection, but
+//! cannot be used as migration input.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,7 +53,10 @@ pub enum Target<'a> {
     /// SQLite's `main` database.
     Sqlite,
     /// An existing MariaDB database name, used to resolve the logical namespace.
-    MariaDb { database: &'a str },
+    MariaDb {
+        /// Name of the target database used to resolve qualified table names.
+        database: &'a str,
+    },
 }
 
 /// Parsed desired schema that can be reused across migration targets.
@@ -151,6 +165,16 @@ impl Schema {
     ///
     /// Native declarations can be retained for their own engine even when
     /// an equivalent shared definition is unavailable.
+    ///
+    /// Choose [`Dialect::Postgres`] for PostgreSQL input even when the intended
+    /// target is SQLite or MariaDB. Parsing does not compare the declaration
+    /// with any database. Call [`Self::validate_for`] to check a target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::FeatureDisabled`] for a disabled source parser or a
+    /// schema error for invalid or unsupported declarations. Some portability
+    /// errors surface later when the shared model is requested.
     pub fn parse(sql: &str, dialect: Dialect) -> Result<Self, Error> {
         match dialect {
             Dialect::Postgres => Self::parse_postgres_with_external_types(sql, &[]),
@@ -386,6 +410,13 @@ impl Schema {
     }
 
     /// Tables in the shared model, with logical column types and defaults.
+    ///
+    /// Use [`QualifiedName`] as the lookup key. The map borrows this schema
+    /// and each table preserves the declaration order of its columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a native feature prevents conversion to the shared model.
     pub fn tables(&self) -> Result<&BTreeMap<QualifiedName, Table>, Error> {
         Ok(&self.logical()?.tables)
     }
@@ -399,6 +430,14 @@ impl Schema {
     ///
     /// Live catalog, existing rows, permissions, and session compatibility are
     /// checked separately when applying the migration.
+    ///
+    /// Targets are checked in slice order. The first failure stops validation.
+    /// Use the same storage and conversion options when applying the schema.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TargetValidation`] identifies the failing target and wraps
+    /// the underlying cause, including a disabled adapter.
     pub fn validate_for(
         &self,
         targets: &[Target<'_>],

@@ -1,4 +1,24 @@
-//! Declarative migrations and result inference for PostgreSQL.
+//! Plan and apply PostgreSQL migrations or analyze SQL offline.
+//!
+//! ## Live migrations
+//!
+//! With the `postgres` feature, `plan` previews declarative changes in a
+//! read-only transaction. Use `migrate` for a PostgreSQL declaration or
+//! `migrate_schema` to reuse a parsed [`crate::Schema`]. Pass an idle client.
+//! The adapter owns its transaction and coordinates cooperating migrations
+//! with an advisory lock. A preview is a snapshot. Use
+//! `migrate_schema_with_policy` to inspect the plan under the apply locks.
+//!
+//! The `postgres-exceptions` feature adds a versioned ledger for changes
+//! that need explicit SQL, such as a data backfill between schema phases.
+//!
+//! ## Offline analysis
+//!
+//! Enable `postgres-offline` to describe queries without a driver, or enable
+//! `query-analysis` alongside `postgres`. Pass DDL or a saved catalog to
+//! `describe_query` to inspect the output types, parameters and row bound.
+//! Choose `ParsedQuery` when the same SQL must be checked against several
+//! schemas. Only exporting a live snapshot requires `postgres-catalog`.
 
 pub(crate) mod advanced_indexes;
 pub(crate) mod checks;

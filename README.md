@@ -8,12 +8,45 @@ Apply a desired SQL schema to an existing database. Choose the target adapter an
 | SQLite | PostgreSQL, SQLite, MariaDB |
 | MariaDB | PostgreSQL, SQLite, MariaDB |
 
+## Choose an entry point
+
+| Goal | Start here | Feature |
+| --- | --- | --- |
+| Inspect a PostgreSQL declaration without a connection | [`Schema::parse`] and [`Schema::tables`] | Always available |
+| Check portability before connecting | [`Schema::validate_for`] and [`MigrationOptions`] | Each requested target |
+| Preview DDL and dependent drops | `postgres::plan_schema` | `postgres` |
+| Apply a parsed schema | `postgres::migrate_schema`, `sqlite::migrate_schema`, or `mariadb::migrate_schema` | Corresponding adapter |
+| Infer PostgreSQL parameters, result types, and row bounds | `postgres::describe_query` | `postgres-offline` or `postgres` with `query-analysis` |
+| Check SQLite projections | `sqlite::infer_columns` | `sqlite` with `query-analysis` |
+
+A declaration describes the desired end state. Start by checking how the parser
+resolved the table and its columns. This example runs without a database.
+
+```rust
+use schema_conform::{Dialect, Schema, schema::QualifiedName};
+
+let schema = Schema::parse(
+    "CREATE TABLE account (id bigint PRIMARY KEY, email text)",
+    Dialect::Postgres,
+)?;
+let account = QualifiedName { schema: "public".into(), name: "account".into() };
+let columns = &schema.tables()?[&account].columns;
+assert_eq!(columns[0].name, "id");
+assert!(!columns[0].nullable);
+assert!(columns[1].nullable);
+# Ok::<(), schema_conform::Error>(())
+```
+
+For a live migration, start with [`MigrationOptions::default`]. Inspect
+[`MigrationReport::skipped_drops`] before opting in to removing omitted columns
+or tables. Constraints and indexes can still be replaced with drops disabled.
+
 ### Cargo features
 
 The `postgres`, `sqlite`, and `mariadb` features are enabled by default. Turn off default features to build with only the adapters you use.
 
 ```toml
-schema_conform = { path = "../schema_conform", default-features = false, features = ["sqlite"] }
+schema_conform = { version = "0.1", default-features = false, features = ["sqlite"] }
 ```
 
 Each database feature enables its migration adapter and driver. PostgreSQL DDL parsing is available in every build as a common schema input. Native SQLite and MariaDB input require their corresponding features. Requesting a disabled adapter through `Schema` returns `FeatureDisabled`.
@@ -230,7 +263,11 @@ locks, including for a no-op. Return an error to roll the transaction back.
 Inspect `deferred_native_objects` before approving any native changes.
 Coordinate out-of-band DDL with the advisory lock.
 
-```rust,ignore
+```rust,no_run
+# #[cfg(feature = "postgres")]
+# fn apply(mut client: ::postgres::Client) -> Result<(), schema_conform::Error> {
+# let schema = schema_conform::Schema::parse("CREATE TABLE item (id bigint PRIMARY KEY)", schema_conform::Dialect::Postgres)?;
+# let options = schema_conform::MigrationOptions::default();
 use schema_conform::{Error, postgres::{self, PostgresMigrationOperationKind}};
 
 postgres::migrate_schema_with_policy(&mut client, &schema, &options, |plan| {
@@ -242,6 +279,8 @@ postgres::migrate_schema_with_policy(&mut client, &schema, &options, |plan| {
     }
     Ok(())
 })?;
+# Ok(())
+# }
 ```
 
 ### Versioned PostgreSQL exceptions
@@ -251,7 +290,17 @@ occasional versioned data fixes, renames, and other explicit steps. Routine
 schema changes come from the declarative diff. Use a stable application name
 in `ExceptionOptions::new` to select its ledger.
 
-```rust,ignore
+```rust,no_run
+# #[cfg(feature = "postgres-exceptions")]
+# fn apply(mut client: ::postgres::Client) -> Result<(), schema_conform::Error> {
+# use schema_conform::{Dialect, Schema, MigrationOptions};
+# let nullable_schema = Schema::parse(
+#     "CREATE TABLE item (id bigint PRIMARY KEY, label text NOT NULL, normalized_label text)", Dialect::Postgres,
+# )?;
+# let desired_schema = Schema::parse(
+#     "CREATE TABLE item (id bigint PRIMARY KEY, label text NOT NULL, normalized_label text NOT NULL)", Dialect::Postgres,
+# )?;
+# let migration_options = MigrationOptions::default();
 use schema_conform::postgres::{
     ExceptionAction, ExceptionOptions, ExceptionPhase, ExceptionScope,
     MigrationException, migrate_with_exceptions,
@@ -274,6 +323,8 @@ let backfill = MigrationException {
 migrate_with_exceptions(
     &mut client, &desired_schema, &migration_options, &options, &[backfill],
 )?;
+# Ok(())
+# }
 ```
 
 The intermediate schema in this example adds a nullable column. The
@@ -436,3 +487,13 @@ Run the exception ledger integration suite against a disposable PostgreSQL
 database with `cargo test --features postgres-exceptions --test postgres_exceptions -- --ignored`.
 
 `cargo test` runs unit tests and the in-memory SQLite integration suite. Run `cargo test --no-default-features --features postgres-offline` to test PostgreSQL query inference and catalog snapshot import without database drivers. Run `cargo test --features query-analysis` to include query inference with the default database adapters. To run the PostgreSQL migrations and query metadata comparisons, point `SCHEMA_CONFORM_TEST_DATABASE_URL` at a disposable PostgreSQL 15 or newer database and run `cargo test --features query-analysis --test postgres_migration --test query_inference -- --ignored`. To run the MariaDB integration suite, set `SCHEMA_CONFORM_TEST_MARIADB_URL` to a disposable MariaDB server with credentials that can create and drop test databases, then run `cargo test --test mariadb_migration -- --ignored`.
+
+## License
+
+The original code in `schema_conform` is licensed under
+[Zero-Clause BSD (0BSD)](https://opensource.org/license/0bsd). See `LICENSE`.
+
+The generated type and function catalogs contain data from PostgreSQL.
+The [PostgreSQL License](https://www.postgresql.org/about/licence/) applies
+to that data. When redistributing it, retain the complete notice in
+`src/query/postgres/catalog/COPYRIGHT`.

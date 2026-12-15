@@ -1,4 +1,32 @@
-//! Declarative migrations for MariaDB using a synchronous connection.
+//! Apply declarative changes to the selected MariaDB database.
+//!
+//! Use [`migrate`] for native MariaDB or PostgreSQL DDL. Use [`migrate_schema`]
+//! with [`MigrationOptions`] to reuse a [`Schema`] across adapters.
+//! The connection must be idle with autocommit enabled.
+//!
+//! ## Recovery after a failure
+//!
+//! MariaDB commits DDL statement by statement. A failure can leave an
+//! already-applied prefix. [`Error::MariaDbPartialMigration`] reports how many
+//! statements the server acknowledged and preserves the cause. Inspect the
+//! live schema before retrying, especially after losing the connection.
+//!
+//! ```no_run
+//! use schema_conform::{Error, mariadb::{migrate, SourceDialect}};
+//!
+//! # fn apply(db: &mut mysql::Conn) -> Result<(), Error> {
+//! let ddl = "CREATE TABLE account (id BIGINT PRIMARY KEY)";
+//! match migrate(db, ddl, SourceDialect::MariaDb, false) {
+//!     Ok(report) => println!("Applied {} statements", report.applied_statements),
+//!     Err(error @ Error::MariaDbPartialMigration { .. }) => {
+//!         eprintln!("Inspect the partially migrated database");
+//!         return Err(error);
+//!     }
+//!     Err(error) => return Err(error),
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::{BTreeSet, btree_map::Entry};
 
@@ -76,6 +104,13 @@ pub fn migrate(
 }
 
 /// Parse and apply a schema written in any supported source dialect.
+///
+/// The source dialect selects the parser. To apply one declaration to several
+/// targets, use [`Schema::parse`] once and call [`migrate_schema`] for each.
+///
+/// # Errors
+///
+/// Returns an error for unsupported definitions, unsuitable session settings, or driver errors. Inspect [`Error::MariaDbPartialMigration`] for acknowledged changes.
 pub fn migrate_with_options(
     connection: &mut Conn,
     schema_sql: &str,
@@ -90,6 +125,13 @@ pub fn migrate_with_options(
 }
 
 /// Apply a previously parsed schema to the selected MariaDB database.
+///
+/// Use the options supplied to [`Schema::validate_for`]. The adapter checks the
+/// live catalog and applies the required operations on the supplied connection.
+///
+/// # Errors
+///
+/// Returns an error for unsupported definitions, unsuitable session settings, or driver errors. Inspect [`Error::MariaDbPartialMigration`] for acknowledged changes.
 pub fn migrate_schema(
     connection: &mut Conn,
     schema: &Schema,

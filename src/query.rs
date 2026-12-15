@@ -83,9 +83,13 @@ pub struct DescribedColumn {
 /// A position in the original SQL, using one-based lines and columns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QuerySpan {
+    /// Line containing the first token of the expression.
     pub start_line: u64,
+    /// Column where the first token starts.
     pub start_column: u64,
+    /// Line on which the source span ends.
     pub end_line: u64,
+    /// Exclusive end column on `end_line`.
     pub end_column: u64,
 }
 
@@ -106,9 +110,13 @@ pub struct QueryTypeOptions {
 /// A function signature supplied by the caller for PostgreSQL analysis.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryFunctionSignature {
+    /// Namespace used for qualified calls and search path lookup.
     pub schema: String,
+    /// Unqualified function name as stored in the PostgreSQL catalog.
     pub name: String,
+    /// Declared input types in call order. Register each overload separately.
     pub args: Vec<ColumnType>,
+    /// Scalar type returned by this overload.
     pub output: ColumnType,
 }
 
@@ -116,35 +124,79 @@ pub struct QueryFunctionSignature {
 #[derive(Debug, thiserror::Error)]
 pub enum QueryTypeError {
     #[error("{0}")]
+    /// The SQL parser rejected the statement.
     Parse(#[from] ParserError),
     #[error("expected exactly one SQL statement, got {count}")]
-    StatementCount { count: usize },
+    /// Analysis accepts exactly one SQL statement.
+    StatementCount {
+        /// Number of statements found after parsing.
+        count: usize,
+    },
     #[error("cannot read the query schema: {0}")]
+    /// The supplied schema could not provide the metadata required by the analyzer.
     Schema(#[from] Error),
     #[error("unknown table or relation {name}")]
-    UnknownTable { name: String },
+    /// A referenced relation could not be resolved in the current scope.
+    UnknownTable {
+        /// Relation name used in the lookup.
+        name: String,
+    },
     #[error("unknown column {name}")]
-    UnknownColumn { name: String },
+    /// A column reference did not match an available input.
+    UnknownColumn {
+        /// Column reference that could not be resolved.
+        name: String,
+    },
     #[error("ambiguous column {name}")]
-    AmbiguousColumn { name: String },
+    /// Several visible inputs match the reference. Qualify it with a table alias.
+    AmbiguousColumn {
+        /// Ambiguous column reference.
+        name: String,
+    },
     #[error("unknown function signature {name}")]
-    UnknownFunction { name: String },
+    /// No visible function signature matched the call.
+    UnknownFunction {
+        /// Function whose lookup failed.
+        name: String,
+    },
     #[error("ambiguous function signature {name}")]
-    AmbiguousFunction { name: String },
+    /// Several overloads match. An explicit argument cast may disambiguate the call.
+    AmbiguousFunction {
+        /// Function with multiple viable signatures.
+        name: String,
+    },
     #[error("result column {position} needs an explicit alias")]
+    /// A computed projection needs an explicit SQL alias to name its output.
     MissingColumnAlias {
         /// One-based projection position after wildcard expansion.
         position: usize,
+        /// Location of the expression when the parser supplied source coordinates.
         span: Option<QuerySpan>,
     },
     #[error("cannot infer a single type for result column {name}")]
-    IndeterminateColumnType { name: String },
+    /// The result has no single inferred type. Give the expression an explicit cast.
+    IndeterminateColumnType {
+        /// Output column whose type is indeterminate.
+        name: String,
+    },
     #[error("cannot infer the type of parameter {name}")]
-    UnresolvedParameter { name: String },
+    /// The surrounding expressions did not determine a placeholder type.
+    UnresolvedParameter {
+        /// Placeholder spelling accepted by [`QueryTypeOptions::parameter_types`].
+        name: String,
+    },
     #[error("query type mismatch: {message}")]
-    TypeMismatch { message: String },
+    /// An expression violates a type or argument constraint.
+    TypeMismatch {
+        /// Description of the incompatible expressions or argument types.
+        message: String,
+    },
     #[error("unsupported query construct: {feature}")]
-    Unsupported { feature: String },
+    /// The analyzer cannot model this SQL construct.
+    Unsupported {
+        /// Construct or operation that prevented analysis.
+        feature: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
