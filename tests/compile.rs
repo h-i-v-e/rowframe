@@ -31,7 +31,6 @@ serde_json = {{ version = "1", optional = true }}
 json-output = ["rf/serde", "dep:serde_json"]
 probe-json = ["dep:serde_json"]
 chrono-codec = ["rf/chrono"]
-sqlite-fixtures = ["rf/sqlite-test"]
 "#,
             env!("CARGO_MANIFEST_DIR"),
         ),
@@ -71,7 +70,9 @@ sqlite-fixtures = ["rf/sqlite-test"]
     check_codec_feature(root, &schema, &consumer);
     check_catalog_snapshot(root, &consumer);
     fs::write(&schema, SCHEMA).unwrap();
-    check_sqlite_feature(root, &consumer);
+    check_batch_lifetime(root, &consumer);
+    check_equivalent_schema_files_are_tracked(root, &consumer);
+    check_external_types_are_isolated(root, &consumer);
     check_concatenated_query_files(root, &consumer);
     check_fragment_diagnostics(root, &consumer);
     fs::write(&consumer, CONSUMER).unwrap();
@@ -146,6 +147,40 @@ sqlite-fixtures = ["rf/sqlite-test"]
             && diagnostic.contains("mismatched types")
             && diagnostic.contains("TypedResponse"),
         "expected the lookup to lose its optional result after removing the key: {diagnostic}"
+    );
+}
+
+fn check_batch_lifetime(root: &Path, consumer: &Path) {
+    let source = r#"
+#[rf::query_row(queries(scan -> batches = "SELECT email FROM account"))]
+pub struct Account;
+
+pub async fn read(db: &mut impl rf::QueryExecutor) -> Result<(), rf::Error> {
+    let mut reader = Account::scan(db, std::num::NonZeroU32::MIN).await?;
+    let batch = reader.next_batch().await?.unwrap();
+    let email: &str = batch.rows().next().unwrap()?.email;
+    assert!(!email.is_empty());
+    reader.close().await
+}
+"#;
+    fs::write(consumer, source).unwrap();
+    let valid = check(root, &[]);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    let overwrite = source.replace(
+        "assert!(",
+        "let _next = reader.next_batch().await?; assert!(",
+    );
+    fs::write(consumer, overwrite).unwrap();
+    let invalid = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        !invalid.status.success() && diagnostic.contains("E0499"),
+        "expected an error fetching the next batch while a field is borrowed: {diagnostic}"
     );
 }
 
@@ -252,46 +287,85 @@ struct Cycle;
     }
 }
 
-fn check_sqlite_feature(root: &Path, consumer: &Path) {
+fn check_equivalent_schema_files_are_tracked(root: &Path, consumer: &Path) {
+    let alternate_schema = root.join("db/alternate.sql");
+    fs::write(&alternate_schema, SCHEMA).unwrap();
     fs::write(
         consumer,
         r#"
+#[rf::query_row(queries(all = "SELECT email FROM account"))]
+pub struct Conventional;
+
 #[rf::query_row(
-    queries(by_id(id: i64) = "SELECT id FROM account WHERE id = $1"),
-    sqlite_queries(by_id = file("db/sqlite_by_id.sql")),
+    schema = "db/alternate.sql",
+    queries(all = "SELECT email FROM account"),
 )]
-pub struct AccountId;
+pub struct Alternate;
+
+pub fn alternate_email(row: Alternate<'_>) -> &str {
+    row.email
+}
 "#,
     )
     .unwrap();
 
-    let production = check(root, &[]);
+    let equivalent = check(root, &[]);
     assert!(
-        production.status.success(),
+        equivalent.status.success(),
         "{}",
-        String::from_utf8_lossy(&production.stderr)
-    );
-
-    let sqlite = check(root, &["--features", "sqlite-fixtures"]);
-    let diagnostic = String::from_utf8_lossy(&sqlite.stderr);
-    assert!(
-        !sqlite.status.success()
-            && diagnostic.contains("could not read SQL file")
-            && diagnostic.contains("sqlite_by_id.sql"),
-        "expected the SQLite feature to load the override: {diagnostic}"
+        String::from_utf8_lossy(&equivalent.stderr)
     );
 
     fs::write(
-        root.join("db/sqlite_by_id.sql"),
-        "SELECT id FROM account WHERE id = ?1",
+        &alternate_schema,
+        SCHEMA.replace("email TEXT NOT NULL", "email TEXT"),
     )
     .unwrap();
-    let sqlite = check(root, &["--features", "sqlite-fixtures"]);
+    let alternate = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&alternate.stderr);
     assert!(
-        sqlite.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sqlite.stderr)
+        !alternate.status.success()
+            && diagnostic.contains("mismatched types")
+            && diagnostic.contains("Option<&str>"),
+        "expected the alternate schema edit to change the projected field type: {diagnostic}"
     );
+    fs::remove_file(alternate_schema).unwrap();
+}
+
+fn check_external_types_are_isolated(root: &Path, consumer: &Path) {
+    let schema = root.join("db/external.sql");
+    fs::write(
+        &schema,
+        "CREATE TABLE sample (id BIGINT NOT NULL, custom public.external_id);",
+    )
+    .unwrap();
+    fs::write(
+        consumer,
+        r#"
+#[rf::query_row(
+    schema = "db/external.sql",
+    types("public.external_id" => i64),
+    queries(all = "SELECT id FROM sample"),
+)]
+pub struct WithMapping;
+
+#[rf::query_row(
+    schema = "db/external.sql",
+    queries(all = "SELECT id FROM sample"),
+)]
+pub struct WithoutMapping;
+"#,
+    )
+    .unwrap();
+
+    let checked = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&checked.stderr);
+    let unmapped = diagnostic.matches("type public.external_id on column custom");
+    assert!(
+        !checked.status.success() && unmapped.count() == 1,
+        "expected only the declaration without an external type mapping to fail: {diagnostic}"
+    );
+    fs::remove_file(schema).unwrap();
 }
 
 fn check_catalog_snapshot(root: &Path, consumer: &Path) {
@@ -375,8 +449,31 @@ pub async fn query(db: &mut impl rf::QueryExecutor) -> Result<Option<Item>, rf::
         "expected the edited conventional catalog key to change the return type: {diagnostic}"
     );
 
-    fs::write(&schema_path, without_key).unwrap();
     fs::write(&catalog_path, catalog).unwrap();
+    let build_script = root.join("build.rs");
+    fs::write(
+        &build_script,
+        r#"fn main() { println!("cargo::rerun-if-changed=db"); }"#,
+    )
+    .unwrap();
+    let watched_catalog = check(root, &[]);
+    assert!(
+        watched_catalog.status.success(),
+        "{}",
+        String::from_utf8_lossy(&watched_catalog.stderr)
+    );
+
+    fs::write(&schema_path, without_key).unwrap();
+    let added_schema = check(root, &[]);
+    let diagnostic = String::from_utf8_lossy(&added_schema.stderr);
+    assert!(
+        !added_schema.status.success()
+            && diagnostic.contains("mismatched types")
+            && diagnostic.contains("TypedResponse"),
+        "expected the new conventional schema to replace the watched catalog: {diagnostic}"
+    );
+    fs::remove_file(build_script).unwrap();
+
     fs::write(consumer, source).unwrap();
     let explicit = check(root, &[]);
     assert!(

@@ -15,10 +15,6 @@ use rowframe_query::{Error, QueryExecutor, query_row};
         emails(id: i64) -> many = "SELECT email FROM account WHERE id = $1",
         email(id: i64) -> one = "SELECT email FROM account WHERE id = $1",
         display_name(id: i64) = "SELECT display_name FROM account WHERE id = $1",
-        drifted = "SELECT id FROM account LIMIT 1",
-    ),
-    sqlite_queries(
-        drifted = "SELECT id, email FROM account LIMIT 1",
     ),
 )]
 pub struct AccountScalars;
@@ -30,6 +26,13 @@ pub struct AccountScalars;
     queries(display_name(id: i64) = "SELECT display_name FROM account WHERE id = $1"),
 )]
 pub struct OwnedScalars;
+
+#[query_row(
+    scalar,
+    schema = "tests/fixtures/scalar_width_schema.sql",
+    queries(first = "SELECT * FROM scalar_width LIMIT 1")
+)]
+struct ScalarWidth;
 
 const SCHEMA: &str = include_str!("fixtures/schema.sql");
 const ACCOUNTS: &str = "INSERT INTO account VALUES
@@ -60,27 +63,21 @@ fn postgres_scalar_queries() {
             connection.query(&schema, &[]).await.unwrap();
             connection.query(ACCOUNTS, &[]).await.unwrap();
             check_scalars(&mut connection, storage).await;
-        });
-}
 
-#[cfg(feature = "sqlite-test")]
-#[test]
-fn sqlite_scalar_queries_and_projection_width() {
-    use rowframe::{Connection, sqlite::SqliteConnection};
-
-    let mut buffer = Vec::with_capacity(4096);
-    let storage = address_range(&buffer);
-    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    connection.query(SCHEMA, &[]).unwrap();
-    connection.query(ACCOUNTS, &[]).unwrap();
-
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(async {
-            check_scalars(&mut connection, storage).await;
+            // The live table has an extra column compared with the checked schema.
+            connection
+                .query(
+                    "CREATE TEMP TABLE scalar_width (id BIGINT NOT NULL, extra TEXT)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            connection
+                .query("INSERT INTO scalar_width VALUES (1, 'unexpected')", &[])
+                .await
+                .unwrap();
             assert!(matches!(
-                AccountScalars::drifted(&mut connection).await,
+                ScalarWidth::first(&mut connection).await,
                 Err(Error::ColumnCount {
                     expected: 1,
                     actual: 2

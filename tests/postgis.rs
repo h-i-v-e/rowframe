@@ -192,6 +192,7 @@ fn postgres_decodes_server_ewkb_in_both_byte_orders() {
     schema = "tests/fixtures/postgis_schema.sql",
     queries(
         all = "SELECT geom, envelope2, envelope3, dump FROM public.spatial_aux_sample ORDER BY id",
+        scan -> batches = "SELECT geom, envelope2, envelope3, dump FROM public.spatial_aux_sample ORDER BY id",
     )
 )]
 struct SpatialAuxSample;
@@ -248,6 +249,17 @@ fn postgres_generated_mixed_spatial_formats_are_cached() {
         }
 
         let envelope = Box2d::new(1.0, 2.0, 5.0, 6.0);
+        {
+            let mut reader = SpatialAuxSample::scan(&mut db, std::num::NonZeroU32::MIN)
+                .await
+                .unwrap();
+            let batch = reader.next_batch().await.unwrap().unwrap();
+            let row = batch.rows().next().unwrap().unwrap();
+            assert_in_buffer(&storage, row.geom.as_ewkb().unwrap());
+            assert_eq!(row.envelope2, envelope);
+            assert!(row.dump.path.iter().eq([2, 1]));
+            assert!(reader.next_batch().await.unwrap().is_none());
+        }
         for expected in [Some(&envelope), None] {
             let result = BoxBindings::echo(&mut db, expected).await.unwrap().unwrap();
             assert_eq!(result.envelope.as_ref(), expected);

@@ -1,7 +1,7 @@
 # rowframe-query
 
-Generate Rust row types and async PostgreSQL methods from SQL and a
-`schema_conform` schema. Queries proven to return at most one row have an
+Generate Rust row types and async PostgreSQL methods from SQL checked against
+a `schema_conform` schema. Queries proven to return at most one row have an
 optional result. Many-row queries return a `rowframe::TypedResponse` and decode
 rows as you iterate. By default, text and byte fields borrow the response.
 
@@ -55,7 +55,7 @@ pub struct Account;
 The parts are joined verbatim. Include any spaces or newlines your SQL needs.
 Nested `concat!` calls work too. Each file is tracked relative to the declaring
 crate's manifest directory. The PostgreSQL schema checks and result inference
-use the assembled SQL. `sqlite_queries(...)` accepts the same composition syntax.
+use the assembled SQL.
 
 Declare shared SQL constants in `fragments(...)` and use their names in
 several queries:
@@ -71,9 +71,9 @@ several queries:
 pub struct Account;
 ```
 
-Fragment names are scoped to the `query_row` declaration. They can also be
-used in `sqlite_queries(...)` or as the entire query. A fragment can be a
-literal, a `file(...)`, or a `concat!` expression using other fragments.
+Fragment names are scoped to the `query_row` declaration and can supply the
+entire query. A fragment can be a literal, a `file(...)`, or a `concat!`
+expression using other fragments.
 
 Declare Rust parameters in PostgreSQL placeholder order. Repeated uses of a
 placeholder bind the same argument. Query output names become fields. Give
@@ -95,7 +95,19 @@ When `db/schema.sql` is absent, the macro reads `db/query-catalog.json` if
 present. A catalog snapshot is useful for metadata supplied by an installed
 database, such as view columns. It can be exported using
 `schema_conform::postgres::export_query_catalog` from Rust. Compilation reads
-the exported file offline.
+the exported file offline. The macro depends on the `postgres-offline` feature
+of `schema_conform`, so compiling queries does not pull in a database driver.
+The compiler shares up to eight parsed schemas across declarations. Each
+declaration tracks its own file, even when two files have identical contents.
+
+If you start with the default catalog and later add `db/schema.sql`, stable
+Cargo may reuse the previous build because the new file was absent when the
+macro ran. To detect that switch automatically, add this line to `main` in
+your application's `build.rs` to watch the directory.
+
+```rust
+println!("cargo::rerun-if-changed=db");
+```
 
 Use `schema = "migrations/schema.sql"` or `catalog = "snapshots/postgres.json"`
 to select an explicit input. Paths are relative to the declaring crate's
@@ -107,26 +119,6 @@ to choose a different codec, such as an application type implementing
 This example generates `Account<'row>` with `id: i64` and
 `email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
 also works on manually declared structs decoded by field order.
-
-With `sqlite-async`, use `#[derive(rowframe_query::FromNamedRow)]` for SQLite
-queries whose result columns are chosen at runtime. The derive matches fields
-to column names in any order and permits extra columns. A manual projection can
-borrow text and bytes from the `SqliteRow`.
-
-```ignore
-#[derive(rowframe_query::FromNamedRow)]
-struct AccountName<'row> {
-    id: i64,
-    #[rowframe(rename = "display_name")]
-    name: &'row str,
-}
-```
-
-Use `#[rowframe(flatten)]` to decode a nested struct from the same row and
-`#[rowframe(skip)]` to initialize a field with `Default`.
-Enable `json` and `serde` to deserialize a SQLite `TEXT` column with
-`#[rowframe(json)]`. An `Option<T>` field decodes JSON `null` as `None`.
-The attribute requires a non-NULL SQLite value.
 
 ## Commands and transactions
 
@@ -237,17 +229,14 @@ and `from_sql_label` to convert values outside a query. Add Serde derives
 and any JSON renaming attributes on the enum where needed.
 
 The macro checks the SQL type against the schema, and Rust checks that the
-argument field uses the mapped codec. The executor resolves a custom PostgreSQL
-type by schema and name and caches its scalar and array OIDs on the physical
-connection. Lookups in an open transaction use its current catalog because
+argument field uses the mapped codec. Built-in types use their known wire
+types directly. Each query resolves a custom type once by schema and name,
+even if it binds both the scalar and its array. The physical connection caches
+both OIDs. Lookups in an open transaction use its current catalog because
 transaction-local types can disappear on rollback.
 For custom arrays, map the element type, such as `types("public.role_type" => Role)`.
 A nullable PostGIS geography column projects as `Option<GeographyRef<'row>>`.
 Use `GeographyRef::point()` to read a point's X and Y coordinates.
-Queries that bind PostgreSQL-specific codecs use a PostgreSQL executor.
-An explicit SQLite override can use a codec whose Rust type also implements
-`rowframe::sqlite::ToSql`, such as `Uuid` with the `uuid` feature. SQLite binds
-UUIDs as 16-byte blobs.
 Custom decoders used with the manual `FromRow` derive implement `FromSql`.
 
 ## Named parameters from a struct
@@ -283,9 +272,8 @@ when it is `None`. Values are bound separately from the statement, and any
 fields borrowed by the output come from the result buffer.
 
 Named parameters also work in `file("...")` queries. Each query uses
-either named fields or positional arguments. An SQLite override reuses the
-same named fields and can reference them in a different order. In a
-PostgreSQL array subscript, parenthesize a named expression as in
+either named fields or positional arguments. In a PostgreSQL array
+subscript, parenthesize a named expression as in
 `items[(:index)]` to distinguish it from a slice separator.
 
 ## Optional rows
@@ -333,7 +321,7 @@ let account: Option<OwnedAccount> = OwnedAccount::by_id(&mut conn, 42).await?;
 ```
 
 Zero rows return `None`. If execution yields a second row, the optional
-method returns `rowframe::Error::TooManyRows`, including for SQLite overrides.
+method returns `rowframe::Error::TooManyRows`.
 
 ## Scalar queries
 
@@ -432,13 +420,53 @@ Selectors refer to the generated Rust fields, including raw identifiers such
 as `r#type`. The macro rejects unknown or repeated selectors and duplicate
 serialized keys at compile time. These options configure serialization only.
 
+## Reading in batches
+
+Use `-> batches` on a row or scalar query to fetch a bounded number of rows
+at a time. Pass the batch size as the last argument. PostgreSQL accepts sizes
+from 1 through `i32::MAX`.
+
+```ignore
+use std::num::NonZeroU32;
+
+#[rowframe_query::query_row(queries(
+    scan(first: i64) -> batches =
+        "SELECT id, email FROM account WHERE id >= $1 ORDER BY id",
+))]
+pub struct Account;
+
+let mut reader = Account::scan(&mut conn, 42, NonZeroU32::new(128).unwrap()).await?;
+while let Some(batch) = reader.next_batch().await? {
+    for row in batch.rows() {
+        println!("{:?}", row?.email);
+    }
+}
+```
+
+The method fetches the first batch. Each subsequent fetch reuses the receive
+buffer, so finish with borrowed fields before requesting the next batch.
+The reader holds the connection, including a pooled connection, until it is
+released. Read through `None` or call `reader.close().await?` before stopping
+early. Dropping a suspended reader closes the connection. Batch size limits
+row count, and the buffer can grow to fit the largest batch in bytes.
+
+```compile_fail
+#[rowframe_query::query_row(
+    schema = "tests/fixtures/schema.sql",
+    queries(invalid -> batches = "DELETE FROM account"),
+)]
+struct InvalidBatch;
+```
+
 ## Connections
 
 - `rowframe::postgres::AsyncPostgresConnection` returns a response borrowing
   the connection's receive buffer.
-- `rowframe::postgres::PooledPostgresConnection` transfers its buffer lease to
-  the response. The connection can run another query or return to Deadpool
-  while the response is live. Pass a Deadpool checkout as `&mut *checkout`.
+- `rowframe::postgres::PooledPostgresConnection` decodes owned single rows
+  and owned single scalars in place. It transfers the buffer lease for a
+  buffered iterator or borrowed single row, so the connection can run another
+  query or return to Deadpool while the response is live. Pass a Deadpool
+  checkout as `&mut *checkout`.
 - The `postgres-async-tls` and `postgres-deadpool` features enable the
   corresponding transports and pool integration in `rowframe`.
 
@@ -446,48 +474,26 @@ The default `postgres-buffer-pool` feature enables recycling of detached
 receive buffers in `rowframe`. Disable default features to free detached
 buffers when their responses drop. Generated queries and Deadpool still work
 in that configuration. If your application also depends on `rowframe`
-directly, disable its default features as well and select the backends you
-need. Cargo combines features enabled by dependencies on the same crate.
+directly, disable its default features there as well. Cargo combines features
+enabled by dependencies on the same crate.
 
-Generated PostgreSQL queries reuse prepared statements on their physical
-connection. The caches are bounded and `DISCARD ALL` clears the session's
-cached statements and types. Retire pooled connections after committing a
+Buffered queries and commands reuse prepared statements on their physical
+connection. Batch readers use an unnamed portal. The caches are bounded and
+`DISCARD ALL` clears the session's cached statements and types. Retire pooled
+connections after committing a
 migration on another session that replaces custom types or changes a query's
 result shape. Keep generated relation and type names schema-qualified when
 the application changes its search path.
 
-## SQLite execution
+### Custom executors
 
-Enable `sqlite-async` to call the generated methods with
-`rowframe::sqlite::AsyncSqliteConnection` or an `AsyncSqliteTransaction`.
-The worker executes the query and returns an owned response. The generated
-projection borrows its text and byte fields from that response.
-
-For synchronous tests, enable `sqlite` (also enabled by `sqlite-test`) and pass an in-memory
-`rowframe::sqlite::SqliteConnection` to the same generated methods. Run it on a
-current-thread test runtime. The SQLite adapter executes the synchronous query
-inline, then the normal positional decoder reads the results.
-
-With SQLite support disabled, the macro skips `sqlite_queries(...)`
-and its SQL files. Use `sqlite_queries` to provide dialect-specific SQL.
-Override projections must match the analyzed column order and use compatible
-SQLite storage classes.
-
-```ignore
-#[rowframe_query::query_row(
-    queries(by_id(id: i64) = file("db/queries/account_by_id.sql")),
-    sqlite_queries(by_id = "SELECT id, email FROM account WHERE id = ?1"),
-)]
-pub struct Account;
-```
-
-An override can also use `file("...")`. Use SQLite `?N` placeholders in
-positional overrides or keep the PostgreSQL `$N` placeholders. The macro
-rewrites `$N` to `?N` in shared SQL and positional overrides.
-For named parameters, the macro generates SQLite `?N` placeholders for shared
-SQL and overrides. SQLite's native integer and real encodings use
-eight bytes. Choose fixture expressions and projections compatible with the
-shared row decoder when testing PostgreSQL booleans or single-precision reals.
+Implementations of `QueryExecutor` must now provide a borrowed `Buffer<'conn>`
+and a retained `Response<'conn>`. Implement `query_buffer` to return the
+former and `retain` to transfer it into the latter. Direct connections can
+use the same type for both. The executor also provides `Stream`, `start_batches`,
+`type_oids` and `execute_command`. Generated queries pass native PostgreSQL
+`ToSql` parameters to these methods. Applications using the supplied
+connections or transactions already have these implementations.
 
 ## Local dependencies
 
@@ -504,9 +510,9 @@ rowframe-query = { path = "/Volumes/2TB/rowframe-query" }
 ## Tests
 
 Run the workspace tests with `cargo test --workspace --all-features`. To run the
-live PostgreSQL integration test, set `ROWFRAME_QUERY_TEST_PG_ADDR` to the
+live PostgreSQL integration tests, set `ROWFRAME_QUERY_TEST_PG_ADDR` to the
 address of a disposable PostgreSQL server with a `rowframe_query` database
-and user. The test reads `ROWFRAME_QUERY_TEST_PG_PASSWORD` when it is set.
+and user. The tests read `ROWFRAME_QUERY_TEST_PG_PASSWORD` when it is set.
 
 ```sh
 cargo test --test queries postgres_generated_queries -- --ignored

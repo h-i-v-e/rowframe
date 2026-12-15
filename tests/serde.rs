@@ -19,12 +19,6 @@ use tokio::runtime::{Builder, Runtime};
         by_id(id: i64) = "SELECT id AS \"ItemID\", label, note AS \"type\", payload
             FROM serde_item WHERE id = $1",
     ),
-    sqlite_queries(
-        through_id = "SELECT id AS \"ItemID\", label, note AS \"type\", payload
-            FROM serde_item WHERE id <= ?1 ORDER BY id",
-        by_id = "SELECT id AS \"ItemID\", label, note AS \"type\", payload
-            FROM serde_item WHERE id = ?1",
-    ),
 )]
 #[allow(non_snake_case)]
 struct BorrowedItem;
@@ -35,10 +29,6 @@ struct BorrowedItem;
     queries(
         by_id(id: i64) = "SELECT id AS \"ItemID\", label, note AS \"type\", payload
             FROM serde_item WHERE id = $1",
-    ),
-    sqlite_queries(
-        by_id = "SELECT id AS \"ItemID\", label, note AS \"type\", payload
-            FROM serde_item WHERE id = ?1",
     ),
 )]
 #[allow(non_snake_case)]
@@ -65,13 +55,6 @@ impl<'row> rowframe::FromSql<'row> for HiddenText<'row> {
         by_id(id: i64) = "SELECT id AS item_id, label, note AS display_name,
             note AS _type, payload, payload AS selected_payload, label AS private FROM serde_item WHERE id = $1",
     ),
-    sqlite_queries(
-        through_id = "SELECT id AS item_id, label, note AS display_name,
-            note AS _type, payload, payload AS selected_payload, label AS private
-            FROM serde_item WHERE id <= ?1 ORDER BY id",
-        by_id = "SELECT id AS item_id, label, note AS display_name,
-            note AS _type, payload, payload AS selected_payload, label AS private FROM serde_item WHERE id = ?1",
-    ),
 )]
 struct SelectiveItem;
 
@@ -83,10 +66,6 @@ struct SelectiveItem;
     queries(
         by_id(id: i64) = "SELECT id AS \"ItemID\", label AS item_label, note AS _type, payload
             FROM serde_item WHERE id = $1",
-    ),
-    sqlite_queries(
-        by_id = "SELECT id AS \"ItemID\", label AS item_label, note AS _type, payload
-            FROM serde_item WHERE id = ?1",
     ),
 )]
 #[allow(non_snake_case)]
@@ -107,7 +86,6 @@ struct DisplayName;
     schema = "tests/fixtures/serde_schema.sql",
     required(display_name),
     queries(by_id(id: i64) = "SELECT note AS display_name FROM serde_item WHERE id = $1"),
-    sqlite_queries(by_id = "SELECT note AS display_name FROM serde_item WHERE id = ?1"),
 )]
 struct RequiredDisplayName;
 
@@ -147,27 +125,12 @@ fn postgres_serializes_borrowed_generated_rows_and_detached_pooled_results() {
     });
 }
 
-#[cfg(feature = "sqlite-test")]
-#[test]
-fn sqlite_serializes_borrowed_generated_rows() {
-    use rowframe::sqlite::SqliteConnection;
-
-    let (mut buffer, storage) = receive_buffer();
-    let mut db = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    runtime().block_on(async {
-        populate(&mut db).await;
-        check_serialization(&mut db, storage).await;
-    });
-}
-
 async fn populate(db: &mut impl QueryExecutor) {
     // A deployed table can drift from the checked schema. The nullable label lets
     // the test insert a row that passes cardinality checks and fails to decode.
     let _ = db
         .execute(
             "CREATE TEMP TABLE serde_item (id BIGINT PRIMARY KEY, label TEXT, note TEXT, payload BYTEA)",
-            #[cfg(feature = "sqlite")]
-            None,
             [],
         )
         .await
@@ -175,8 +138,6 @@ async fn populate(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "INSERT INTO serde_item VALUES (1, 'Ada', NULL, $1), (2, 'Grace', 'Rear deck', NULL)",
-            #[cfg(feature = "sqlite")]
-            Some("INSERT INTO serde_item VALUES (1, 'Ada', NULL, ?1), (2, 'Grace', 'Rear deck', NULL)"),
             [&[0_u8, 255]],
         )
         .await
@@ -209,12 +170,7 @@ async fn check_serialization(db: &mut impl QueryExecutor, storage: Range<usize>)
     check_configured_serialization(db, &storage).await;
 
     let _ = db
-        .execute(
-            "INSERT INTO serde_item (id) VALUES (3)",
-            #[cfg(feature = "sqlite")]
-            None,
-            [],
-        )
+        .execute("INSERT INTO serde_item (id) VALUES (3)", [])
         .await
         .unwrap();
     assert_null_decode_error(BorrowedItem::through_id(db, 3).await.unwrap());

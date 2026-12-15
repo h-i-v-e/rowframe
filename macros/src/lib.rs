@@ -10,7 +10,6 @@ use syn::{DeriveInput, ItemStruct, parse_macro_input};
 
 mod derive;
 mod derive_enum;
-mod derive_named;
 mod input;
 mod named;
 mod query;
@@ -20,6 +19,8 @@ mod rename;
 ///
 /// Methods inferred to return at most one row return an optional record or a
 /// borrowing row handle. Use `owned` to generate `String` and `Vec<u8>` fields.
+/// Use `-> batches` on a row or scalar query for a typed batch reader. The
+/// generated method accepts a final `NonZeroU32` argument for the batch size.
 /// Register a custom PostgreSQL codec with `types("app.state" => State)`. The
 /// mapping applies to projected fields and to named and positional bindings.
 /// Use `State<'row>` for a mapped type that borrows from the result.
@@ -62,21 +63,6 @@ pub fn pg_enum(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as DeriveInput);
     runtime(item.ident.span())
         .and_then(|runtime| derive_enum::expand(&item, &runtime))
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Decode a struct from SQLite result columns selected by name.
-///
-/// Use `#[rowframe(rename = "column")]` for an alias, `#[rowframe(flatten)]`
-/// to decode a nested struct from the same row, and `#[rowframe(skip)]` to use
-/// the field's default value. With `json` and `serde`, use `#[rowframe(json)]`
-/// to deserialize a JSON text column into the field.
-#[proc_macro_derive(FromNamedRow, attributes(rowframe))]
-pub fn from_named_row(item: TokenStream) -> TokenStream {
-    let item = parse_macro_input!(item as DeriveInput);
-    runtime(item.ident.span())
-        .and_then(|runtime| derive_named::expand(&item, &runtime))
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

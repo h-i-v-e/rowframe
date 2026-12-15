@@ -19,9 +19,6 @@ use tokio::{net::TcpStream, runtime, time::timeout};
             "INSERT INTO transaction_account VALUES ($1, $3), ($2, $3)",
         delete_through(last: i64) = "DELETE FROM transaction_account WHERE id <= $1",
     ),
-    sqlite_queries(
-        delete_through = "DELETE FROM transaction_account WHERE id <= ?1",
-    ),
 )]
 struct AccountCommands;
 
@@ -32,10 +29,6 @@ struct AccountCommands;
             "UPDATE transaction_account SET label = $2 WHERE id <= $1",
         all = "SELECT id, label FROM transaction_account ORDER BY id",
         by_id(id: i64) = "SELECT id, label FROM transaction_account WHERE id = $1",
-    ),
-    sqlite_queries(
-        update_through = "UPDATE transaction_account SET label = ?2 WHERE id <= ?1",
-        by_id = "SELECT id, label FROM transaction_account WHERE id = ?1",
     ),
 )]
 #[derive(Debug, PartialEq, Eq)]
@@ -228,57 +221,6 @@ fn postgres_counts_rows_without_decoding_malformed_values() {
     });
 }
 
-#[cfg(feature = "sqlite-test")]
-#[test]
-fn sqlite_generated_commands_report_affected_rows() {
-    test_runtime().block_on(async {
-        let mut buffer = Vec::new();
-        let mut db = rowframe::sqlite::SqliteConnection::open(":memory:", &mut buffer).unwrap();
-        create_table(&mut db).await;
-        assert_command_counts(&mut db).await;
-        assert_account(&mut db, "Updated").await;
-    });
-}
-
-#[cfg(feature = "sqlite-async")]
-#[test]
-fn async_sqlite_generated_queries_hold_owned_rows_across_transactions() {
-    use rowframe::sqlite::AsyncSqliteConnection;
-
-    test_runtime().block_on(async {
-        let mut db = AsyncSqliteConnection::open(":memory:").await.unwrap();
-        db.execute(
-            "CREATE TEMP TABLE transaction_account (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
-            &[],
-        )
-        .await
-        .unwrap();
-
-        let mut transaction = db.begin().await.unwrap();
-        assert_command_counts(&mut transaction).await;
-        let accounts = Account::all(&mut transaction).await.unwrap();
-        transaction.commit().await.unwrap();
-
-        let mut transaction = db.begin().await.unwrap();
-        let deleted = AccountCommands::delete_through(&mut transaction, 2)
-            .await
-            .unwrap();
-        assert_eq!(deleted.rows_affected(), 1);
-        transaction.rollback().await.unwrap();
-        assert_account(&mut db, "Updated").await;
-
-        let mut rows = accounts.rows();
-        assert_eq!(
-            rows.next().unwrap().unwrap(),
-            Account {
-                id: 2,
-                label: "Updated"
-            }
-        );
-        assert!(rows.next().is_none());
-    });
-}
-
 async fn assert_command_counts(db: &mut impl QueryExecutor) {
     let inserted: ExecuteResult = AccountCommands::insert_pair(db, 1, 2, "Initial")
         .await
@@ -301,8 +243,6 @@ async fn create_table(db: &mut impl QueryExecutor) {
     let _ = db
         .execute(
             "CREATE TEMP TABLE transaction_account (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
-            #[cfg(feature = "sqlite")]
-            None,
             [],
         )
         .await

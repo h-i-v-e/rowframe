@@ -32,7 +32,6 @@ mod kw {
     syn::custom_keyword!(scalar);
     syn::custom_keyword!(schema);
     syn::custom_keyword!(skip);
-    syn::custom_keyword!(sqlite_queries);
     syn::custom_keyword!(types);
 }
 
@@ -42,8 +41,6 @@ pub(crate) struct QueryRow {
     pub scalar: bool,
     pub fragments: SqlFragments,
     pub queries: Punctuated<Query, Token![,]>,
-    #[cfg(feature = "sqlite")]
-    pub sqlite_queries: Punctuated<SqliteQuery, Token![,]>,
     pub types: Punctuated<TypeMapping, Token![,]>,
     pub columns: ColumnOptions,
     pub(crate) serde: SerdeOptions,
@@ -103,7 +100,6 @@ impl Parse for QueryRow {
         let mut scalar = None;
         let mut fragments = None;
         let mut queries = None;
-        let mut sqlite_queries = None;
         let mut omit_null = None;
         let mut rename = None;
         let mut skip = None;
@@ -162,15 +158,6 @@ impl Parse for QueryRow {
                 parenthesized!(content in input);
                 let value = content.parse_terminated(Query::parse, Token![,])?;
                 set_once(&mut queries, value, option.span, "queries")?;
-            } else if option.peek(kw::sqlite_queries) {
-                let option = input.parse::<kw::sqlite_queries>()?;
-                let content;
-                parenthesized!(content in input);
-                #[cfg(feature = "sqlite")]
-                let value = content.parse_terminated(SqliteQuery::parse, Token![,])?;
-                #[cfg(not(feature = "sqlite"))]
-                let value = content.parse::<TokenStream>()?;
-                set_once(&mut sqlite_queries, value, option.span, "sqlite_queries")?;
             } else if option.peek(kw::types) {
                 let option = input.parse::<kw::types>()?;
                 let content;
@@ -215,10 +202,15 @@ impl Parse for QueryRow {
                     "`scalar` cannot be combined with the row options `columns`, `required`, `omit_null`, `rename`, or `skip`",
                 ));
             }
-        } else if let Some(query) = queries.iter().find(|query| query.scalar_result.is_some()) {
+        } else if let Some(query) = queries.iter().find(|query| {
+            matches!(
+                query.mode,
+                Some(ResultMode::Many | ResultMode::One | ResultMode::Optional)
+            )
+        }) {
             return Err(Error::new(
                 query.name.span(),
-                "query result modes require the `scalar` option",
+                "`many`, `one`, and `optional` require the `scalar` option",
             ));
         }
         let schema = match (schema, catalog) {
@@ -241,8 +233,6 @@ impl Parse for QueryRow {
             scalar: scalar.is_some(),
             fragments: fragments.unwrap_or_default(),
             queries,
-            #[cfg(feature = "sqlite")]
-            sqlite_queries: sqlite_queries.unwrap_or_default(),
             types: types.unwrap_or_default(),
             columns: ColumnOptions {
                 codecs: columns.unwrap_or_default(),
@@ -353,12 +343,13 @@ pub(crate) fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, option: &s
 pub(crate) struct Query {
     pub name: Ident,
     pub params: Punctuated<Param, Token![,]>,
-    pub scalar_result: Option<ScalarResult>,
+    pub mode: Option<ResultMode>,
     pub sql: Sql,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ScalarResult {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultMode {
+    Batches,
     Many,
     One,
     Optional,
@@ -374,17 +365,18 @@ impl Parse for Query {
         } else {
             Punctuated::new()
         };
-        let scalar_result = if input.peek(Token![->]) {
+        let mode = if input.peek(Token![->]) {
             input.parse::<Token![->]>()?;
             let mode: Ident = input.parse()?;
             Some(match mode.to_string().as_str() {
-                "many" => ScalarResult::Many,
-                "one" => ScalarResult::One,
-                "optional" => ScalarResult::Optional,
+                "batches" => ResultMode::Batches,
+                "many" => ResultMode::Many,
+                "one" => ResultMode::One,
+                "optional" => ResultMode::Optional,
                 _ => {
                     return Err(Error::new(
                         mode.span(),
-                        "expected `many`, `one`, or `optional`",
+                        "expected `batches`, `many`, `one`, or `optional`",
                     ));
                 }
             })
@@ -396,7 +388,7 @@ impl Parse for Query {
         Ok(Self {
             name,
             params,
-            scalar_result,
+            mode,
             sql,
         })
     }
@@ -413,22 +405,6 @@ impl Parse for Param {
         input.parse::<Token![:]>()?;
         let ty = input.parse()?;
         Ok(Self { name, ty })
-    }
-}
-
-#[cfg(feature = "sqlite")]
-pub(crate) struct SqliteQuery {
-    pub name: Ident,
-    pub sql: Sql,
-}
-
-#[cfg(feature = "sqlite")]
-impl Parse for SqliteQuery {
-    fn parse(input: ParseStream<'_>) -> Result<Self> {
-        let name = input.parse()?;
-        input.parse::<Token![=]>()?;
-        let sql = input.parse()?;
-        Ok(Self { name, sql })
     }
 }
 

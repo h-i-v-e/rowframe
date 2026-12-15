@@ -1,8 +1,10 @@
-use crate::executor::Parameter;
-use rowframe::postgres::ToSql;
+use rowframe::Error;
+#[cfg(feature = "postgres-array")]
+use rowframe::postgres::PostgresTypeOids;
+use rowframe::postgres::{EncodedParameter, ParamType, ParameterBuffer, ToSql};
 
 /// A Rust value whose native encoder supplies the inferred PostgreSQL type.
-pub trait NamedParameter<Kind>: Parameter {}
+pub trait NamedParameter<Kind>: ToSql + Sync {}
 
 macro_rules! named_parameters {
     ($($kind:ident => $($value:ty),+;)*) => {
@@ -28,7 +30,7 @@ impl<const N: usize> NamedParameter<Bytes> for [u8; N] {}
 impl<Kind, T: NamedParameter<Kind>> NamedParameter<Kind> for &T {}
 impl<Kind, T: NamedParameter<Kind>> NamedParameter<Kind> for Option<T> {}
 
-pub fn bind_named<Kind, T: NamedParameter<Kind>>(value: &T) -> &dyn Parameter {
+pub fn bind_named<Kind, T: NamedParameter<Kind>>(value: &T) -> &(dyn ToSql + Sync) {
     value
 }
 
@@ -61,11 +63,26 @@ pub fn bind_codec<Mapped, T: CodecParameter<Mapped>>(value: &T) -> &(dyn ToSql +
     value
 }
 
-#[cfg(feature = "sqlite")]
-pub fn bind_portable_codec<Mapped, T: CodecParameter<Mapped> + Parameter>(
-    value: &T,
-) -> &dyn Parameter {
-    value
+/// A codec with the exact wire type selected by the analyzer.
+pub struct TypedParameter<'a>(pub &'a (dyn ToSql + Sync), pub ParamType);
+
+impl ToSql for TypedParameter<'_> {
+    fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
+        self.0.encode_for(self.1, out)
+    }
+}
+
+#[cfg(feature = "postgres-array")]
+pub struct ArrayParameter<'a>(pub &'a (dyn ToSql + Sync), pub PostgresTypeOids);
+
+#[cfg(feature = "postgres-array")]
+impl ToSql for ArrayParameter<'_> {
+    fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
+        let array = self.1.array.ok_or(Error::InvalidInput(
+            "registered PostgreSQL type has no array type",
+        ))?;
+        out.encode_array(self.0, array, self.1.scalar)
+    }
 }
 
 #[cfg(feature = "postgres-postgis")]

@@ -11,8 +11,6 @@ struct MembershipArgs<'a> {
     schema = "tests/fixtures/named_schema.sql",
     fragments(
         FIND_MEMBERSHIP = file("tests/fixtures/named_membership.sql"),
-        FIND_SQLITE = "SELECT tenant_id, email, display_name FROM account_membership
-            WHERE email = :email AND tenant_id = :tenant_id",
         MATCHING_NAME = " AND (:display_name IS NULL OR display_name = :display_name)",
     ),
     queries(
@@ -21,10 +19,6 @@ struct MembershipArgs<'a> {
             RETURNING tenant_id, email, display_name",
         find(args: &MembershipArgs<'_>) = FIND_MEMBERSHIP,
         find_matching_name(args: &MembershipArgs<'_>) = concat!(FIND_MEMBERSHIP, MATCHING_NAME),
-    ),
-    sqlite_queries(
-        find = concat!(FIND_SQLITE, " AND tenant_id = :tenant_id"),
-        find_matching_name = concat!(FIND_SQLITE, MATCHING_NAME),
     ),
 )]
 #[derive(Debug, PartialEq, Eq)]
@@ -109,39 +103,6 @@ fn postgres_named_struct_parameters() {
                 1,
             );
             let _ = db.query(&schema, &[]).await.unwrap();
-            exercise(&mut db).await;
-        });
-}
-
-#[cfg(feature = "sqlite-test")]
-#[test]
-fn sqlite_named_struct_parameters_and_reordered_overrides() {
-    use rowframe::{Connection, sqlite::SqliteConnection};
-
-    let mut buffer = Vec::new();
-    let mut db = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    let _ = db
-        .query(include_str!("fixtures/named_schema.sql"), &[])
-        .unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(exercise(&mut db));
-}
-
-#[cfg(feature = "sqlite-async")]
-#[test]
-fn async_sqlite_named_struct_parameters_and_reordered_overrides() {
-    use rowframe::sqlite::AsyncSqliteConnection;
-
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut db = AsyncSqliteConnection::open(":memory:").await.unwrap();
-            db.batch_execute(include_str!("fixtures/named_schema.sql"))
-                .await
-                .unwrap();
             exercise(&mut db).await;
         });
 }

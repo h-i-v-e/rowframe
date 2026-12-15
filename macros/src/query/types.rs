@@ -495,19 +495,34 @@ fn builtin(ty: &ColumnType) -> Option<(&'static str, &'static str, &'static str)
         ColumnType::Uuid => ("uuid", "Uuid", "UuidArray"),
         ColumnType::Json { binary: false } => ("json", "Json", "JsonArray"),
         ColumnType::Json { binary: true } => ("jsonb", "Jsonb", "JsonbArray"),
-        ColumnType::PostgresSpecific(name) if name == "interval" => {
-            ("interval", "Interval", "IntervalArray")
-        }
+        ColumnType::PostgresSpecific(_) => match ty.postgres_base_type_name()? {
+            "interval" => ("interval", "Interval", "IntervalArray"),
+            "bit" => ("bit", "Bit", "BitArray"),
+            "bit varying" => ("bit varying", "VarBit", "VarBitArray"),
+            "inet" => ("inet", "Inet", "InetArray"),
+            "cidr" => ("cidr", "Cidr", "CidrArray"),
+            "macaddr" => ("macaddr", "MacAddr", "MacAddrArray"),
+            "macaddr8" => ("macaddr8", "MacAddr8", "MacAddr8Array"),
+            "money" => ("money", "Money", "MoneyArray"),
+            "xml" => ("xml", "Xml", "XmlArray"),
+            "point" => ("point", "Point", "PointArray"),
+            "line" => ("line", "Line", "LineArray"),
+            "lseg" => ("lseg", "LineSegment", "LineSegmentArray"),
+            "box" => ("box", "Box", "BoxArray"),
+            "path" => ("path", "Path", "PathArray"),
+            "polygon" => ("polygon", "Polygon", "PolygonArray"),
+            "circle" => ("circle", "Circle", "CircleArray"),
+            "tsvector" => ("tsvector", "TsVector", "TsVectorArray"),
+            "tsquery" => ("tsquery", "TsQuery", "TsQueryArray"),
+            "name" => ("name", "Name", "NameArray"),
+            _ => return None,
+        },
         _ => return None,
     })
 }
 
 fn postgres_name(ty: &ColumnType) -> Cow<'_, str> {
     match ty {
-        ColumnType::PostgresSpecific(name) if name.starts_with("bit(") => Cow::Borrowed("bit"),
-        ColumnType::PostgresSpecific(name) if name.starts_with("bit varying(") => {
-            Cow::Borrowed("bit varying")
-        }
         ColumnType::PostgresSpecific(name) => {
             Cow::Borrowed(ty.postgres_base_type_name().unwrap_or(name))
         }
@@ -516,35 +531,36 @@ fn postgres_name(ty: &ColumnType) -> Cow<'_, str> {
     }
 }
 
-pub(super) fn parameter_tokens(ty: &ColumnType, runtime: &TokenStream) -> Option<TokenStream> {
-    let kind = quote!(#runtime::__private::SqlParameterType);
+pub(super) enum ParameterType {
+    Builtin(Ident),
+    Named {
+        schema: String,
+        name: String,
+        array: bool,
+    },
+}
+
+pub(super) fn parameter_type(ty: &ColumnType) -> Option<ParameterType> {
     let (element, is_array) = match ty {
         ColumnType::Array(element) => (element.as_ref(), true),
         ty => (ty, false),
     };
     if let Some((_, scalar, array)) = builtin(element) {
         let constant = Ident::new(if is_array { array } else { scalar }, Span::mixed_site());
-        return Some(quote!(#kind::Builtin(#runtime::rowframe::postgres::types::#constant)));
+        return Some(ParameterType::Builtin(constant));
     }
     if !matches!(element, ColumnType::PostgresSpecific(_)) {
         return None;
     }
-    let sql_name = postgres_name(element);
-    let catalog_name = match sql_name.as_ref() {
-        "bit varying" => "varbit",
-        "character" => "bpchar",
-        name => name,
-    };
-    let (schema, name) = postgres_namespace(catalog_name)?;
-    let variant = if is_array {
-        if !cfg!(feature = "postgres-array") {
-            return None;
-        }
-        quote!(NamedArray)
-    } else {
-        quote!(Named)
-    };
-    Some(quote!(#kind::#variant { schema: #schema, name: #name }))
+    let (schema, name) = postgres_namespace(&postgres_name(element))?;
+    if is_array && !cfg!(feature = "postgres-array") {
+        return None;
+    }
+    Some(ParameterType::Named {
+        schema,
+        name,
+        array: is_array,
+    })
 }
 
 fn postgres_namespace(name: &str) -> Option<(String, String)> {
@@ -720,6 +736,27 @@ fn is_byte(ty: &Type) -> bool {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn mapped_builtins_use_wire_constants_and_preserve_qualified_custom_types() {
+        for (sql, expected) in [
+            ("pg_catalog.inet", "Inet"),
+            ("varbit(32)", "VarBit"),
+            ("bit(12)[]", "BitArray"),
+            ("lseg[]", "LineSegmentArray"),
+            ("tsvector", "TsVector"),
+        ] {
+            let ty = ColumnType::parse_postgres_builtin(sql).unwrap();
+            assert!(
+                matches!(parameter_type(&ty), Some(ParameterType::Builtin(name)) if name == expected)
+            );
+        }
+        let custom = ColumnType::PostgresSpecific("app.inet".into());
+        assert!(
+            matches!(parameter_type(&custom), Some(ParameterType::Named { schema, name, .. })
+            if schema == "app" && name == "inet")
+        );
+    }
 
     #[test]
     fn normalizes_mapping_names_and_resolves_quoted_custom_parameters() {
