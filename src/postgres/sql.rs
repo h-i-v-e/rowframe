@@ -8,10 +8,10 @@ mod native_defaults;
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mariadb", test))]
 pub(crate) use native_defaults::requires_postgres;
 
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 use crate::model::QualifiedName;
 
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 impl QualifiedName {
     pub(crate) fn quoted(&self) -> String {
         format!(
@@ -22,7 +22,7 @@ impl QualifiedName {
     }
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 pub(super) fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }

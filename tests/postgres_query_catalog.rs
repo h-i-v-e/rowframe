@@ -1,11 +1,14 @@
-#![cfg(feature = "postgres-catalog")]
+#![cfg(feature = "postgres-offline")]
 
+#[cfg(feature = "postgres-catalog")]
 use postgres::{Client, NoTls};
 use schema_conform::{
-    Error, MigrationOptions, QueryTypeError, QueryTypeOptions, RowBound, Schema, Target,
-    postgres::{describe_query, export_query_catalog},
+    Error, MigrationOptions, QueryTypeOptions, RowBound, Schema, Target,
+    postgres::describe_query,
     schema::{ColumnType, IntegerWidth},
 };
+#[cfg(feature = "postgres-catalog")]
+use schema_conform::{QueryTypeError, postgres::export_query_catalog};
 
 const BUILTIN_ONLY: &str = r#"{
     "version": 1,
@@ -43,11 +46,24 @@ fn imported_builtin_only_catalog_is_read_only() {
         Target::MariaDb { database: "app" },
     ];
     for target in targets {
-        assert!(matches!(
-            schema.validate_for(&[target], &MigrationOptions::default()),
-            Err(Error::TargetValidation { source, .. })
-            if matches!(&*source, Error::Unsupported(message) if message.contains("query catalog"))
-        ));
+        let error = schema
+            .validate_for(&[target], &MigrationOptions::default())
+            .unwrap_err();
+        let Error::TargetValidation { source, .. } = error else {
+            panic!("expected a validation error for {target:?}, got {error}");
+        };
+        if !cfg!(feature = "postgres") && matches!(target, Target::Postgres) {
+            assert!(matches!(
+                *source,
+                Error::FeatureDisabled {
+                    feature: "postgres"
+                }
+            ));
+        } else {
+            assert!(
+                matches!(&*source, Error::Unsupported(message) if message.contains("query catalog"))
+            );
+        }
     }
 }
 
@@ -124,6 +140,7 @@ fn imports_extension_membership_and_typmods_from_a_catalog() {
     );
 }
 
+#[cfg(feature = "postgres-catalog")]
 #[test]
 #[ignore = "requires SCHEMA_CONFORM_TEST_POSTGIS_URL with PostGIS installed"]
 fn exports_postgis_membership_and_typmods_for_offline_analysis() {
@@ -183,6 +200,7 @@ fn exports_postgis_membership_and_typmods_for_offline_analysis() {
     );
 }
 
+#[cfg(feature = "postgres-catalog")]
 #[test]
 #[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
 fn exports_information_schema_when_explicitly_selected() {
@@ -233,6 +251,7 @@ fn exports_information_schema_when_explicitly_selected() {
     ));
 }
 
+#[cfg(feature = "postgres-catalog")]
 #[test]
 #[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
 fn exports_live_metadata_for_offline_analysis() {

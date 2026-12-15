@@ -20,7 +20,9 @@ Each database feature enables its migration adapter and driver. PostgreSQL DDL p
 
 Enable `query-analysis` alongside `postgres` or `sqlite` to expose that dialect's query analyzer. For SQLite with analysis, set `default-features = false` and `features = ["sqlite", "query-analysis"]`.
 
-Enable `postgres-catalog` to export and import PostgreSQL query catalog snapshots. This feature also enables `postgres` and `query-analysis`.
+With default features disabled, `postgres-offline` provides PostgreSQL schema parsing, query analysis, and catalog snapshot import without database drivers. It enables `query-analysis` automatically.
+
+Enable `postgres-catalog` to export PostgreSQL query catalog snapshots from a live database. This feature enables both `postgres` and `postgres-offline`.
 
 ### Reuse one schema across targets
 
@@ -118,8 +120,10 @@ Export metadata from an idle connection to a database with your migrations appli
 The optional `postgres-catalog-cli` feature provides the `schema-conform-catalog`
 binary. Build it with the following command and run it against a local fixture
 with the desired schema installed. Set `DATABASE_URL` in the environment when
-running the binary. The database is only needed when running the command.
-The command uses a PostgreSQL connection without TLS.
+running the binary. The command uses a PostgreSQL connection without TLS.
+
+Projects that consume the snapshot can set `default-features = false` and
+`features = ["postgres-offline"]`.
 
 ```sh
 cargo install --path . --locked --no-default-features --features postgres-catalog-cli
@@ -137,11 +141,19 @@ is missing or differs.
 # #[cfg(feature = "postgres-catalog")]
 # {
 use postgres::{Client, NoTls};
-use schema_conform::{QueryTypeOptions, Schema, postgres as pg};
+use schema_conform::postgres as pg;
 
 let mut client = Client::connect("host=localhost user=app dbname=app", NoTls)?;
 let snapshot = pg::export_query_catalog(&mut client, &["public"])?;
 std::fs::write("query-catalog.json", snapshot)?;
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+```rust,no_run
+# #[cfg(feature = "postgres-offline")]
+# {
+use schema_conform::{QueryTypeOptions, Schema, postgres as pg};
 
 let schema = Schema::from_postgres_catalog(&std::fs::read_to_string("query-catalog.json")?)?;
 let query = pg::describe_query(
@@ -155,6 +167,8 @@ println!("{:?}", query.row_bound);
 ```
 
 The snapshot includes tables, partitioned tables, views, materialized views, column types and nullability, and enum labels. It keeps extension and user-defined types by qualified name. View columns are nullable for analysis. Row-bound inference uses immediately enforced primary and unique keys with simple columns and compatible equality semantics. Partial and expression indexes and keys on legacy inheritance parents are excluded from those proofs. Snapshot schemas can only be used for analysis.
+
+To describe the same SQL against multiple schemas or sets of parameter hints, use `postgres::ParsedQuery::parse` once and call `describe` for each analysis.
 
 Include `information_schema` in the namespace list to analyze queries against its views. The snapshot preserves domain types such as `information_schema.sql_identifier`. Use explicit casts to the base type, such as `table_schema::name`, when comparing these columns in analyzed queries.
 
@@ -396,4 +410,4 @@ Constraints and indexes belonging to declared tables are reconciled in either mo
 Run the exception ledger integration suite against a disposable PostgreSQL
 database with `cargo test --features postgres-exceptions --test postgres_exceptions -- --ignored`.
 
-`cargo test` runs unit tests and the in-memory SQLite integration suite. Run `cargo test --features query-analysis` to include the offline query inference suite. To run the PostgreSQL migrations and query metadata comparisons, point `SCHEMA_CONFORM_TEST_DATABASE_URL` at a disposable PostgreSQL 15 or newer database and run `cargo test --features query-analysis --test postgres_migration --test query_inference -- --ignored`. To run the MariaDB integration suite, set `SCHEMA_CONFORM_TEST_MARIADB_URL` to a disposable MariaDB server with credentials that can create and drop test databases, then run `cargo test --test mariadb_migration -- --ignored`.
+`cargo test` runs unit tests and the in-memory SQLite integration suite. Run `cargo test --no-default-features --features postgres-offline` to test PostgreSQL query inference and catalog snapshot import without database drivers. Run `cargo test --features query-analysis` to include query inference with the default database adapters. To run the PostgreSQL migrations and query metadata comparisons, point `SCHEMA_CONFORM_TEST_DATABASE_URL` at a disposable PostgreSQL 15 or newer database and run `cargo test --features query-analysis --test postgres_migration --test query_inference -- --ignored`. To run the MariaDB integration suite, set `SCHEMA_CONFORM_TEST_MARIADB_URL` to a disposable MariaDB server with credentials that can create and drop test databases, then run `cargo test --test mariadb_migration -- --ignored`.

@@ -1,7 +1,4 @@
-use sqlparser::{
-    ast::{Expr, Ident, SetOperator, SetQuantifier, Statement},
-    parser::ParserError,
-};
+use sqlparser::ast::{Expr, Ident, SetOperator, SetQuantifier};
 
 use crate::{QueryTypeError, QueryTypeOptions, schema::ColumnType};
 
@@ -11,7 +8,6 @@ use super::{
 };
 
 pub(super) trait QueryDialect: Sized {
-    fn parse(&self, sql: &str) -> Result<Vec<Statement>, ParserError>;
     fn relation(
         &self,
         names: &[String],

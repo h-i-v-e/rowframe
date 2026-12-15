@@ -29,13 +29,13 @@ impl Sqlite {
     ) -> Result<Self, QueryTypeError> {
         super::catalog::read(schema, storage).map(Self)
     }
+
+    pub(in crate::query) fn parse(sql: &str) -> Result<Vec<Statement>, ParserError> {
+        parse_sqlite(sql)
+    }
 }
 
 impl QueryDialect for Sqlite {
-    fn parse(&self, sql: &str) -> Result<Vec<Statement>, ParserError> {
-        parse_sqlite(sql)
-    }
-
     fn relation(
         &self,
         names: &[String],

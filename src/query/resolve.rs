@@ -18,7 +18,7 @@ use ctes::validate_aliases;
 use scope::unique_column;
 
 pub(super) use ctes::{Ctes, with_ctes};
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 pub(super) use from::factor;
 pub(super) use from::{from, target};
 pub(super) use scope::{Relation, Scope, identifier_path};

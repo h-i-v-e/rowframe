@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use sqlparser::{
     ast::{Expr, Ident, Statement},
@@ -9,17 +12,109 @@ use sqlparser::{
 };
 
 use crate::{
-    Error, QueryTypeError, QueryTypeOptions, Schema,
+    QueryTypeError, QueryTypeOptions, Schema,
     postgres::types::CustomTypes,
     schema::{ColumnType, QualifiedName, Table},
 };
 
 use super::super::{
-    Analyzer, ExprType, Projection,
+    Analyzer, ExprType, Projection, QueryDescription, ResultColumn,
     dialect::{BindingRules, CteRules, DmlRules, JoinKind, JoinRules, QueryDialect},
     resolve::{Ctes, Scope},
-    type_mismatch,
+    returning, single_statement, type_mismatch,
 };
+
+use super::row_bound::row_bound;
+
+/// One PostgreSQL statement parsed independently of the schema and type hints.
+///
+/// Reuse the statement for multiple analyses with different schemas or options.
+#[derive(Debug)]
+pub struct ParsedQuery {
+    statement: Statement,
+    placeholders: BTreeMap<Location, String>,
+}
+
+impl ParsedQuery {
+    /// Parse exactly one PostgreSQL statement and retain its source locations.
+    pub fn parse(sql: &str) -> Result<Self, QueryTypeError> {
+        let tokens = tokenize(sql)?;
+        let placeholders = tokens
+            .iter()
+            .filter_map(|token| match &token.token {
+                Token::Placeholder(name) => Some((token.span.start, name.clone())),
+                _ => None,
+            })
+            .collect();
+        let statement = parse_statement(tokens)?;
+        Ok(Self {
+            statement,
+            placeholders,
+        })
+    }
+
+    /// Infer output columns, parameter types, and a row bound from the supplied schema.
+    pub fn describe(
+        &self,
+        schema: &Schema,
+        options: &QueryTypeOptions,
+    ) -> Result<QueryDescription, QueryTypeError> {
+        self.describe_with_tables(schema, schema.tables()?, options)
+    }
+
+    fn describe_with_tables(
+        &self,
+        schema: &Schema,
+        tables: &BTreeMap<QualifiedName, Table>,
+        options: &QueryTypeOptions,
+    ) -> Result<QueryDescription, QueryTypeError> {
+        let dialect = Postgres::new(schema, tables);
+        let mut analyzer = Analyzer::new(dialect, options);
+        analyzer.parameter_locations = Some(RefCell::default());
+        analyzer.allow_commands = true;
+
+        let columns = analyzer.analyze(&self.statement)?;
+        let row_bound = row_bound(&analyzer, schema, &self.statement, &self.placeholders);
+        let analyzed_parameters = analyzer.parameters.into_inner();
+        let parameters = self
+            .placeholders
+            .values()
+            .chain(analyzed_parameters.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        Ok(QueryDescription {
+            columns,
+            returns_rows: !returning::is_command(&self.statement),
+            parameters,
+            parameter_types: analyzed_parameters
+                .into_iter()
+                .filter_map(|(name, ty)| ty.map(|ty| (name, ty)))
+                .collect(),
+            row_bound,
+        })
+    }
+}
+
+pub(crate) fn infer_postgres(
+    schema: &Schema,
+    sql: &str,
+    options: &QueryTypeOptions,
+) -> Result<Vec<ResultColumn>, QueryTypeError> {
+    let tables = schema.tables()?;
+    let statement = parse_statement(tokenize(sql)?)?;
+    Analyzer::new(Postgres::new(schema, tables), options).infer(&statement)
+}
+
+pub(crate) fn describe_postgres(
+    schema: &Schema,
+    sql: &str,
+    options: &QueryTypeOptions,
+) -> Result<QueryDescription, QueryTypeError> {
+    let tables = schema.tables()?;
+    ParsedQuery::parse(sql)?.describe_with_tables(schema, tables, options)
+}
 
 pub(in crate::query) struct Postgres<'a> {
     tables: &'a BTreeMap<QualifiedName, Table>,
@@ -27,11 +122,11 @@ pub(in crate::query) struct Postgres<'a> {
 }
 
 impl<'a> Postgres<'a> {
-    pub(in crate::query) fn new(schema: &'a Schema) -> Result<Self, Error> {
-        Ok(Self {
-            tables: schema.tables()?,
+    fn new(schema: &'a Schema, tables: &'a BTreeMap<QualifiedName, Table>) -> Self {
+        Self {
+            tables,
             custom_types: schema.postgres_types(),
-        })
+        }
     }
 }
 
@@ -67,20 +162,13 @@ impl Postgres<'_> {
     }
 }
 
-pub(in crate::query) fn parse_with_parameters(
-    sql: &str,
-) -> Result<(Vec<Statement>, BTreeMap<Location, String>), ParserError> {
-    let dialect = PostgreSqlDialect {};
-    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
-    let parameters = tokens
-        .iter()
-        .filter_map(|token| match &token.token {
-            Token::Placeholder(name) => Some((token.span.start, name.clone())),
-            _ => None,
-        })
-        .collect();
-    let statements = parse_tokens(&dialect, tokens)?;
-    Ok((statements, parameters))
+fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>, ParserError> {
+    Ok(Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location()?)
+}
+
+fn parse_statement(tokens: Vec<TokenWithSpan>) -> Result<Statement, QueryTypeError> {
+    let statements = parse_tokens(&PostgreSqlDialect {}, tokens)?;
+    single_statement(statements)
 }
 
 fn parse_tokens(
@@ -145,14 +233,6 @@ fn is_keyword(token: &TokenWithSpan, keyword: Keyword) -> bool {
 }
 
 impl QueryDialect for Postgres<'_> {
-    fn parse(&self, sql: &str) -> Result<Vec<Statement>, ParserError> {
-        let dialect = PostgreSqlDialect {};
-        parse_tokens(
-            &dialect,
-            Tokenizer::new(&dialect, sql).tokenize_with_location()?,
-        )
-    }
-
     fn relation(
         &self,
         names: &[String],

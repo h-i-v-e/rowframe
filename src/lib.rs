@@ -5,14 +5,14 @@
 pub mod mariadb;
 mod model;
 mod options;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 pub mod postgres;
 // Keep the shared PostgreSQL DDL parser available without the database driver.
-#[cfg(not(feature = "postgres"))]
+#[cfg(not(any(feature = "postgres", feature = "postgres-offline")))]
 mod postgres;
 #[cfg(all(
     feature = "query-analysis",
-    any(feature = "postgres", feature = "sqlite")
+    any(feature = "postgres", feature = "postgres-offline", feature = "sqlite")
 ))]
 mod query;
 pub mod schema;
@@ -20,11 +20,14 @@ pub mod schema;
 pub mod sqlite;
 
 pub use options::*;
-#[cfg(all(feature = "postgres", feature = "query-analysis"))]
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 pub use query::{DescribedColumn, QueryDescription, RowBound};
 #[cfg(all(
     feature = "query-analysis",
-    any(feature = "postgres", feature = "sqlite")
+    any(feature = "postgres", feature = "postgres-offline", feature = "sqlite")
 ))]
 pub use query::{
     QueryFunctionSignature, QuerySpan, QueryTypeError, QueryTypeOptions, ResultColumn,

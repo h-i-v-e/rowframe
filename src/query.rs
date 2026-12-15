@@ -9,13 +9,13 @@ use sqlparser::{
     tokenizer::Location,
 };
 
-#[cfg(feature = "sqlite")]
-use crate::SqliteOptions;
+use crate::Error;
 use crate::schema::ColumnType;
-use crate::{Error, Schema};
+#[cfg(feature = "sqlite")]
+use crate::{Schema, SqliteOptions};
 
 mod dialect;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 mod postgres;
 mod resolve;
 mod returning;
@@ -23,6 +23,10 @@ mod returning;
 mod sqlite;
 
 use dialect::QueryDialect;
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+pub use postgres::ParsedQuery;
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
+pub(crate) use postgres::{describe_postgres, infer_postgres};
 use resolve::{Ctes, Scope};
 
 /// The name and type of one projected column, in statement output order.
@@ -35,7 +39,7 @@ pub struct ResultColumn {
 }
 
 /// The PostgreSQL output columns, parameters, and row bound of a statement.
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryDescription {
     /// Projected columns in statement output order.
@@ -52,7 +56,7 @@ pub struct QueryDescription {
 }
 
 /// A schema-based upper bound on the number of rows returned by a query.
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowBound {
     /// The analysis did not establish a bound of one row.
@@ -142,7 +146,10 @@ pub enum QueryTypeError {
 enum ExprType {
     Known(ColumnType),
     Null,
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "postgres-offline")),
+        allow(dead_code)
+    )]
     UnknownString,
     Parameter(String),
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
@@ -165,47 +172,6 @@ struct Analyzer<'a, D: QueryDialect> {
     allow_commands: bool,
 }
 
-#[cfg(feature = "postgres")]
-pub(crate) fn infer_postgres(
-    schema: &Schema,
-    sql: &str,
-    options: &QueryTypeOptions,
-) -> Result<Vec<ResultColumn>, QueryTypeError> {
-    Analyzer::new(postgres::Postgres::new(schema)?, options).infer(sql)
-}
-
-#[cfg(feature = "postgres")]
-pub(crate) fn describe_postgres(
-    schema: &Schema,
-    sql: &str,
-    options: &QueryTypeOptions,
-) -> Result<QueryDescription, QueryTypeError> {
-    let mut analyzer = Analyzer::new(postgres::Postgres::new(schema)?, options);
-    analyzer.parameter_locations = Some(RefCell::default());
-    analyzer.allow_commands = true;
-    let (statements, placeholders) = postgres::parse_with_parameters(sql)?;
-    let columns = analyzer.analyze(&statements)?;
-    let returns_rows = !statements.first().is_some_and(returning::is_command);
-    let row_bound = postgres::row_bound(&analyzer, schema, &statements, &placeholders);
-    let analyzed_parameters = analyzer.parameters.into_inner();
-    let mut parameters: BTreeSet<_> = placeholders.into_values().collect();
-    for name in analyzed_parameters.keys() {
-        if !parameters.contains(name) {
-            parameters.insert(name.clone());
-        }
-    }
-    Ok(QueryDescription {
-        columns,
-        returns_rows,
-        parameters: parameters.into_iter().collect(),
-        parameter_types: analyzed_parameters
-            .into_iter()
-            .filter_map(|(name, ty)| ty.map(|ty| (name, ty)))
-            .collect(),
-        row_bound,
-    })
-}
-
 #[cfg(feature = "sqlite")]
 pub(crate) fn infer_sqlite(
     schema: &Schema,
@@ -213,7 +179,16 @@ pub(crate) fn infer_sqlite(
     storage: &SqliteOptions,
     options: &QueryTypeOptions,
 ) -> Result<Vec<ResultColumn>, QueryTypeError> {
-    Analyzer::new(sqlite::Sqlite::new(schema, storage)?, options).infer(sql)
+    let analyzer = Analyzer::new(sqlite::Sqlite::new(schema, storage)?, options);
+    analyzer.infer(&single_statement(sqlite::Sqlite::parse(sql)?)?)
+}
+
+fn single_statement(statements: Vec<Statement>) -> Result<Statement, QueryTypeError> {
+    let count = statements.len();
+    let Ok([statement]): Result<[Statement; 1], _> = statements.try_into() else {
+        return Err(QueryTypeError::StatementCount { count });
+    };
+    Ok(statement)
 }
 
 impl<'a, D: QueryDialect> Analyzer<'a, D> {
@@ -227,9 +202,9 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
         }
     }
 
-    fn infer(&self, sql: &str) -> Result<Vec<ResultColumn>, QueryTypeError> {
+    fn infer(&self, statement: &Statement) -> Result<Vec<ResultColumn>, QueryTypeError> {
         Ok(self
-            .analyze(&self.dialect.parse(sql)?)?
+            .analyze(statement)?
             .into_iter()
             .map(|column| ResultColumn {
                 name: column.name,
@@ -238,12 +213,7 @@ impl<'a, D: QueryDialect> Analyzer<'a, D> {
             .collect())
     }
 
-    fn analyze(&self, statements: &[Statement]) -> Result<Vec<DescribedColumn>, QueryTypeError> {
-        let [statement] = statements else {
-            return Err(QueryTypeError::StatementCount {
-                count: statements.len(),
-            });
-        };
+    fn analyze(&self, statement: &Statement) -> Result<Vec<DescribedColumn>, QueryTypeError> {
         let projections = match statement {
             Statement::Query(query) => resolve::query(self, query, None, &Ctes::default())?,
             statement => returning::analyze(self, statement)?,

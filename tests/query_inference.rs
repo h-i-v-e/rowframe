@@ -1,11 +1,11 @@
 #![cfg(all(
     feature = "query-analysis",
-    any(feature = "postgres", feature = "sqlite")
+    any(feature = "postgres", feature = "postgres-offline", feature = "sqlite")
 ))]
 
 use schema_conform::schema::{ColumnType, IntegerWidth};
 use schema_conform::{Dialect, QueryTypeError, QueryTypeOptions, ResultColumn, Schema};
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 use schema_conform::{QueryFunctionSignature, RowBound, postgres};
 #[cfg(feature = "sqlite")]
 use schema_conform::{SqliteDateStorage, SqliteOptions, sqlite};
@@ -25,17 +25,17 @@ const SCHEMA_SQL: &str = "
     );
 ";
 
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 const SMALL: ColumnType = ColumnType::Integer(IntegerWidth::Small);
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 const INTEGER: ColumnType = ColumnType::Integer(IntegerWidth::Regular);
 const BIG: ColumnType = ColumnType::Integer(IntegerWidth::Big);
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 const NUMERIC: ColumnType = ColumnType::Decimal {
     precision: None,
     scale: None,
 };
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 const AMOUNT: ColumnType = ColumnType::Decimal {
     precision: Some(10),
     scale: Some(2),
@@ -46,7 +46,7 @@ fn schema() -> Schema {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_checks_parameters_used_only_by_predicates() {
     let schema = schema();
     assert!(matches!(
@@ -64,7 +64,7 @@ fn postgres_checks_parameters_used_only_by_predicates() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_describes_declared_enum_columns_casts_and_returning() {
     let schema = Schema::parse_postgres_with_external_types(
         "CREATE SCHEMA app;
@@ -143,7 +143,7 @@ fn postgres_describes_declared_enum_columns_casts_and_returning() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_preserves_external_type_modifiers_without_using_them_for_parameters() {
     let sql =
         "CREATE TABLE location (geom public.geometry(Point, 4326), history public.geometry[])";
@@ -192,7 +192,7 @@ fn postgres_preserves_external_type_modifiers_without_using_them_for_parameters(
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_describes_qualified_extension_types() {
     use schema_conform::schema::PostgresExtension;
 
@@ -242,7 +242,7 @@ fn postgres_describes_qualified_extension_types() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_rejects_a_different_schema_for_a_fixed_extension() {
     use schema_conform::schema::PostgresExtension;
 
@@ -264,7 +264,7 @@ fn postgres_rejects_a_different_schema_for_a_fixed_extension() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_preserves_types_nullability_and_used_parameters() {
     let mut options = QueryTypeOptions::default();
     options.parameter_types.insert("$1".into(), BIG);
@@ -320,7 +320,7 @@ fn postgres_description_preserves_types_nullability_and_used_parameters() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_resolves_reused_slots_in_nullable_predicates() {
     let description = postgres::describe_query(
         &schema(),
@@ -339,7 +339,7 @@ fn postgres_description_resolves_reused_slots_in_nullable_predicates() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_resolves_slots_in_returning_statements() {
     let schema = schema();
     for sql in [
@@ -366,7 +366,7 @@ fn postgres_description_resolves_slots_in_returning_statements() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_bounds_returning_mutations() {
     let schema = Schema::parse(
         "CREATE TABLE entries (id bigint PRIMARY KEY, label text, sequence integer, token integer,
@@ -425,7 +425,7 @@ fn postgres_description_bounds_returning_mutations() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_proves_non_null_coalesce_and_count() {
     let schema = schema();
     let options = QueryTypeOptions::default();
@@ -470,7 +470,7 @@ fn postgres_description_proves_non_null_coalesce_and_count() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_describes_commands_and_checks_their_bindings() {
     let schema = schema();
     let options = QueryTypeOptions::default();
@@ -531,7 +531,7 @@ fn postgres_describes_commands_and_checks_their_bindings() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_proves_single_rows_from_complete_keys() {
     let schema = Schema::parse(
         "CREATE TABLE accounts (id bigint PRIMARY KEY, ref bigint, email text UNIQUE);
@@ -601,7 +601,7 @@ fn postgres_description_proves_single_rows_from_complete_keys() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_lock_strengths_preserve_query_analysis() {
     let schema = schema();
     let options = QueryTypeOptions::default();
@@ -655,7 +655,7 @@ fn postgres_lock_strengths_preserve_query_analysis() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_proves_key_preserving_joins() {
     let schema = Schema::parse(
         "CREATE TABLE account (id bigint PRIMARY KEY, backup_id bigint);
@@ -720,7 +720,7 @@ fn postgres_description_proves_key_preserving_joins() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_resolves_key_table_through_search_path() {
     let schema = Schema::parse(
         "CREATE TABLE accounts (id bigint PRIMARY KEY);
@@ -748,7 +748,7 @@ fn postgres_description_resolves_key_table_through_search_path() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_proves_constant_limits_without_ties() {
     let schema = schema();
     for (suffix, expected) in [
@@ -768,7 +768,7 @@ fn postgres_description_proves_constant_limits_without_ties() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_carries_nullability_through_outer_join_keys_and_ctes() {
     let schema = schema();
     for (join, nullable) in [
@@ -802,7 +802,7 @@ fn postgres_description_carries_nullability_through_outer_join_keys_and_ctes() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_is_conservative_for_grouping_sets_and_recursion() {
     let schema = schema();
     let options = QueryTypeOptions::default();
@@ -831,7 +831,7 @@ fn postgres_description_is_conservative_for_grouping_sets_and_recursion() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_description_collects_placeholders_in_named_window_frames() {
     let options = QueryTypeOptions {
         parameter_types: [("$2".into(), BIG)].into(),
@@ -857,7 +857,7 @@ fn postgres_description_collects_placeholders_in_named_window_frames() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_catalog_value_keywords_need_aliases() {
     let schema = schema();
     assert!(matches!(
@@ -894,7 +894,7 @@ fn assert_columns(columns: &[ResultColumn], expected: &[(&str, ColumnType)]) {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_preserves_projection_order_and_declared_types() {
     let schema = Schema::parse(
         "
@@ -934,7 +934,7 @@ fn postgres_preserves_projection_order_and_declared_types() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_resolves_builtin_expression_and_aggregate_types() {
     let columns = postgres::infer_columns(
         &schema(),
@@ -986,7 +986,10 @@ fn postgres_resolves_builtin_expression_and_aggregate_types() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn both_dialects_resolve_ctes_derived_tables_and_set_operations() {
     let schema = schema();
     let sql = "
@@ -1021,7 +1024,10 @@ fn both_dialects_resolve_ctes_derived_tables_and_set_operations() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn each_target_preserves_its_join_wildcard_order() {
     let schema = schema();
     let sql = "
@@ -1052,7 +1058,7 @@ fn each_target_preserves_its_join_wildcard_order() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_set_operations_reconcile_branch_types_and_names() {
     let columns = postgres::infer_columns(
         &schema(),
@@ -1063,7 +1069,10 @@ fn postgres_set_operations_reconcile_branch_types_and_names() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn both_dialects_infer_insert_update_and_delete_returning() {
     let schema = schema();
     let options = SqliteOptions::default();
@@ -1082,7 +1091,7 @@ fn both_dialects_infer_insert_update_and_delete_returning() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_infers_rows_from_data_modifying_ctes() {
     let columns = postgres::infer_columns(
         &schema(),
@@ -1098,7 +1107,10 @@ fn postgres_infers_rows_from_data_modifying_ctes() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn computed_output_requires_an_alias() {
     let schema = schema();
     let options = SqliteOptions::default();
@@ -1123,7 +1135,10 @@ fn computed_output_requires_an_alias() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn missing_alias_identifies_the_expanded_position_and_source_line() {
     let schema = schema();
     let sql = "
@@ -1148,7 +1163,10 @@ fn missing_alias_identifies_the_expanded_position_and_source_line() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn both_dialects_report_ambiguous_and_missing_bindings() {
     let schema = schema();
     let options = SqliteOptions::default();
@@ -1187,7 +1205,10 @@ fn both_dialects_report_ambiguous_and_missing_bindings() {
 }
 
 #[test]
-#[cfg(all(feature = "postgres", feature = "sqlite"))]
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 fn both_dialects_require_one_statement() {
     let schema = schema();
     let sql = "SELECT id FROM query_account; SELECT id FROM query_event";
@@ -1346,7 +1367,7 @@ fn sqlite_expression_inference_matches_bundled_storage_classes() {
 }
 
 #[test]
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "postgres-offline"))]
 fn postgres_options_supply_search_path_parameter_types_and_function_signatures() {
     let schema = Schema::parse(
         "

@@ -21,12 +21,9 @@ use super::{ExpressionContext, Postgres, types};
 pub(in crate::query) fn row_bound(
     analyzer: &Analyzer<'_, Postgres<'_>>,
     schema: &Schema,
-    statements: &[Statement],
+    statement: &Statement,
     placeholders: &BTreeMap<Location, String>,
 ) -> RowBound {
-    let [statement] = statements else {
-        return RowBound::Unknown;
-    };
     let native_schema = schema.source_dialect() == Dialect::Postgres;
     let key_comparisons_are_known = native_schema
         && builtin_catalog_precedes_search_path(analyzer)

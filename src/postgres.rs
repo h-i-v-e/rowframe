@@ -9,6 +9,11 @@ pub(crate) mod types;
 
 #[cfg(feature = "postgres")]
 mod adapter;
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
+mod analysis;
 #[cfg(feature = "postgres")]
 mod catalog;
 #[cfg(feature = "postgres-exceptions")]
@@ -17,19 +22,27 @@ mod exceptions;
 mod migration_plan;
 #[cfg(feature = "postgres")]
 mod planner;
-#[cfg(feature = "postgres-catalog")]
+#[cfg(feature = "postgres-offline")]
 pub(crate) mod query_catalog;
 #[cfg(feature = "postgres")]
 mod type_migration;
 
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
+pub use crate::query::ParsedQuery;
 #[cfg(feature = "postgres")]
 pub(crate) use adapter::validate_schema;
-#[cfg(all(feature = "postgres", feature = "query-analysis"))]
-pub use adapter::{describe_query, infer_columns, infer_columns_with_options};
 #[cfg(feature = "postgres")]
 pub use adapter::{
     migrate, migrate_schema, migrate_schema_with_policy, migrate_with_options, plan, plan_schema,
 };
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
+pub use analysis::{describe_query, infer_columns, infer_columns_with_options};
 #[cfg(feature = "postgres-exceptions")]
 pub use exceptions::{
     ExceptionAction, ExceptionDisposition, ExceptionMigrationReport, ExceptionMode,

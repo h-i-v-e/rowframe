@@ -8,7 +8,10 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
-#[cfg(all(feature = "postgres", feature = "query-analysis"))]
+#[cfg(all(
+    feature = "query-analysis",
+    any(feature = "postgres", feature = "postgres-offline")
+))]
 use crate::schema::PostgresExternalType;
 use crate::{Error, model::QualifiedName, schema::PostgresExtension};
 
@@ -40,10 +43,13 @@ struct ResolvedType<'a> {
 }
 
 impl CustomTypes {
-    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
     pub(crate) const EMPTY: Self = Self(BTreeMap::new());
 
-    #[cfg(feature = "postgres-catalog")]
+    #[cfg(feature = "postgres-offline")]
     pub(super) fn register_catalog_type(
         &mut self,
         schema: &str,
@@ -179,7 +185,10 @@ impl CustomTypes {
         }
     }
 
-    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
     pub(crate) fn externals(&self) -> impl Iterator<Item = PostgresExternalType<'_>> {
         self.0.iter().filter_map(|(sql_name, entry)| {
             matches!(entry.kind, CustomType::External).then_some(PostgresExternalType {
@@ -269,7 +278,10 @@ impl CustomTypes {
             })
     }
 
-    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
     pub(crate) fn is_enum(&self, type_name: &str) -> bool {
         self.0
             .get(type_name)
@@ -283,7 +295,10 @@ impl CustomTypes {
         (parser.peek_token_ref().token == Token::EOF).then(|| self.default_value(&expr, target))?
     }
 
-    #[cfg(all(feature = "postgres", feature = "query-analysis"))]
+    #[cfg(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    ))]
     pub(crate) fn contains(&self, type_name: &str) -> bool {
         self.0.contains_key(type_name)
     }
