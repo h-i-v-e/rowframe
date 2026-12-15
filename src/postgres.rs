@@ -55,7 +55,7 @@ pub use array::{PgArray, PgArrayDimension};
 #[cfg(feature = "postgres-async")]
 pub use asynchronous::{AsyncPostgresConnection, AsyncPostgresStatement};
 #[cfg(feature = "postgres-async")]
-pub use batches::PostgresRowBatches;
+pub use batches::{PostgresRowBatches, TypedPostgresRowBatches};
 pub use blocking::{PostgresConnection, PostgresStatement};
 pub use blocking_transaction::BlockingTransaction;
 #[cfg(feature = "postgres-async")]

@@ -2,35 +2,33 @@
 name = "rowframe"
 version = "0.1.0"
 edition = "2024"
-description = "Low-level PostgreSQL and SQLite queries with borrowed rows and reusable result buffers"
+description = "Low-level PostgreSQL queries with borrowed rows and reusable result buffers"
 
 [features]
-default = ["postgres", "postgres-buffer-pool", "sqlite"]
+default = ["postgres-buffer-pool"]
+# Retained for existing manifests. PostgreSQL is always the backend.
 postgres = []
 postgres-buffer-pool = []
-sqlite = []
-sqlite-async = ["sqlite", "chrono?/alloc", "dep:deadpool", "dep:futures-core", "dep:tokio", "tokio/sync"]
-postgres-tcp = ["postgres", "dep:postgres-protocol"]
+postgres-tcp = ["dep:postgres-protocol"]
 postgres-async = ["postgres-tcp", "dep:tokio"]
 postgres-tls = ["postgres-tcp", "dep:rustls", "dep:rustls-pemfile", "dep:sha2", "dep:x509-parser"]
 postgres-async-tls = ["postgres-async", "postgres-tls", "dep:tokio-rustls"]
 postgres-config = ["postgres-async", "dep:percent-encoding", "dep:url"]
 postgres-deadpool = ["postgres-async", "dep:deadpool"]
-postgres-array = ["postgres"]
-postgres-interval = ["postgres"]
-postgres-postgis = ["postgres"]
+postgres-array = []
+postgres-interval = []
+postgres-postgis = []
 postgres-postgis-raster = ["postgres-postgis"]
 postgres-postgis-topology = ["postgres-postgis", "postgres-array"]
-uuid = ["postgres", "dep:uuid"]
-chrono = ["postgres", "dep:chrono"]
-decimal = ["postgres", "dep:rust_decimal"]
-json = ["postgres", "dep:serde_json"]
+uuid = ["dep:uuid"]
+chrono = ["dep:chrono"]
+decimal = ["dep:rust_decimal"]
+json = ["dep:serde_json"]
 serde = ["dep:serde", "uuid?/serde", "chrono?/serde", "rust_decimal?/serde"]
 
 [dependencies]
 chrono = { version = "0.4.35", default-features = false, optional = true }
 deadpool = { version = "0.13", default-features = false, features = ["managed"], optional = true }
-futures-core = { version = "0.3", optional = true }
 percent-encoding = { version = "2", optional = true }
 postgres-protocol = { version = "0.6.12", optional = true }
 rust_decimal = { version = "1.42", default-features = false, optional = true }

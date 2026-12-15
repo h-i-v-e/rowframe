@@ -280,6 +280,22 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         params: &[&(dyn ToSql + Sync)],
         batch_size: NonZeroU32,
     ) -> Result<PostgresRowBatches<'_, S>, Error> {
+        self.query_batches_with_formats(sql, params, PostgresFormat::Binary.into(), batch_size)
+            .await
+    }
+
+    /// Execute one SQL statement and fetch its results in borrowed batches.
+    ///
+    /// The returned reader owns the active query and already has its first batch.
+    /// Each batch has at most `batch_size` rows and retains the supplied wire formats.
+    /// `batch_size` must fit in a PostgreSQL signed 32-bit row limit.
+    pub async fn query_batches_with_formats(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'static>,
+        batch_size: NonZeroU32,
+    ) -> Result<PostgresRowBatches<'_, S>, Error> {
         PostgresRowBatches::start(
             &mut self.database,
             BatchBuffer::Direct(self.buffer),
@@ -287,6 +303,7 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
             sql,
             params,
             batch_size,
+            formats,
         )
         .await
     }
@@ -418,7 +435,7 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         let CachedRequest {
             pending,
             phase,
-            message,
+            mut message,
         } = database.statement_cache.request(
             sql,
             params.as_slice(),
@@ -426,7 +443,9 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
             formats,
             database.transaction_status,
         )?;
-        let output = database.exchange(self.buffer, phase, mode, message).await?;
+        let output = database
+            .exchange(self.buffer, phase, mode, &mut message)
+            .await?;
         database
             .statement_cache
             .complete(pending, &output, database.transaction_status);
@@ -441,9 +460,9 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         mode: ResultMode,
     ) -> Result<ExchangeOutput, Error> {
         let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
-        let message = query_message(sql, params.as_slice(), &self.parameter_buffer, formats)?;
+        let mut message = query_message(sql, params.as_slice(), &self.parameter_buffer, formats)?;
         self.database
-            .exchange(self.buffer, Phase::ParseQuery, mode, message)
+            .exchange(self.buffer, Phase::ParseQuery, mode, &mut message)
             .await
     }
 
@@ -497,13 +516,13 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         parameter_types: Option<&'schema [ParamType]>,
         formats: PostgresFormats<'schema>,
     ) -> Result<AsyncPostgresStatement<'conn, 'schema, S>, Error> {
-        let (phase, message) = prepare_message(
+        let (phase, mut message) = prepare_message(
             sql,
             parameter_types.unwrap_or_default(),
             self.database.has_prepared,
         )?;
         self.database
-            .exchange(self.buffer, phase, ResultMode::Rows(None), message)
+            .exchange(self.buffer, phase, ResultMode::Rows(None), &mut message)
             .await?;
         self.database.has_prepared = true;
         Ok(AsyncPostgresStatement {
@@ -573,9 +592,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresStatement<'_, '_, S> {
         mode: ResultMode,
     ) -> Result<ExchangeOutput, Error> {
         let params = Parameters::new(params, self.parameter_types, self.parameter_buffer)?;
-        let message = encode::execute(params.as_slice(), self.parameter_buffer, formats)?;
+        let mut message = encode::execute(params.as_slice(), self.parameter_buffer, formats)?;
         self.database
-            .exchange(self.buffer, Phase::Bind, mode, message)
+            .exchange(self.buffer, Phase::Bind, mode, &mut message)
             .await
     }
 }
@@ -680,6 +699,8 @@ impl<S> Database<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Database<S> {
+    // Borrow large message iterators at the call site to keep a single copy
+    // in the query future as it awaits the nested transport calls.
     pub(super) async fn exchange<'message>(
         &mut self,
         buffer: &mut Vec<u8>,
@@ -823,10 +844,13 @@ pub(super) async fn write_message<'message>(
 #[cfg(test)]
 mod tests {
     use std::{
+        future::Future,
+        mem::size_of_val,
         pin::Pin,
         task::{Context, Poll},
     };
 
+    use super::super::{BufferPool, PooledPostgresConnection};
     use super::*;
 
     #[derive(Default)]
@@ -853,6 +877,55 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[test]
+    fn query_futures_keep_wire_message_storage_small() {
+        fn check(operation: &str, future: impl Future + Send, limit: usize) {
+            // Leave room for compiler layout changes while catching another
+            // copy of the large PostgreSQL message iterator in the future.
+            let size = size_of_val(&future);
+            assert!(size <= limit, "{operation} future uses {size} bytes");
+        }
+
+        const SQL: &str = "SELECT $1::integer";
+        const CACHED_LIMIT: usize = 3072;
+        const QUERY_LIMIT: usize = 2560;
+        const PREPARE_LIMIT: usize = 2048;
+
+        let value = 1_i32;
+        let params: &[&(dyn ToSql + Sync)] = &[&value];
+
+        let (stream, _) = tokio::io::duplex(64);
+        let mut buffer = Vec::new();
+        let mut direct = AsyncPostgresConnection {
+            database: Database::new(stream, 0..0, PostgresTransactionStatus::Idle),
+            buffer: &mut buffer,
+            parameter_buffer: Vec::new(),
+        };
+        check(
+            "direct cached query",
+            direct.query_cached(SQL, params),
+            CACHED_LIMIT,
+        );
+        check("direct query", direct.query(SQL, params), QUERY_LIMIT);
+        check("direct prepare", direct.prepare(SQL), PREPARE_LIMIT);
+
+        let (stream, _) = tokio::io::duplex(64);
+        let cache = BufferPool::new(1, 64).for_connection();
+        let lease = cache.allocate().unwrap();
+        let mut pooled = PooledPostgresConnection::from_connected(
+            Database::new(stream, 0..0, PostgresTransactionStatus::Idle),
+            cache,
+            lease,
+        );
+        check(
+            "pooled cached query",
+            pooled.query_cached(SQL, params),
+            CACHED_LIMIT,
+        );
+        check("pooled query", pooled.query(SQL, params), QUERY_LIMIT);
+        check("pooled prepare", pooled.prepare(SQL), PREPARE_LIMIT);
     }
 
     #[test]

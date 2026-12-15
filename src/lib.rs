@@ -1,7 +1,6 @@
-//! Low-level database queries with borrowed fields and reusable result storage.
+//! Low-level PostgreSQL queries with borrowed fields and reusable result storage.
 //!
-//! [Connection] and [Statement] are the shared blocking interfaces.
-//! Concrete connections live in their respective backend modules.
+//! [Connection] and [Statement] provide the blocking query interfaces.
 
 mod error;
 mod field;
@@ -9,29 +8,23 @@ mod projection;
 mod rows;
 
 pub mod codec;
-#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+#[cfg(any(unix, feature = "postgres-tcp"))]
 pub mod postgres;
-#[cfg(feature = "sqlite")]
-pub mod sqlite;
 
 pub use error::Error;
 pub use field::{Field, FieldFormat, FromSql};
 pub use projection::{FromRow, RowSource, SingleRow, TypedResponse, TypedRows};
 pub use rows::{Fields, Response, Row, Rows};
 
-#[cfg(not(any(
-    feature = "sqlite",
-    feature = "postgres-tcp",
-    all(feature = "postgres", unix)
-)))]
-compile_error!("enable sqlite, postgres-tcp, or postgres on Unix");
+#[cfg(not(any(unix, feature = "postgres-tcp")))]
+compile_error!("enable postgres-tcp on platforms without Unix sockets");
 
 /// A blocking database connection with reusable result storage.
 pub trait Connection {
-    /// The backend's bindable value type.
+    /// The bindable value type.
     type Parameter<'a>: ?Sized + 'a;
 
-    /// The backend's explicit parameter type.
+    /// The explicit parameter type.
     type ParameterType;
 
     /// A prepared statement borrowing the connection and any declared parameter types.
@@ -77,9 +70,8 @@ pub trait Connection {
 
     /// Prepare a statement for repeated execution on this connection.
     ///
-    /// PostgreSQL infers parameter types from the SQL. SQLite uses the types
-    /// of the bound values. The statement borrows the connection until dropped.
-    /// PostgreSQL binary parameters must match the inferred SQL types.
+    /// PostgreSQL infers parameter types from the SQL. Binary parameters must
+    /// match those types. The statement borrows the connection until dropped.
     fn prepare(&mut self, sql: &str) -> Result<Self::Statement<'_, 'static>, Error>;
 
     /// Prepare a statement with explicit parameter types.
@@ -92,7 +84,7 @@ pub trait Connection {
 
 /// A blocking prepared statement that reuses its connection's result storage.
 pub trait Statement {
-    /// The backend's bindable value type.
+    /// The bindable value type.
     type Parameter<'a>: ?Sized + 'a;
 
     /// Execute with a fresh value for each parameter.

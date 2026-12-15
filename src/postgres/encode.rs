@@ -138,9 +138,10 @@ pub(super) fn query_batch<'a>(
     sql: &'a str,
     params: &'a [EncodedParameter<'a>],
     buffer: &'a [u8],
+    formats: PostgresFormats<'a>,
     limit: i32,
 ) -> Result<impl Iterator<Item = Part<'a>> + 'a, Error> {
-    Ok(parse_bind(sql, params, buffer, PostgresFormat::Binary.into())?.chain(execute_batch(limit)))
+    Ok(parse_bind(sql, params, buffer, formats)?.chain(execute_batch(limit)))
 }
 
 #[cfg(feature = "postgres-async")]

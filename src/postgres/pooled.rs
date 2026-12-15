@@ -309,6 +309,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         params: &[&(dyn ToSql + Sync)],
         batch_size: NonZeroU32,
     ) -> Result<PostgresRowBatches<'_, S>, Error> {
+        self.query_batches_with_formats(sql, params, PostgresFormat::Binary.into(), batch_size)
+            .await
+    }
+
+    /// Execute one SQL statement and fetch its results in borrowed batches.
+    ///
+    /// The returned reader owns the active query and already has its first batch.
+    /// Each batch has at most `batch_size` rows and retains the supplied wire formats.
+    /// `batch_size` must fit in a PostgreSQL signed 32-bit row limit.
+    pub async fn query_batches_with_formats(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        formats: PostgresFormats<'static>,
+        batch_size: NonZeroU32,
+    ) -> Result<PostgresRowBatches<'_, S>, Error> {
         PostgresRowBatches::start(
             &mut self.database,
             BatchBuffer::Pooled(&mut self.receive),
@@ -316,6 +332,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
             sql,
             params,
             batch_size,
+            formats,
         )
         .await
     }
@@ -444,7 +461,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         let CachedRequest {
             pending,
             phase,
-            message,
+            mut message,
         } = database.statement_cache.request(
             sql,
             params.as_slice(),
@@ -454,7 +471,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         )?;
         let output = self
             .receive
-            .exchange(database, phase, mode, message)
+            .exchange(database, phase, mode, &mut message)
             .await?;
         database
             .statement_cache
@@ -470,9 +487,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         mode: ResultMode,
     ) -> Result<ExchangeOutput, Error> {
         let params = Parameters::new(params, None, &mut self.parameter_buffer)?;
-        let message = query_message(sql, params.as_slice(), &self.parameter_buffer, formats)?;
+        let mut message = query_message(sql, params.as_slice(), &self.parameter_buffer, formats)?;
         self.receive
-            .exchange(&mut self.database, Phase::ParseQuery, mode, message)
+            .exchange(&mut self.database, Phase::ParseQuery, mode, &mut message)
             .await
     }
 
@@ -524,13 +541,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         parameter_types: Option<&'schema [ParamType]>,
         formats: PostgresFormats<'schema>,
     ) -> Result<PooledPostgresStatement<'conn, 'schema, S>, Error> {
-        let (phase, message) = prepare_message(
+        let (phase, mut message) = prepare_message(
             sql,
             parameter_types.unwrap_or_default(),
             self.database.has_prepared,
         )?;
         self.receive
-            .exchange(&mut self.database, phase, ResultMode::Rows(None), message)
+            .exchange(
+                &mut self.database,
+                phase,
+                ResultMode::Rows(None),
+                &mut message,
+            )
             .await?;
         self.database.has_prepared = true;
         Ok(PooledPostgresStatement {
@@ -730,10 +752,11 @@ impl<'schema, S: AsyncRead + AsyncWrite + Unpin> PooledPostgresStatement<'_, 'sc
             self.parameter_types,
             &mut connection.parameter_buffer,
         )?;
-        let message = encode::execute(params.as_slice(), &connection.parameter_buffer, formats)?;
+        let mut message =
+            encode::execute(params.as_slice(), &connection.parameter_buffer, formats)?;
         connection
             .receive
-            .exchange(&mut connection.database, Phase::Bind, mode, message)
+            .exchange(&mut connection.database, Phase::Bind, mode, &mut message)
             .await
     }
 }

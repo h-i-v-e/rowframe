@@ -27,15 +27,13 @@ pub enum Error {
         expected: usize,
         actual: usize,
     },
-    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+    #[cfg(any(unix, feature = "postgres-tcp"))]
     Postgres(crate::postgres::PostgresError),
-    #[cfg(feature = "sqlite")]
-    Sqlite(crate::sqlite::SqliteError),
 }
 
-#[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+#[cfg(any(unix, feature = "postgres-tcp"))]
 impl Error {
-    /// Borrow the PostgreSQL error when this error came from that backend.
+    /// Borrow the error returned by PostgreSQL.
     pub fn as_postgres(&self) -> Option<&crate::postgres::PostgresError> {
         match self {
             Self::Postgres(error) => Some(error),
@@ -62,10 +60,8 @@ impl fmt::Display for Error {
             Self::ParameterCount { expected, actual } => {
                 write!(out, "expected {expected} parameters, got {actual}")
             }
-            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+            #[cfg(any(unix, feature = "postgres-tcp"))]
             Self::Postgres(error) => error.fmt(out),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(error) => error.fmt(out),
         }
     }
 }
@@ -75,10 +71,8 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Buffer(error) => Some(error),
-            #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
+            #[cfg(any(unix, feature = "postgres-tcp"))]
             Self::Postgres(error) => Some(error),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite(error) => Some(error),
             _ => None,
         }
     }

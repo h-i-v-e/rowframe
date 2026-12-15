@@ -17,10 +17,6 @@ pub enum FieldFormats<'a> {
     /// One format for all fields, with the column count read from the wire.
     Uniform(FieldFormat),
     /// A format per column, in result order.
-    #[cfg_attr(
-        not(any(all(feature = "postgres", unix), feature = "postgres-tcp", test)),
-        allow(dead_code)
-    )]
     PerColumn(&'a [FieldFormat]),
 }
 
@@ -31,7 +27,6 @@ impl From<FieldFormat> for FieldFormats<'_> {
 }
 
 impl FieldFormats<'_> {
-    #[cfg(any(all(feature = "postgres", unix), feature = "postgres-tcp"))]
     pub(crate) fn expected_count(self) -> Option<usize> {
         match self {
             Self::Uniform(_) => None,

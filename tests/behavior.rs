@@ -1,15 +1,12 @@
-#![cfg(any(feature = "sqlite", all(feature = "postgres", unix)))]
+#![cfg(unix)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-#[cfg(all(feature = "postgres", unix))]
 use rowframe::postgres::{
     EncodedParameter, Param, ParamType, ParameterBuffer, PostgresConnection, PostgresError,
     PostgresFormat, PostgresFormats, ToSql as PostgresToSql, types as pg_types,
 };
-#[cfg(feature = "sqlite")]
-use rowframe::sqlite::{SqliteConnection, SqliteError, ToSql as SqliteToSql, Value, ValueType};
 use rowframe::{Connection, Error, Response, Statement};
 
 const INTEGER: i64 = -0x0102_0304_0506_0708;
@@ -19,7 +16,6 @@ const BLOB: &[u8] = b"\0\xff\x7f";
 
 struct Label<'a>(&'a str);
 
-#[cfg(all(feature = "postgres", unix))]
 impl PostgresToSql for Label<'_> {
     fn encode<'a>(&'a self, _: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
         Ok(EncodedParameter::text(ParamType::Text, Some(self.0)))
@@ -30,31 +26,17 @@ impl PostgresToSql for Label<'_> {
     }
 }
 
-#[cfg(feature = "sqlite")]
-impl SqliteToSql for Label<'_> {
-    fn to_sql(&self) -> Value<'_> {
-        Value::Text(self.0)
-    }
-}
-
 const COMMON_PARAM_SQL: &str = "SELECT $1, $2, $3, $4, $5, $6, $7, $8";
 const NUMERIC_TEXT: &str = "0001.2500";
 
 struct Id {
-    #[cfg(all(feature = "postgres", unix))]
     value: u128,
-    #[cfg(feature = "sqlite")]
-    text: &'static str,
 }
 
 const ID: Id = Id {
-    #[cfg(all(feature = "postgres", unix))]
     value: 0x00112233_4455_6677_8899_aabbccddeeff,
-    #[cfg(feature = "sqlite")]
-    text: "00112233-4455-6677-8899-aabbccddeeff",
 };
 
-#[cfg(all(feature = "postgres", unix))]
 impl PostgresToSql for Id {
     fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
         out.write(&self.value.to_be_bytes())?;
@@ -66,13 +48,6 @@ impl PostgresToSql for Id {
 
     fn sql_type() -> ParamType {
         pg_types::Uuid
-    }
-}
-
-#[cfg(feature = "sqlite")]
-impl SqliteToSql for Id {
-    fn to_sql(&self) -> Value<'_> {
-        Value::Text(self.text)
     }
 }
 
@@ -140,11 +115,11 @@ fn assert_rows(response: Response<'_>, expected: &[&[Option<&[u8]>]]) {
     assert!(rows.next().is_none());
 }
 
-fn check_results<'a, C: Connection>(
-    connection: &mut C,
+fn check_results(
+    connection: &mut PostgresConnection<'_>,
     value_sql: &str,
-    [typed_params, empty_params, null_params]: [[&C::Parameter<'a>; 4]; 3],
-    types: &[C::ParameterType; 4],
+    [typed_params, empty_params, null_params]: [[&dyn PostgresToSql; 4]; 3],
+    types: &[ParamType; 4],
 ) {
     let integer_bytes = INTEGER.to_be_bytes();
     let float_bytes = FLOAT.to_be_bytes();
@@ -161,7 +136,7 @@ fn check_results<'a, C: Connection>(
         &[&typed],
     );
 
-    assert_no_allocations("converting portable fields allocated", || {
+    assert_no_allocations("converting PostgreSQL fields allocated", || {
         let response = connection.query(value_sql, &typed_params).unwrap();
         let row = response.rows().next().unwrap();
         let mut fields = row.fields();
@@ -237,11 +212,11 @@ fn check_results<'a, C: Connection>(
     );
 }
 
-fn check_buffer_reuse<'a, C: Connection>(
-    connection: &mut C,
+fn check_buffer_reuse(
+    connection: &mut PostgresConnection<'_>,
     blob_sql: &str,
     payload: &[u8],
-    parameter: &C::Parameter<'a>,
+    parameter: &dyn PostgresToSql,
 ) {
     let params = [parameter];
     let field = [Some(payload)];
@@ -259,7 +234,6 @@ fn check_buffer_reuse<'a, C: Connection>(
     });
 }
 
-#[cfg(all(feature = "postgres", unix))]
 fn check_postgres_common_parameter_variants(connection: &mut PostgresConnection<'_>) {
     use PostgresFormat::{Binary, Text};
 
@@ -307,7 +281,6 @@ fn check_postgres_common_parameter_variants(connection: &mut PostgresConnection<
     assert_rows(statement.query(&params).unwrap(), &[&expected]);
 }
 
-#[cfg(all(feature = "postgres", unix))]
 fn check_postgres_types(connection: &mut PostgresConnection<'_>) {
     use PostgresFormat::{Binary, Text};
 
@@ -409,7 +382,6 @@ fn check_postgres_types(connection: &mut PostgresConnection<'_>) {
     );
 }
 
-#[cfg(all(feature = "postgres", unix))]
 fn check_postgres_fixed_width_types(connection: &mut PostgresConnection<'_>) {
     use PostgresFormat::{Binary, Text};
 
@@ -494,7 +466,6 @@ fn check_postgres_fixed_width_types(connection: &mut PostgresConnection<'_>) {
     assert_eq!(f64::try_from(real).unwrap(), 1.5);
 }
 
-#[cfg(all(feature = "postgres", unix))]
 fn check_postgres_specific_values(connection: &mut PostgresConnection<'_>) {
     let sql = "SELECT pg_typeof($1)::text, $1";
     let id_bytes = ID.value.to_be_bytes();
@@ -547,7 +518,6 @@ fn check_postgres_specific_values(connection: &mut PostgresConnection<'_>) {
     );
 }
 
-#[cfg(all(feature = "postgres", unix))]
 fn check_postgres_raw_queries(connection: &mut PostgresConnection<'_>) {
     use PostgresFormat::{Binary, Text};
 
@@ -624,40 +594,9 @@ fn check_postgres_raw_queries(connection: &mut PostgresConnection<'_>) {
     );
 }
 
-#[cfg(feature = "sqlite")]
-#[test]
-fn sqlite_results_and_error_recovery() {
-    let mut buffer = Vec::new();
-    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    let label = Label(TEXT);
-    check_results(
-        &mut connection,
-        "SELECT $1, $2, $3, $4",
-        [
-            [&INTEGER, &FLOAT, &label, &BLOB],
-            [&Value::Null, &Value::Null, &"", &&b""[..]],
-            [&Value::Null; 4],
-        ],
-        &[
-            ValueType::Integer,
-            ValueType::Real,
-            ValueType::Text,
-            ValueType::Blob,
-        ],
-    );
-    assert_rows(
-        connection.query("SELECT typeof(?1), ?1", &[&ID]).unwrap(),
-        &[&[Some(b"text"), Some(ID.text.as_bytes())]],
-    );
-}
-
-#[cfg(feature = "sqlite")]
-#[test]
-fn sqlite_scalar_queries_copy_values_and_check_result_shape() {
-    let mut buffer = Vec::new();
-    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    let number: i64 = connection.query_scalar("SELECT ?1", &[&INTEGER]).unwrap();
-    let fraction: f64 = connection.query_scalar("SELECT ?1", &[&FLOAT]).unwrap();
+fn check_postgres_scalar_queries(connection: &mut PostgresConnection<'_>) {
+    let number: i64 = connection.query_scalar("SELECT $1", &[&INTEGER]).unwrap();
+    let fraction: f64 = connection.query_scalar("SELECT $1", &[&FLOAT]).unwrap();
     assert_eq!((number, fraction), (INTEGER, FLOAT));
 
     assert_eq!(
@@ -668,12 +607,12 @@ fn sqlite_scalar_queries_copy_values_and_check_result_shape() {
     );
     assert_eq!(
         connection
-            .query_scalar_optional::<Option<i64>>("SELECT NULL WHERE 0", &[])
+            .query_scalar_optional::<Option<i64>>("SELECT NULL WHERE FALSE", &[])
             .unwrap(),
         None
     );
     assert!(matches!(
-        connection.query_scalar::<i64>("SELECT 1 WHERE 0", &[]),
+        connection.query_scalar::<i64>("SELECT 1 WHERE FALSE", &[]),
         Err(Error::NoRows)
     ));
     assert!(matches!(
@@ -692,7 +631,9 @@ fn sqlite_scalar_queries_copy_values_and_check_result_shape() {
         Err(Error::NullField)
     ));
 
-    let mut statement = connection.prepare("SELECT ?1 WHERE ?1 > 0").unwrap();
+    let mut statement = connection
+        .prepare("SELECT $1::bigint WHERE $1 > 0")
+        .unwrap();
     assert_eq!(statement.query_scalar::<i64>(&[&3_i64]).unwrap(), 3);
     assert_eq!(
         statement.query_scalar_optional::<i64>(&[&0_i64]).unwrap(),
@@ -700,74 +641,7 @@ fn sqlite_scalar_queries_copy_values_and_check_result_shape() {
     );
 }
 
-#[cfg(feature = "sqlite")]
-#[test]
-fn sqlite_accepts_common_parameter_variants() {
-    let mut buffer = Vec::new();
-    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    for param in [&f32::NAN as &dyn SqliteToSql, &f64::NAN] {
-        assert!(matches!(
-            connection.query("SELECT $1", &[param]),
-            Err(Error::InvalidInput(_))
-        ));
-    }
-
-    let smallint_bytes = (-12_345_i64).to_be_bytes();
-    let integer_bytes = (-123_456_789_i64).to_be_bytes();
-    let float_bytes = 1.25_f64.to_be_bytes();
-    let true_bytes = 1_i64.to_be_bytes();
-    let expected: [Option<&[u8]>; 8] = [
-        Some(&smallint_bytes),
-        Some(&integer_bytes),
-        Some(&float_bytes),
-        Some(&true_bytes),
-        Some(NUMERIC_TEXT.as_bytes()),
-        Some(BLOB),
-        None,
-        None,
-    ];
-
-    let params: [&dyn SqliteToSql; 8] = [
-        &-12_345_i16,
-        &-123_456_789_i32,
-        &1.25_f32,
-        &true,
-        &NUMERIC_TEXT,
-        &BLOB,
-        &Value::Null,
-        &Value::Null,
-    ];
-    let types = [
-        ValueType::Integer,
-        ValueType::Integer,
-        ValueType::Real,
-        ValueType::Integer,
-        ValueType::Text,
-        ValueType::Blob,
-        ValueType::Text,
-        ValueType::Blob,
-    ];
-    assert_rows(
-        connection.query(COMMON_PARAM_SQL, &params).unwrap(),
-        &[&expected],
-    );
-    let mut statement = connection.prepare_typed(COMMON_PARAM_SQL, &types).unwrap();
-    let mut mismatched = params;
-    mismatched[0] = &"not an integer";
-    assert!(matches!(
-        statement.query(&mismatched),
-        Err(Error::Sqlite(SqliteError::ParameterType {
-            parameter: 0,
-            expected: ValueType::Integer,
-            actual: ValueType::Text,
-        }))
-    ));
-    assert_rows(statement.query(&params).unwrap(), &[&expected]);
-}
-
-#[cfg(feature = "sqlite")]
-#[test]
-fn sqlite_typed_response_borrows_and_replays_rows() {
+fn check_postgres_typed_response(connection: &mut PostgresConnection<'_>) {
     use rowframe::{FromRow, Row, RowSource};
 
     struct User<'row> {
@@ -793,11 +667,11 @@ fn sqlite_typed_response_borrows_and_replays_rows() {
         }
     }
 
-    let mut buffer = Vec::new();
-    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
     let results = connection
         .query(
-            "SELECT 42, 'Ada' UNION ALL SELECT NULL, 'bad' UNION ALL SELECT 43, NULL",
+            "SELECT id, name FROM (VALUES \
+             (1, 42::bigint, 'Ada'), (2, NULL, 'bad'), (3, 43, NULL)\
+             ) AS users(position, id, name) ORDER BY position",
             &[],
         )
         .unwrap();
@@ -829,56 +703,6 @@ fn sqlite_typed_response_borrows_and_replays_rows() {
     assert_eq!(results.into_inner().rows().decode::<User<'_>>().count(), 3);
 }
 
-#[cfg(feature = "sqlite")]
-#[test]
-fn sqlite_copies_each_value_using_its_storage_class() {
-    let mut buffer = Vec::new();
-    let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-    let response = connection
-        .query(
-            "SELECT 65536 UNION ALL SELECT 'hello' UNION ALL SELECT 1.5 UNION ALL SELECT NULL",
-            &[],
-        )
-        .unwrap();
-    let mut values = response
-        .rows()
-        .map(|row| row.fields().next().unwrap().unwrap());
-
-    let integer = values.next().unwrap();
-    assert_eq!(i64::try_from(integer).unwrap(), 65_536);
-    assert!(matches!(
-        i16::try_from(integer),
-        Err(Error::DecodeField { target: "i16" })
-    ));
-
-    let text = values.next().unwrap();
-    assert_eq!(<&str>::try_from(text).unwrap(), "hello");
-    assert!(matches!(
-        i64::try_from(text),
-        Err(Error::DecodeField { target: "i64" })
-    ));
-
-    assert_eq!(f64::try_from(values.next().unwrap()).unwrap(), 1.5);
-    assert_eq!(
-        Option::<i64>::try_from(values.next().unwrap()).unwrap(),
-        None
-    );
-    assert!(values.next().is_none());
-}
-
-#[cfg(feature = "sqlite")]
-#[test]
-fn sqlite_response_buffer_reuse() {
-    let payload = vec![0xa5; 128 * 1024];
-    let mut buffer = Vec::with_capacity(32);
-    {
-        let mut connection = SqliteConnection::open(":memory:", &mut buffer).unwrap();
-        check_buffer_reuse(&mut connection, "SELECT $1", &payload, &payload.as_slice());
-    }
-    assert!(buffer.capacity() >= payload.len());
-}
-
-#[cfg(all(feature = "postgres", unix))]
 #[test]
 #[ignore = "requires ROWFRAME_PG_SOCKET (full Unix socket file path), ROWFRAME_PG_USER, and ROWFRAME_PG_DATABASE"]
 fn postgres_results_and_buffer_reuse() {
@@ -912,6 +736,8 @@ fn postgres_results_and_buffer_reuse() {
                 ParamType::Blob,
             ],
         );
+        check_postgres_scalar_queries(&mut connection);
+        check_postgres_typed_response(&mut connection);
         check_postgres_common_parameter_variants(&mut connection);
         check_postgres_types(&mut connection);
         check_postgres_fixed_width_types(&mut connection);

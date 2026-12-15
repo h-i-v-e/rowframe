@@ -1,21 +1,26 @@
 # rowframe
 
-A Rust client for PostgreSQL and SQLite with borrowed rows and reusable result storage. Direct connections take a `&mut Vec<u8>`. Query results borrow that vector, and its capacity is reused on the next execution.
+A Rust client for PostgreSQL with borrowed rows and reusable result storage. Direct connections take a `&mut Vec<u8>`. Query results borrow that vector, and its capacity is reused on the next execution.
 
-PostgreSQL reads response frames directly into the vector. Each column can use the server’s binary or text format. SQLite writes the same row layout as it steps through the statement, copying each value according to its storage class. Both use the same sequential row and field iterators.
+Rowframe reads PostgreSQL response frames directly into the vector. Each column can use the server’s binary or text format.
 
-Over Unix sockets and plain TCP, queries and row iteration allocate nothing once the receive buffer has sufficient capacity when using up to 16 PostgreSQL parameters with built-in encodings. Larger PostgreSQL parameter lists allocate temporary descriptors. Custom encoders can reuse a connection-owned scratch buffer. SQLite binds values directly and manages its own internal memory. TLS uses rustls transport buffers.
+Over Unix sockets and plain TCP, queries and row iteration allocate nothing once the receive buffer has sufficient capacity when using up to 16 PostgreSQL parameters with built-in encodings. Larger PostgreSQL parameter lists allocate temporary descriptors. Custom encoders can reuse a connection-owned scratch buffer. TLS uses rustls transport buffers.
 
 ## Usage
 
 ```rust
-use rowframe::sqlite::SqliteConnection;
+use rowframe::postgres::PostgresConnection;
 use rowframe::{Connection, Statement};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer = Vec::with_capacity(64 * 1024);
-    let mut db = SqliteConnection::open(":memory:", &mut buffer)?;
-    let mut statement = db.prepare("SELECT ?1")?;
+    let mut db = PostgresConnection::connect_unix(
+        "/tmp/.s.PGSQL.5432",
+        "app",
+        "app",
+        &mut buffer,
+    )?;
+    let mut statement = db.prepare("SELECT $1::bigint")?;
     let response = statement.query(&[&42_i64])?;
     for row in response.rows() {
         for field in row.fields() {
@@ -27,14 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For a one-off query, use `db.query(sql, params)`. Import `rowframe::postgres::PostgresConnection` to connect with `PostgresConnection::connect_unix(socket_path, user, database, &mut buffer)` and PostgreSQL placeholders such as `$1`. `socket_path` is the full Unix socket filename. Use `&mut impl Connection` for code shared between the two blocking backends. Queries return a `Response` that borrows the buffer. Each backend returns its own prepared statement type, which implements `Statement` and borrows the connection.
+For a one-off query, use `db.query(sql, params)`. Pass the full socket filename to `PostgresConnection::connect_unix`. Queries return a `Response` that borrows the buffer. A prepared statement implements `Statement` and borrows the connection.
 
-Pass borrowed values as a `&[&dyn ToSql]` using the trait in the connection's module. Both backends implement their traits for signed integers, floats, booleans, strings, bytes, and `Option<T>`. Generic code can take parameters as `&[&C::Parameter<'_>]` for a `C: Connection`. For domain types, implement `sqlite::ToSql` to return a native `sqlite::Value`, and implement `postgres::ToSql` to supply the PostgreSQL type, wire format, and payload.
+Pass borrowed values as a `&[&dyn postgres::ToSql]`. Implementations cover signed integers, floats, booleans, strings, bytes, and `Option<T>`. Implement `postgres::ToSql` for domain types to supply the PostgreSQL type, wire format, and payload.
 
 ## Async queries
 
-Asynchronous PostgreSQL connections and transactions provide typed reads
-and updates using SQL and a slice of parameters.
+Async PostgreSQL connections and transactions accept SQL and an argument slice
+for typed reads and updates.
 
 ```ignore
 let users = db.query_typed::<User<'_>>(
@@ -53,7 +58,7 @@ let changed = db.execute_count(
 
 Use `query_one` or `query_optional` for checked single-row results and call
 `.project()` to borrow the fields. Use `query_value`, `query_optional_value` or
-`query_values` for owned first-column values. PostgreSQL uses its prepared
+`query_values` for owned first-column values. These methods use the prepared
 statement cache and positional codecs.
 
 ## Reading fields
@@ -69,7 +74,7 @@ for row in response.rows() {
 }
 ```
 
-SQLite uses each value's storage class to write integer, real, text, blob or NULL bytes into the result buffer. PostgreSQL's regular queries request binary results and skip portal descriptions. Choose the Rust target type based on the SQL expression. Conversions can fail on an invalid byte width, numeric overflow or invalid text. Types with the same byte width can be interpreted as each other.
+PostgreSQL's regular queries request binary results and skip portal descriptions. Choose the Rust target type based on the SQL expression. Conversions can fail on an invalid byte width, numeric overflow or invalid text. Types with the same byte width can be interpreted as each other.
 
 Binary PostgreSQL `SMALLINT`, `INTEGER`, and `BIGINT` can all be read into an `i64`. A UUID converts to `u128` in binary or text format. Byte slices borrow the wire bytes, so binary format exposes a `BYTEA` payload directly.
 
@@ -158,13 +163,11 @@ use rowframe::{Connection, Statement};
 
 let id = 42_i64;
 let label = Some("O'Brien");
-let mut pg = postgres.prepare("SELECT $1::bigint, $2::text")?;
-let mut sq = sqlite.prepare("SELECT ?1, ?2")?;
-let pg_response = pg.query(&[&id, &label])?;
-let sqlite_response = sq.query(&[&id, &label])?;
+let mut statement = db.prepare("SELECT $1::bigint, $2::text")?;
+let response = statement.query(&[&id, &label])?;
 ```
 
-Use `prepare_typed(sql, types)` or PostgreSQL's `prepare_typed_raw(sql, types, formats)` to declare parameter types up front. PostgreSQL uses `postgres::ParamType` values, including `ParamType::Infer` for individual parameters. SQLite declarations use `sqlite::ValueType` storage classes. SQLite binds integer widths and booleans as `INTEGER`, and both float widths as `REAL`.
+Use `prepare_typed(sql, types)` or PostgreSQL's `prepare_typed_raw(sql, types, formats)` to declare parameter types up front. PostgreSQL uses `postgres::ParamType` values, including `ParamType::Infer` for individual parameters.
 
 PostgreSQL encoders can borrow existing bytes with `EncodedParameter::binary` or `EncodedParameter::text`. To generate a payload, append bytes to the supplied `ParameterBuffer` and return `EncodedParameter::written`. `postgres::Param` wraps payloads that are already encoded. Use `postgres::types` for catalog OIDs and `types::from_oid(oid)` for user-defined types. Override `postgres::ToSql::sql_type()` to retain the OID when binding `None::<T>`.
 
@@ -416,48 +419,14 @@ preserves session settings and prepared statements. Set `with_max_lifetime`
 and `with_idle_timeout` to expire connections at checkout. The idle timeout
 uses Deadpool's last checkout timestamp, which includes time spent checked out.
 
-## Async SQLite
-
-Enable `sqlite-async` to run SQLite on a dedicated connection worker without
-blocking the async runtime. `query` returns an owned response with borrowable
-Rowframe rows. It can outlive the connection or pool checkout. SQLite decides
-transaction and writer locking semantics.
-
-```rust
-use rowframe::sqlite::AsyncSqliteConnection;
-
-async fn insert(path: &str) -> Result<i64, rowframe::Error> {
-    let mut db = AsyncSqliteConnection::open(path).await?;
-    db.batch_execute("CREATE TABLE IF NOT EXISTS label (id INTEGER PRIMARY KEY, name TEXT)")
-        .await?;
-    let mut tx = db.begin_immediate().await?;
-    let id = tx
-        .query_scalar("INSERT INTO label(name) VALUES (?1) RETURNING id", &[&"Ada"])
-        .await?;
-    tx.commit().await?;
-    Ok(id)
-}
-```
-
-Use `begin` for a deferred transaction, `begin_immediate` to obtain a write
-reservation at the start, and `tx.begin()` for a nested savepoint. Dropping an
-unfinished transaction queues its rollback before the worker accepts the next
-operation. A cancelled operation that the worker has already started can finish.
-This includes a standalone write or commit.
-
-`AsyncSqlitePool::new(max_size, factory)` opens and configures connections on
-demand. The factory runs once per physical connection and can set pragmas and
-register hooks. Use `max_size = NonZeroUsize::MIN` for a private `:memory:`
-database. Checkouts return on drop and `acquire` waits when all workers are busy.
-
 ## Build and test
 
-The `postgres`, `sqlite`, and `postgres-buffer-pool` Cargo features are
-enabled by default. The buffer pool applies to async PostgreSQL connections.
-The local blocking PostgreSQL constructor uses a Unix socket with peer or
-trust authentication. SQLite links the system `libsqlite3`. Enable just one
-backend with `--no-default-features --features postgres` or
-`--no-default-features --features sqlite`.
+On Unix, the minimal build (`--no-default-features`) includes the blocking
+PostgreSQL client with peer or trust authentication over a Unix socket.
+The `postgres` feature remains available for existing manifests. The default
+`postgres-buffer-pool` feature enables receive-buffer recycling for async
+connections. Enable `postgres-tcp` for TCP connections and on platforms
+without Unix sockets.
 
 ```sh
 cargo test --all-features

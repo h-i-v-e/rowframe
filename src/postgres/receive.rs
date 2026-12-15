@@ -267,8 +267,11 @@ impl Exchange {
     }
 
     #[cfg(feature = "postgres-async")]
-    pub(super) fn close_portal_after_execution(&mut self) -> bool {
-        if matches!(self.phase, Phase::Ready) || self.server_error.is_some() {
+    pub(super) fn close_portal_after_execution(&mut self, suspended: bool) -> bool {
+        if matches!(self.phase, Phase::Ready)
+            || self.server_error.is_some()
+            || (suspended && self.result_error.is_some())
+        {
             // After ErrorResponse PostgreSQL skips Close and responds to Sync.
             self.phase = Phase::ClosePortal;
             true

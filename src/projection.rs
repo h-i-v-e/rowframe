@@ -140,9 +140,9 @@ impl<R: RowSource, T: FromRow> TypedResponse<R, T> {
     ///
     /// Returns `Ok(None)` for an empty response or [`Error::TooManyRows`] for
     /// multiple rows.
-    pub fn into_optional(self) -> Result<Option<T>, Error>
+    pub fn into_optional<V>(self) -> Result<Option<V>, Error>
     where
-        T: for<'row> FromRow<Output<'row> = T>,
+        T: for<'row> FromRow<Output<'row> = V>,
     {
         optional_row(self.response.rows())?
             .map(T::from_row)
@@ -293,13 +293,13 @@ mod tests {
         }
     }
 
-    struct OwnedName(String);
+    struct OwnedName;
 
     impl FromRow for OwnedName {
-        type Output<'row> = Self;
+        type Output<'row> = String;
 
-        fn from_row(row: Row<'_>) -> Result<Self, Error> {
-            String::try_from(first_field(row)?).map(Self)
+        fn from_row(row: Row<'_>) -> Result<String, Error> {
+            first_field(row)?.try_into()
         }
     }
 
@@ -340,7 +340,7 @@ mod tests {
             let bytes = NAME.to_vec();
             response(&bytes).into_typed::<OwnedName>().into_optional()
         };
-        assert_eq!(name.unwrap().unwrap().0, "Ada");
+        assert_eq!(name.unwrap().unwrap(), "Ada");
         assert!(matches!(
             response(INVALID_NAME)
                 .into_typed::<OwnedName>()
