@@ -71,6 +71,26 @@ pub struct Field<'a> {
 }
 
 /// A Rust value that can be decoded from a SQL field.
+///
+/// Implement this trait on a local type to validate a domain value or
+/// borrow part of a field. Delegate to an existing decoder to preserve
+/// its NULL and wire-format checks.
+///
+/// ```
+/// use rowframe::{Error, Field, FromSql};
+///
+/// struct AccountId(i64);
+///
+/// impl<'row> FromSql<'row> for AccountId {
+///     fn from_sql(field: Field<'row>) -> Result<Self, Error> {
+///         let id = i64::from_sql(field)?;
+///         if id <= 0 {
+///             return Err(Error::DecodeField { target: "positive AccountId" });
+///         }
+///         Ok(Self(id))
+///     }
+/// }
+/// ```
 pub trait FromSql<'row>: Sized {
     /// Decode a value and, where supported, borrow from the row's buffer.
     fn from_sql(field: Field<'row>) -> Result<Self, Error>;

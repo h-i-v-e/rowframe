@@ -6,28 +6,44 @@ use std::io;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The transport failed while opening the session or exchanging messages.
+    /// A lost connection alone cannot establish whether a write took effect.
     Io(io::Error),
+    /// The allocator could not reserve the requested buffer capacity.
     Buffer(TryReserveError),
+    /// An argument or configuration value failed client-side validation.
     InvalidInput(&'static str),
+    /// The response framing or message sequence violated the expected protocol.
     Protocol(&'static str),
+    /// The operation requires a capability this connection or codec does not provide.
     Unsupported(&'static str),
+    /// SQL NULL was decoded into a required value. Decode as `Option<T>` to accept NULL.
     NullField,
+    /// The field payload cannot be represented by the requested Rust type.
     DecodeField {
+        /// Name of the target type or codec that rejected the bytes.
         target: &'static str,
     },
+    /// The returned row width differs from the decoder’s expected width.
     ColumnCount {
+        /// Number of columns required by the caller.
         expected: usize,
+        /// Number of columns observed in the response.
         actual: usize,
     },
     /// A query that expected one row returned no rows.
     NoRows,
     /// A query that expected zero or one row returned multiple rows.
     TooManyRows,
+    /// The supplied parameters do not match the expected number of bind slots.
     ParameterCount {
+        /// Number of parameters expected by the statement.
         expected: usize,
+        /// Number of parameters supplied by the caller.
         actual: usize,
     },
     #[cfg(any(unix, feature = "postgres-tcp"))]
+    /// A PostgreSQL-specific authentication, server, parameter, or transaction error.
     Postgres(crate::postgres::PostgresError),
 }
 

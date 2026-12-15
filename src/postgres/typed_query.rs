@@ -13,6 +13,10 @@ pub(super) fn first_value<T: for<'row> FromSql<'row>>(row: Row<'_>) -> Result<T,
 macro_rules! typed_queries {
     ($response:ty $(, $detach:ident)?) => {
         /// Execute a statement and retain the rows for lazy projection.
+        ///
+        /// This uses the prepared statement cache. A successful call has
+        /// received the result, but field errors can still occur during
+        /// [`TypedResponse::rows`](crate::TypedResponse::rows).
         pub async fn query_typed<T: $crate::FromRow>(
             &mut self,
             sql: &'static str,
@@ -23,6 +27,9 @@ macro_rules! typed_queries {
         }
 
         /// Retain at most one row. Multiple rows return [`Error::TooManyRows`].
+        ///
+        /// An empty result returns `Ok(None)`. Call [`crate::SingleRow::project`]
+        /// on a present row to run the decoder and borrow its fields.
         pub async fn query_optional<T: $crate::FromRow>(
             &mut self,
             sql: &'static str,
@@ -32,6 +39,11 @@ macro_rules! typed_queries {
         }
 
         /// Retain exactly one row for projection.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::NoRows`] for an empty result or [`Error::TooManyRows`]
+        /// for a second row. Decoding happens later in [`crate::SingleRow::project`].
         pub async fn query_one<T: $crate::FromRow>(
             &mut self,
             sql: &'static str,
@@ -41,6 +53,9 @@ macro_rules! typed_queries {
         }
 
         /// Decode the first column of every row.
+        ///
+        /// Collects owned values in response order. Use [`Self::query_typed`]
+        /// to iterate lazily or borrow text and bytes.
         pub async fn query_values<T: for<'row> FromSql<'row>>(
             &mut self,
             sql: &'static str,
@@ -53,6 +68,9 @@ macro_rules! typed_queries {
         }
 
         /// Decode the first column of the first row, if present.
+        ///
+        /// Additional rows and columns are ignored. Use [`Self::query_scalar_optional`]
+        /// when extra rows or columns should be errors.
         pub async fn query_optional_value<T: for<'row> FromSql<'row>>(
             &mut self,
             sql: &'static str,
@@ -66,6 +84,9 @@ macro_rules! typed_queries {
         }
 
         /// Decode the first column of the first row, returning [`Error::NoRows`] if absent.
+        ///
+        /// Additional rows and columns are ignored. Use [`Self::query_scalar`]
+        /// when the SQL must return exactly one row with one column.
         pub async fn query_value<T: for<'row> FromSql<'row>>(
             &mut self,
             sql: &'static str,

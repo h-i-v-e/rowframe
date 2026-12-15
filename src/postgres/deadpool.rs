@@ -78,8 +78,13 @@ impl<F> PostgresManager<F> {
 /// Closures returning a sendable future implement this trait automatically.
 /// A named factory can borrow its settings while connecting.
 pub trait PostgresConnectionFactory: Send + Sync {
+    /// Connected transport used by each physical session, such as a Tokio TCP stream.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
 
+    /// Open and authenticate one session for the pool.
+    ///
+    /// The factory can refresh short-lived credentials on each call. Returning
+    /// an error fails this creation attempt before a connection enters the pool.
     fn connect(
         &self,
     ) -> impl Future<Output = Result<PooledPostgresConnection<Self::Stream>, Error>> + Send;

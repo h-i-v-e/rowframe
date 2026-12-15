@@ -311,6 +311,22 @@ impl<'a> EncodedParameter<'a> {
 }
 
 /// A Rust value that can supply a PostgreSQL wire parameter.
+///
+/// Forward to a built-in encoder when a domain type shares its PostgreSQL
+/// representation. The returned [`EncodedParameter`] can borrow from `self`.
+/// Use [`ParameterBuffer`] for transformed bytes that need scratch space.
+///
+/// ```
+/// use rowframe::{Error, postgres::{EncodedParameter, ParameterBuffer, ToSql}};
+///
+/// struct AccountId(i64);
+///
+/// impl ToSql for AccountId {
+///     fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
+///         self.0.encode(out)
+///     }
+/// }
+/// ```
 pub trait ToSql {
     /// Supply the OID and either borrow the payload or append bytes to `out`.
     fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error>;

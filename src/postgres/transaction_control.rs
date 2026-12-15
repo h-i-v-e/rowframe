@@ -14,9 +14,13 @@ pub(super) const BEGIN_COMMAND_LEN: usize =
 /// An isolation level for a PostgreSQL transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IsolationLevel {
+    /// Request `READ UNCOMMITTED`. PostgreSQL gives it read-committed semantics.
     ReadUncommitted,
+    /// Each statement sees rows committed before that statement began.
     ReadCommitted,
+    /// Keep the transaction snapshot stable across successive reads.
     RepeatableRead,
+    /// Request a serializable outcome. Conflicting transactions may need a complete retry.
     Serializable,
 }
 

@@ -37,6 +37,24 @@ impl<T> PgArray<T> {
     ///
     /// Nonempty arrays have up to six dimensions, each with positive length.
     /// The product of the lengths must equal the number of supplied elements.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rowframe::postgres::{PgArray, PgArrayDimension};
+    ///
+    /// let values = PgArray::with_dimensions(
+    ///     vec![PgArrayDimension { len: 3, lower_bound: 0 }],
+    ///     vec![Some(2_i32), None, Some(5)],
+    /// )?;
+    /// assert_eq!(values.dimensions()[0].lower_bound, 0);
+    /// assert_eq!(values.elements()[1], None);
+    /// # Ok::<(), rowframe::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for an invalid shape or element count.
     pub fn with_dimensions(
         dimensions: Vec<PgArrayDimension>,
         elements: Vec<T>,

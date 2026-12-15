@@ -39,6 +39,39 @@ const WRITE_CHUNK: usize = 8192;
 ///
 /// Responses borrow the connection until their last use. Dropping a query or
 /// prepare future while the exchange is in progress closes the connection.
+///
+/// # Choosing a query method
+///
+/// - [`query`](Self::query) accepts dynamic SQL and returns raw rows.
+/// - [`query_typed`](Self::query_typed) takes static SQL and defers decoding until iteration.
+/// - [`query_one`](Self::query_one) and [`query_optional`](Self::query_optional) check row count.
+/// - [`query_value`](Self::query_value) reads the first column of the first row.
+///   Use [`query_scalar`](Self::query_scalar) to require exactly one row and column.
+/// - [`query_batches`](Self::query_batches) fetches a large result incrementally.
+///
+/// ```no_run
+/// use rowframe::{Error, postgres::{AsyncPostgresConnection, PostgresCredentials}};
+///
+/// # async fn read() -> Result<(), Error> {
+/// let credentials = PostgresCredentials { user: "app", database: "app", password: None };
+/// let mut bytes = Vec::with_capacity(16 * 1024);
+/// let mut db = AsyncPostgresConnection::connect_tcp(
+///     ("127.0.0.1", 5432), credentials, &mut bytes,
+/// ).await?;
+/// let rows = db.query_typed::<(i64, String)>(
+///     "SELECT id, name FROM account WHERE id > $1 ORDER BY id", &[&42_i64],
+/// ).await?;
+/// for row in rows.rows() {
+///     let (id, name) = row?;
+///     println!("{id} {name}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The example uses plain TCP on loopback. Enable `postgres-async-tls` for
+/// a verified TLS session. Use [`super::PooledPostgresConnection`] to retain a
+/// response while issuing another query on the same connection.
 #[must_use]
 pub struct AsyncPostgresConnection<'buffer, S> {
     pub(super) database: Database<S>,

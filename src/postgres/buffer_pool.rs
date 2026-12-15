@@ -13,6 +13,18 @@ use crate::{Error, Response, RowSource, Rows};
 /// buffer. Clones share the cache group's limits. The buffers themselves stay
 /// with their connections. Without the feature, this handle only sets the
 /// initial capacity of new buffers.
+///
+/// The limits apply to idle buffer reuse. They do not cap the bytes needed
+/// by active queries or results held by the application. Use batch queries
+/// to limit the number of rows received at once.
+///
+/// ```
+/// use rowframe::postgres::BufferPool;
+///
+/// // Share up to eight cache slots and a 4 MiB budget across connections.
+/// let buffers = BufferPool::with_capacity_limit(8, 64 * 1024, 4 * 1024 * 1024);
+/// let for_another_connection = buffers.clone();
+/// ```
 #[derive(Clone)]
 pub struct BufferPool {
     initial_capacity: usize,

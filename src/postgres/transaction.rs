@@ -82,6 +82,31 @@ impl<E: std::error::Error + 'static> std::error::Error for TransactionFinishErro
 /// The guard dereferences to its connection for queries and prepared statements.
 /// Use the guard's methods for transaction control. Dropping the guard closes
 /// the connection if PostgreSQL has yet to report an idle session.
+///
+/// # Finish an operation
+///
+/// [`Self::finish`] commits an `Ok` value or attempts a rollback for an `Err`.
+/// Capture the operation’s result before using `?` so that an error takes
+/// the rollback path while the guard is available.
+///
+/// ```no_run
+/// use rowframe::postgres::PooledPostgresConnection;
+///
+/// # async fn update(db: &mut PooledPostgresConnection<tokio::net::TcpStream>)
+/// #     -> Result<(), Box<dyn std::error::Error>> {
+/// let mut tx = db.begin().await?;
+/// let result = tx.execute_count(
+///     "UPDATE account SET active = false WHERE id = $1", &[&42_i64],
+/// ).await;
+/// let changed = tx.finish(result).await?;
+/// println!("Updated {changed} rows");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Inspect [`TransactionFinishError`] to distinguish an operation error from
+/// a failed commit or an unknown outcome. An unknown commit outcome needs
+/// reconciliation before the operation can be safely retried.
 #[must_use = "commit or roll back the PostgreSQL transaction"]
 pub struct Transaction<'connection, C: TransactionConnection> {
     connection: &'connection mut C,

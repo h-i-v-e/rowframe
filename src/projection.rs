@@ -11,6 +11,40 @@ use crate::{Error, FromSql, Response, Row, Rows};
 /// Tuples of one through twelve owned [`FromSql`] values implement this trait.
 /// Each element decodes one column in order, and the row must have exactly
 /// as many columns as the tuple has elements.
+///
+/// # A borrowed projection
+///
+/// The decoder type identifies the projection. The output lifetime comes
+/// from the row passed to [`from_row`](Self::from_row). Check the width before
+/// consuming fields so a changed projection fails even when its prefix fits.
+///
+/// ```
+/// use rowframe::{Error, FromRow, Row, RowSource};
+///
+/// struct Account;
+///
+/// impl FromRow for Account {
+///     type Output<'row> = (i64, Option<&'row str>);
+///
+///     fn from_row<'row>(row: Row<'row>) -> Result<Self::Output<'row>, Error> {
+///         row.require_field_count(2)?;
+///         let mut fields = row.fields();
+///         let id = fields.decode_next()?;
+///         let name = fields.decode_next()?;
+///         fields.next().transpose()?;
+///         Ok((id, name))
+///     }
+/// }
+///
+/// fn print_accounts(source: impl RowSource) -> Result<(), Error> {
+///     let accounts = source.into_typed::<Account>();
+///     for account in accounts.rows() {
+///         let (id, name) = account?;
+///         println!("{id} {name:?}");
+///     }
+///     Ok(())
+/// }
+/// ```
 pub trait FromRow {
     /// The decoded value. Use the row lifetime for fields borrowed from the result.
     /// An owned type can set this to `Self`.

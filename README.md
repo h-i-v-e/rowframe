@@ -444,3 +444,8 @@ The opt-in network tests use `ROWFRAME_PG_TCP` (`host:port`), `ROWFRAME_PG_USER`
 ```sh
 cargo test --features postgres-async-tls --test network tls -- --ignored
 ```
+
+## License
+
+This crate is licensed under [Zero-Clause BSD (0BSD)](https://opensource.org/license/0bsd).
+The full text is in `LICENSE`.

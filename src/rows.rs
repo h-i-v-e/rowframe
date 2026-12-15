@@ -4,6 +4,11 @@ use crate::field::FieldFormats;
 use crate::{Error, Field, FromSql};
 
 /// A query response that borrows its result bytes.
+///
+/// Each call to [`Self::rows`] starts a new traversal over the same bytes.
+/// No row index is built. [`Self::row_count`] traverses the frames, so prefer
+/// a single pass when consuming all rows. A row or field can outlive this
+/// wrapper while the underlying buffer remains borrowed.
 #[derive(Debug)]
 pub struct Response<'a> {
     bytes: &'a [u8],

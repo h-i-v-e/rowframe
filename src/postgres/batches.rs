@@ -19,6 +19,28 @@ use crate::{Error, FromRow, Response, TypedResponse, validate_sql};
 /// largest batch. Read through `None` or call [`Self::close`] to leave the
 /// connection synchronized. Dropping the reader while its portal is suspended
 /// or cancelling in-flight I/O closes the connection.
+///
+/// # Example
+///
+/// The limit counts rows, so a batch containing large values can still use
+/// substantial memory. Use a positive size no greater than `i32::MAX`.
+///
+/// ```no_run
+/// use std::num::NonZeroU32;
+/// use rowframe::{Error, postgres::PooledPostgresConnection};
+///
+/// # async fn scan(db: &mut PooledPostgresConnection<tokio::net::TcpStream>) -> Result<(), Error> {
+/// let limit = NonZeroU32::new(256).unwrap();
+/// let mut reader = db.query_batches("SELECT id FROM account ORDER BY id", &[], limit).await?;
+/// while let Some(batch) = reader.next_batch().await? {
+///     for row in batch.rows() {
+///         let id: i64 = row.fields().decode_next()?;
+///         println!("{id}");
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[must_use = "read the batches or close the PostgreSQL portal"]
 pub struct PostgresRowBatches<'connection, S> {
     database: &'connection mut Database<S>,

@@ -25,21 +25,37 @@ const MAX_DEPTH: usize = 128;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum GeometryType {
+    /// A single position or an empty point.
     Point,
+    /// An ordered path of straight segments.
     LineString,
+    /// A surface bounded by an exterior ring and optional interior rings.
     Polygon,
+    /// A collection of points.
     MultiPoint,
+    /// A collection of line strings.
     MultiLineString,
+    /// A collection of polygons.
     MultiPolygon,
+    /// A collection whose child geometries can have different types.
     GeometryCollection,
+    /// A path made of circular arcs defined by overlapping triples of positions.
     CircularString,
+    /// A connected path composed of straight or circular sections.
     CompoundCurve,
+    /// A surface whose boundary rings can contain curves.
     CurvePolygon,
+    /// A collection of curves, including linear and circular paths.
     MultiCurve,
+    /// A collection of surfaces that may have curved boundaries.
     MultiSurface,
+    /// A surface composed of polygonal faces.
     PolyhedralSurface,
+    /// A triangulated irregular network of triangle faces.
     Tin,
+    /// A surface bounded by a single triangular ring.
     Triangle,
+    /// A non-uniform rational B-spline curve with control points and knots.
     NurbsCurve,
 }
 
@@ -130,9 +146,13 @@ impl GeometryType {
 /// The ordinates present in a PostGIS geometry.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Dimensions {
+    /// Two spatial ordinates, X and Y.
     Xy,
+    /// X and Y plus an elevation Z.
     Xyz,
+    /// X and Y plus a measure M.
     Xym,
+    /// X and Y with both elevation Z and measure M.
     Xyzm,
 }
 
@@ -188,9 +208,13 @@ impl Dimensions {
 /// A position in the coordinate order used by EWKB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Coordinate {
+    /// First spatial ordinate in the geometry’s coordinate reference system.
     pub x: f64,
+    /// Second spatial ordinate in the geometry’s coordinate reference system.
     pub y: f64,
+    /// Elevation, present for XYZ and XYZM coordinates.
     pub z: Option<f64>,
+    /// Application-defined measure, present for XYM and XYZM coordinates.
     pub m: Option<f64>,
 }
 

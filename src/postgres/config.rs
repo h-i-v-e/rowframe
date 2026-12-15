@@ -24,7 +24,9 @@ use crate::Error;
 /// A PostgreSQL TCP host or the directory containing a Unix socket.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PostgresHost {
+    /// DNS name or IP address for a TCP connection.
     Tcp(String),
+    /// Directory containing the PostgreSQL socket. The port supplies the socket filename.
     Unix(PathBuf),
 }
 
@@ -33,35 +35,68 @@ pub enum PostgresHost {
 /// The caller resolves trust material and makes an explicit transport choice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PostgresSslMode {
+    /// Reject a TLS transport for this endpoint.
     Disable,
+    /// Accept either transport. The caller explicitly selects which one to use.
     Allow,
+    /// Express a preference for TLS. The caller chooses the transport without an automatic fallback.
     Prefer,
+    /// Reject plaintext. The supplied TLS configuration determines trust.
     Require,
+    /// Request certificate verification. The caller supplies the trust configuration.
     VerifyCa,
+    /// Request certificate and hostname verification using the configured TCP host.
     VerifyFull,
 }
 
 /// Application defaults for values omitted from a PostgreSQL URL.
 #[derive(Default)]
 pub struct PostgresConnectionDefaults {
+    /// Port when the URL omits one. With neither value present, the port is 5432.
     pub port: Option<u16>,
+    /// Database when neither a URL path nor a `dbname` option supplies one.
     pub database: Option<String>,
+    /// Initial server options. URL options are appended to this string.
     pub options: Option<String>,
+    /// Session name when no `application_name` appears in the URL.
     pub application_name: Option<String>,
 }
 
 /// Owned connection settings. A URL may contain a password and should be
 /// handled with the same care as other credentials.
+///
+/// Parsing a URL resolves values and validates the endpoint. It does not
+/// open a connection or load certificates. Choose a [`PostgresTransport`]
+/// when constructing [`PostgresConnectionConfig`].
+///
+/// ```
+/// use rowframe::postgres::{PostgresConnectionOptions, PostgresHost, PostgresSslMode};
+///
+/// let opts: PostgresConnectionOptions =
+///     "postgresql://reader@db.example.org:5433/app?sslmode=verify-full".parse()?;
+/// assert_eq!(opts.host, PostgresHost::Tcp("db.example.org".into()));
+/// assert_eq!(opts.port, 5433);
+/// assert_eq!(opts.ssl_mode, Some(PostgresSslMode::VerifyFull));
+/// # Ok::<(), rowframe::Error>(())
+/// ```
 pub struct PostgresConnectionOptions {
+    /// Server name or socket directory. A TCP host also supplies the TLS identity.
     pub host: PostgresHost,
     /// Connect directly to this IP while retaining `host` as the TLS identity.
     pub hostaddr: Option<IpAddr>,
+    /// TCP port or port suffix in the Unix socket filename.
     pub port: u16,
+    /// PostgreSQL role used during startup.
     pub user: String,
+    /// Initial database. The connection factory uses the role name when absent.
     pub database: Option<String>,
+    /// Decoded password bytes. Treat these as credentials and keep them out of logs.
     pub password: Option<Vec<u8>>,
+    /// Server startup options assembled from the defaults and the URL.
     pub options: Option<String>,
+    /// Session identifier sent to PostgreSQL for monitoring.
     pub application_name: Option<String>,
+    /// URL transport policy checked by [`PostgresConnectionConfig::new`].
     pub ssl_mode: Option<PostgresSslMode>,
     /// A trust bundle location from the URL. The caller loads and validates it.
     pub ssl_root_cert: Option<PathBuf>,

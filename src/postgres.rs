@@ -1,4 +1,49 @@
-//! PostgreSQL connections, wire formats and parameter types.
+//! PostgreSQL sessions, parameter encoders and result formats.
+//!
+//! # Connect and prepare
+//!
+//! On Unix, pass a complete socket filename to `PostgresConnection::connect_unix`.
+//! For network connections choose a TCP or TLS constructor and supply
+//! [`PostgresCredentials`]. The direct connection borrows the receive vector
+//! for its lifetime. Give it an initial capacity suitable for a typical result.
+//!
+//! ```no_run
+//! # #[cfg(unix)]
+//! # {
+//! use rowframe::{Connection, Statement, postgres::PostgresConnection};
+//!
+//! let mut buffer = Vec::with_capacity(64 * 1024);
+//! let mut db = PostgresConnection::connect_unix(
+//!     "/tmp/.s.PGSQL.5432", "app", "app", &mut buffer,
+//! )?;
+//! let mut statement = db.prepare("SELECT $1::bigint + 1")?;
+//! for id in [10_i64, 20] {
+//!     let next: i64 = statement.query_scalar(&[&id])?;
+//!     assert_eq!(next, id + 1);
+//! }
+//! # }
+//! # Ok::<(), rowframe::Error>(())
+//! ```
+//!
+//! # Wire types
+//!
+//! Ordinary queries request binary results. Select [`PostgresFormat`] or
+//! [`PostgresFormats`] on the raw interfaces when a codec needs text or a
+//! mix of formats. Match each Rust decoder to the SQL expression. Equal
+//! payload widths alone cannot distinguish many PostgreSQL types.
+//!
+//! Use [`ParamType`] and [`types`] to describe inputs explicitly. An encoder
+//! can borrow value bytes or write to a reusable [`ParameterBuffer`].
+//! Inspect [`PostgresError::sqlstate`] for structured server failures.
+//!
+//! # Asynchronous sessions
+//!
+//! The `postgres-async` feature provides `AsyncPostgresConnection` for a
+//! caller-owned vector and `PooledPostgresConnection` for detachable results.
+//! Both have a per-session prepared statement cache for static SQL. Use a
+//! dedicated `PostgresListener` for notifications. Finish transactions and
+//! close suspended batch readers before reusing a session. Cancelling a query
+//! during an exchange can close the connection to preserve protocol safety.
 
 #[cfg(feature = "postgres-array")]
 mod array;

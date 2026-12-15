@@ -37,6 +37,28 @@ use crate::{Error, FromSql, Response, RowSource, Rows, projection};
 /// can return to this connection under the limits set by [`BufferPool`] when
 /// the `postgres-buffer-pool` feature is enabled.
 /// A dropped in-flight exchange closes the connection.
+///
+/// # Retain one result across another query
+///
+/// [`Self::query`] lends the active buffer. Use [`PooledResponseRef::take_buffer`]
+/// only for results that must stay alive while the connection is reused.
+/// The next exchange will acquire a replacement buffer if needed.
+///
+/// ```no_run
+/// use rowframe::{Error, postgres::PooledPostgresConnection};
+///
+/// # async fn read(db: &mut PooledPostgresConnection<tokio::net::TcpStream>) -> Result<(), Error> {
+/// let first = db.query("SELECT 'first'::text", &[]).await?.take_buffer()?;
+/// let next: i64 = db.query_scalar("SELECT 2::bigint", &[]).await?;
+/// let row = first.rows().next().unwrap();
+/// let label: &str = row.fields().decode_next()?;
+/// assert_eq!((label, next), ("first", 2));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The buffer cache and a pool of physical connections have separate
+/// lifetimes. The `postgres-deadpool` feature adds the latter.
 #[must_use]
 pub struct PooledPostgresConnection<S> {
     pub(super) database: Database<S>,

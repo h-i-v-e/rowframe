@@ -51,6 +51,22 @@ impl PostgresNotification {
 ///
 /// On a receive error, open a new listener, subscribe again, and then check
 /// durable work in the database before waiting for more notifications.
+///
+/// Notifications are transient. Subscribe before checking the current
+/// state on a separate query connection, then use each notification as
+/// a reason to check for work again.
+///
+/// ```no_run
+/// use rowframe::{Error, postgres::PostgresListener};
+///
+/// # async fn wait(listener: &mut PostgresListener<tokio::net::TcpStream>) -> Result<(), Error> {
+/// listener.listen("account_changed").await?;
+/// let event = listener.recv().await?;
+/// println!("{} {}", event.channel(), event.payload());
+/// listener.unlisten("account_changed").await?;
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub struct PostgresListener<S> {
     database: Database<S>,

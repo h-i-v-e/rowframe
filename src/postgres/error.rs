@@ -4,6 +4,21 @@ use super::ParamType;
 use crate::Error;
 
 /// An error specific to a PostgreSQL connection or server.
+///
+/// Use [`crate::Error::as_postgres`] to inspect an error without parsing
+/// its message. For example, a uniqueness conflict can identify the exact
+/// constraint. Treat [`Self::CommitOutcomeUnknown`] separately. Verify the
+/// outcome of the original operation before considering a retry.
+///
+/// ```
+/// use rowframe::Error;
+///
+/// fn is_duplicate_email(error: &Error) -> bool {
+///     error.as_postgres().is_some_and(|pg| {
+///         pg.is_unique_violation() && pg.constraint() == Some("account_email_key")
+///     })
+/// }
+/// ```
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PostgresError {
@@ -25,8 +40,11 @@ pub enum PostgresError {
     TlsConfiguration(&'static str),
     /// An encoded parameter has a different OID from the explicit declaration.
     ParameterType {
+        /// Zero-based position in the parameter slice.
         parameter: usize,
+        /// Type declared for the statement slot.
         expected: ParamType,
+        /// Type selected by the value’s encoder.
         actual: ParamType,
     },
     /// PostgreSQL rejected an operation.

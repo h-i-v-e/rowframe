@@ -3,6 +3,10 @@ name = "rowframe"
 version = "0.1.0"
 edition = "2024"
 description = "Low-level PostgreSQL queries with borrowed rows and reusable result buffers"
+license = "0BSD"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["postgres-buffer-pool"]

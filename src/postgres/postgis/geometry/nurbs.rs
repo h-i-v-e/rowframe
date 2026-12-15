@@ -3,6 +3,7 @@ use super::{ByteOrder, Coordinate, Dimensions, FusedIterator, GeometryRef, Sourc
 /// A NURBS control point and its optional explicit weight.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ControlPoint {
+    /// Position of this control point, including any Z and M ordinates.
     pub coordinate: Coordinate,
     /// In the absence of an explicit weight, the point has weight 1.
     pub weight: Option<f64>,
