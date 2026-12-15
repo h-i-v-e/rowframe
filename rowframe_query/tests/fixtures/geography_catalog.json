@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "namespaces": ["public"],
+  "types": [
+    {"schema": "public", "name": "geography", "enum_labels": null}
+  ],
+  "relations": [
+    {
+      "schema": "public",
+      "name": "site",
+      "kind": "table",
+      "columns": [
+        {
+          "name": "slug",
+          "nullable": false,
+          "type": {"kind": "builtin", "name": "text", "spelling": "text", "array": false}
+        },
+        {
+          "name": "location",
+          "nullable": true,
+          "type": {"kind": "custom", "schema": "public", "name": "geography", "array": false}
+        }
+      ],
+      "keys": [
+        {"name": "site_slug_key", "kind": "unique_constraint", "columns": ["slug"]}
+      ]
+    }
+  ]
+}
