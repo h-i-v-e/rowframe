@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::postgres::query_routines::RoutineSignature;
 use crate::postgres::types::CustomTypes;
 use crate::query::{Analyzer, ExprType, QueryTypeError, type_mismatch};
@@ -6,7 +8,7 @@ use crate::schema::ColumnType;
 use super::{catalog, types};
 
 pub(super) struct Candidate<'a> {
-    pub args: Vec<TypeId<'a>>,
+    pub args: Cow<'a, [TypeId<'a>]>,
     pub result: CandidateResult<'a>,
     pub variadic: Variadic,
     pub search_position: usize,
@@ -30,7 +32,7 @@ impl Variadic {
 pub(super) enum CandidateResult<'a> {
     Builtin {
         data_type: &'static str,
-        columns: &'static str,
+        columns: catalog::OutputColumns,
         kind: catalog::FunctionKind,
     },
     Registered(&'a ColumnType),
@@ -55,7 +57,7 @@ impl<'a> TypeId<'a> {
         }
     }
 
-    fn catalog(self) -> Option<catalog::PgType> {
+    fn catalog(self) -> Option<&'static catalog::PgType> {
         self.builtin().and_then(catalog::pg_type)
     }
 
@@ -99,12 +101,12 @@ impl PartialEq for TypeId<'_> {
 }
 
 impl Candidate<'_> {
-    pub(super) fn operator(args: &'static str, result: &'static str) -> Self {
+    pub(super) fn operator(args: catalog::Inputs, result: &'static str) -> Self {
         Self {
-            args: args.split_ascii_whitespace().map(TypeId::Builtin).collect(),
+            args: Cow::Borrowed(args),
             result: CandidateResult::Builtin {
                 data_type: result,
-                columns: "",
+                columns: &[],
                 kind: catalog::FunctionKind::Regular,
             },
             variadic: Variadic::None,

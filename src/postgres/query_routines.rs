@@ -287,7 +287,7 @@ fn ddl_type(data_type: &DataType, model: &model::Schema, routines: &QueryRoutine
             if let Some((schema, name)) = name_parts(name) {
                 let spelling = data_type.to_string();
                 return if let Some(schema) = schema.filter(|schema| {
-                    schema != "pg_catalog" || super::types::builtin_type_row(&name).is_none()
+                    schema != "pg_catalog" || super::types::pg_type(&name).is_none()
                 }) {
                     ColumnType::PostgresSpecific(canonical_name(&schema, &name))
                 } else {

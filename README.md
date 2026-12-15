@@ -109,7 +109,7 @@ assert_eq!(sqlite_columns, columns);
 
 The analyzer binds names within joins, nested queries and CTEs, resolves compound query output by position, and supports `INSERT`, `UPDATE`, and `DELETE` projections with `RETURNING`. Type inference covers literals, casts, operators, conditional expressions, common window and aggregate functions, and built-in signatures. It reports unsupported SQL, unknown or ambiguous references, missing output aliases, and unresolved result types as `QueryTypeError`. Use `infer_columns_with_options` for placeholder type hints. PostgreSQL also accepts a schema search path and additional scalar function signatures.
 
-PostgreSQL built-in metadata comes from the PostgreSQL 18 bootstrap catalog. SQLite built-ins follow the bundled SQLite version. Both analyzers bind schema tables, derived queries, and CTEs as `FROM` sources. Mutually recursive CTEs and expression wildcards produce unsupported-construct errors.
+PostgreSQL built-in metadata comes from the [PostgreSQL 18.0 bootstrap catalog](#regenerate-postgresql-built-ins). SQLite built-ins follow the bundled SQLite version. Both analyzers bind schema tables, derived queries, and CTEs as `FROM` sources. Mutually recursive CTEs and expression wildcards produce unsupported-construct errors.
 
 PostgreSQL also binds functions in `FROM`, including correlated calls, `WITH ORDINALITY`, and `ROWS FROM`. The analyzer uses the selected overload to determine the result shape. A function can return one scalar column, declared output columns, or the fields of a named composite type. An anonymous `record` result needs a typed column list at the call site. The analyzer checks `COLLATE` syntax and built-in type compatibility without looking up collation names on a server. Use a catalog snapshot to expand system row types such as `pg_catalog.pg_class`, whose fields depend on the server version.
 
@@ -121,6 +121,20 @@ FROM unnest($1::bigint[]) WITH ORDINALITY AS entry(value, position)
 Function output columns are conservatively nullable. The ordinal is non-null for rows emitted by the function. Outer joins can introduce nulls, and `ROWS FROM` and multi-array `unnest` can pad shorter results with nulls. Function sources do not imply a single-row bound.
 
 Use the same `SqliteOptions` as the migration when analyzing a translated SQLite schema. Direct SQLite references report types from the declaration or selected storage representation. SQLite values can vary by row in ordinary tables. When an expression can return different storage classes, or its result type depends on an untyped column, `infer_columns` returns a type error. Use an explicit cast to choose a representation. [SQLite typing rules](https://www.sqlite.org/datatype3.html)
+
+### Regenerate PostgreSQL built-ins
+
+Cargo builds use checked-in Rust tables. They need no running database, PostgreSQL source checkout, or generator. The analyzer looks up overloaded functions and operators by name and borrows their argument types directly. The built-in version stays fixed when you change database servers.
+
+To regenerate, use Perl and a clean PostgreSQL source tree at `REL_18_0`. The generator verifies the source digest before loading PostgreSQL's `Catalog.pm`. It reads the bootstrap types, routines, aggregates, operators, casts, and ranges, then applies argument names and defaults from `system_functions.sql`. Routines with `internal` or `cstring` inputs are excluded.
+
+```sh
+perl tools/generate-postgres-catalog.pl /path/to/postgresql-18.0
+perl tools/generate-postgres-catalog.pl --check /path/to/postgresql-18.0
+cargo test --locked --no-default-features --features postgres-offline
+```
+
+`--check` fails if the generated Rust or PostgreSQL license differs. For an upgrade, verify the new upstream release, review changes to the catalog formats and SQL definitions, update the pinned tag and digest in the generator, and review the regenerated diff.
 
 ### Analyze queries against a PostgreSQL catalog snapshot
 

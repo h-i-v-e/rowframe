@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause,
     FunctionArguments, ObjectName, ObjectNamePart, Value, WindowFrameBound, WindowType,
@@ -98,7 +100,7 @@ impl ExpressionContext<'_, '_> {
             for signature in catalog::functions(&name) {
                 if !function_kind_matches(signature.kind, function, inline_order, distinct, star)
                     || (signature.kind == FunctionKind::Ordered
-                        && signature.direct_args != direct_count)
+                        && signature.details.direct_args != direct_count)
                     || (signature.kind == FunctionKind::Hypothetical
                         && direct_count != function.within_group.len())
                     || (name == "count" && !star && inputs.is_empty())
@@ -232,13 +234,10 @@ impl ExpressionContext<'_, '_> {
         let record = data_type.postgres_base_type_name() == Some("record");
         let name = match resolution.declaration() {
             CandidateResult::Builtin { columns, .. } => {
-                let columns = columns.split_ascii_whitespace().map(|column| {
-                    column
-                        .split_once(':')
-                        .expect("catalog output column name:type")
-                });
-                if record && columns.clone().take(2).count() == 2 {
+                if record && columns.len() >= 2 {
                     return columns
+                        .iter()
+                        .copied()
                         .map(|(name, data_type)| {
                             resolution
                                 .builtin_column(data_type)
@@ -247,7 +246,7 @@ impl ExpressionContext<'_, '_> {
                         .collect::<Result<Vec<_>>>()
                         .map(TableFunctionResult::Columns);
                 }
-                columns.map(|(name, _)| name).next()
+                columns.first().map(|&(name, _)| name)
             }
             CandidateResult::Routine(signature) => {
                 let columns = signature.result.columns.as_deref().unwrap_or_default();
@@ -644,7 +643,7 @@ impl ExpressionContext<'_, '_> {
                 continue;
             }
             candidates.push(Candidate {
-                args,
+                args: Cow::Owned(args),
                 result: CandidateResult::Registered(&function.output),
                 variadic: Variadic::None,
                 search_position,
@@ -749,28 +748,24 @@ fn function_kind_matches(
 }
 
 fn builtin_candidate<'a>(
-    signature: Signature,
+    signature: &'static Signature,
     supplied_names: &ArgumentNames,
     search_position: usize,
 ) -> Option<Candidate<'a>> {
-    let mut args: Vec<_> = signature
-        .args
-        .split_ascii_whitespace()
-        .map(TypeId::Builtin)
-        .collect();
-    let minimum = args.len() - signature.default_count;
+    let details = signature.details;
+    let mut args = Cow::Borrowed(signature.args);
     let variadic = candidate_arguments(
         &mut args,
         supplied_names,
-        signature.named_args.split_ascii_whitespace().map(Some),
-        minimum,
-        signature.variadic.map(TypeId::Builtin),
+        details.named_args.iter().copied().map(Some),
+        signature.args.len() - details.default_count,
+        details.variadic.map(TypeId::Builtin),
     )?;
     Some(Candidate {
         args,
         result: CandidateResult::Builtin {
             data_type: signature.result,
-            columns: signature.output_columns,
+            columns: details.output_columns,
             kind: signature.kind,
         },
         variadic,
@@ -783,11 +778,13 @@ fn routine_candidate<'a>(
     supplied_names: &ArgumentNames,
     search_position: usize,
 ) -> Option<Candidate<'a>> {
-    let mut args: Vec<_> = signature
-        .args
-        .iter()
-        .map(|arg| TypeId::declared(&arg.data_type))
-        .collect();
+    let mut args = Cow::Owned(
+        signature
+            .args
+            .iter()
+            .map(|arg| TypeId::declared(&arg.data_type))
+            .collect(),
+    );
     let minimum = signature
         .args
         .iter()
@@ -814,7 +811,7 @@ fn routine_candidate<'a>(
 }
 
 fn candidate_arguments<'a>(
-    args: &mut Vec<TypeId<'a>>,
+    args: &mut Cow<'a, [TypeId<'a>]>,
     supplied: &ArgumentNames,
     declared_names: impl Iterator<Item = Option<&'a str>>,
     minimum: usize,
@@ -850,7 +847,7 @@ fn candidate_arguments<'a>(
         if !used[..minimum].iter().all(|matched| *matched) {
             return None;
         }
-        *args = reordered;
+        *args = Cow::Owned(reordered);
         if supplied.explicit_variadic && last_position + 1 != count {
             return Some(Variadic::Misplaced);
         }
@@ -858,11 +855,15 @@ fn candidate_arguments<'a>(
         && count >= args.len()
         && let Some(variadic) = variadic
     {
+        let args = args.to_mut();
         args.pop();
         args.resize(count, variadic);
         return Some(Variadic::Expanded);
     } else if count >= minimum && count <= args.len() {
-        args.truncate(count);
+        match args {
+            Cow::Borrowed(slice) => *slice = &slice[..count],
+            Cow::Owned(args) => args.truncate(count),
+        }
     } else {
         return None;
     }
@@ -893,5 +894,20 @@ fn function_column(name: &str, data_type: ColumnType) -> Projection {
         ty: ExprType::Known(data_type),
         span: None,
         nullable: true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn positional_builtins_borrow_their_argument_types() {
+    let signature = catalog::functions("make_interval").next().unwrap();
+    for count in 0..=signature.args.len() {
+        let names = ArgumentNames {
+            count,
+            ..ArgumentNames::default()
+        };
+        let candidate = builtin_candidate(signature, &names, 0).unwrap();
+        assert!(matches!(candidate.args, Cow::Borrowed(_)));
+        assert_eq!(&*candidate.args, &signature.args[..count]);
     }
 }

@@ -1,118 +1,61 @@
-//! Offline signatures extracted from the PostgreSQL 18.0 bootstrap catalog.
-//!
-//! Sources in the upstream `REL_18_0` tag are `src/include/catalog/pg_type.dat`,
-//! `pg_proc.dat`, `pg_operator.dat`, `pg_cast.dat`, `pg_range.dat`,
-//! `pg_aggregate.dat` and `src/backend/catalog/system_functions.sql`.
-//! See `catalog/COPYRIGHT` for the PostgreSQL license.
+//! Offline PostgreSQL signatures. Regenerate with tools/generate-postgres-catalog.pl.
+//! See catalog/COPYRIGHT for the PostgreSQL license.
 
-use std::sync::OnceLock;
+use super::overload::TypeId::{self, Builtin};
+pub(super) use crate::postgres::types::{PgType, pg_type};
+use FunctionKind::*;
 
-use crate::postgres::types::builtin_type_row;
-
-struct Table {
-    data: &'static str,
-    rows: OnceLock<Vec<&'static str>>,
-}
-
-impl Table {
-    const fn new(data: &'static str) -> Self {
-        Self {
-            data,
-            rows: OnceLock::new(),
-        }
-    }
-
-    fn matching<'a>(
-        &'a self,
-        key: &str,
-    ) -> impl Iterator<Item = std::str::Split<'static, char>> + use<'a> {
-        let rows = self.rows.get_or_init(|| self.data.lines().collect());
-        let row_key = |row: &&'static str| row.split_once('\t').expect("catalog row key").0;
-        let start = rows.partition_point(|row| row_key(row) < key);
-        let count = rows[start..].partition_point(|row| row_key(row) == key);
-        rows[start..start + count].iter().map(|row| row.split('\t'))
-    }
-}
-
-static FUNCTIONS: Table = Table::new(include_str!("catalog/functions.tsv"));
-static OPERATORS: Table = Table::new(include_str!("catalog/operators.tsv"));
-static CASTS: Table = Table::new(include_str!("catalog/casts.tsv"));
-static RANGES: &str = include_str!("catalog/ranges.tsv");
-
-pub(super) struct PgType {
-    pub name: &'static str,
-    pub category: u8,
-    pub preferred: bool,
-    pub pseudo: bool,
-    pub array: Option<&'static str>,
-    pub element: Option<&'static str>,
-}
-
-pub(super) fn pg_type(name: &str) -> Option<PgType> {
-    let mut fields = builtin_type_row(name)?.split('\t');
-    let name = fields.next()?;
-    let category = fields.next()?.as_bytes()[0];
-    Some(PgType {
-        name,
-        category: category.to_ascii_uppercase(),
-        preferred: category.is_ascii_lowercase(),
-        pseudo: fields.next()? == "p",
-        array: fields.next().filter(|field| !field.is_empty()),
-        element: fields.next().filter(|field| !field.is_empty()),
-    })
-}
+pub(super) type Inputs = &'static [TypeId<'static>];
+pub(super) type OutputColumns = &'static [(&'static str, &'static str)];
+type Operator = (Inputs, &'static str);
+type Cast = ((&'static str, &'static str), (Coercion, bool));
 
 pub(super) struct Signature {
-    pub args: &'static str,
+    pub args: Inputs,
     pub result: &'static str,
-    pub variadic: Option<&'static str>,
     pub kind: FunctionKind,
+    pub details: &'static Details,
+}
+
+// Keep uncommon metadata out of the thousands of simple signatures.
+pub(super) struct Details {
+    pub variadic: Option<&'static str>,
     pub default_count: usize,
-    pub named_args: &'static str,
+    pub named_args: &'static [&'static str],
     pub direct_args: usize,
-    // Space-separated name:type pairs extracted from pg_proc OUT, INOUT and TABLE arguments.
-    pub output_columns: &'static str,
+    pub output_columns: OutputColumns,
+}
+
+const EMPTY: Details = Details {
+    variadic: None,
+    default_count: 0,
+    named_args: &[],
+    direct_args: 0,
+    output_columns: &[],
+};
+
+const fn signature(
+    args: Inputs,
+    result: &'static str,
+    kind: FunctionKind,
+    details: &'static Details,
+) -> Signature {
+    Signature {
+        args,
+        result,
+        kind,
+        details,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FunctionKind {
     Regular,
-    // The signature table uses "s" for ordinary functions with pg_proc.proretset.
     SetReturning,
     Aggregate,
     Window,
     Ordered,
     Hypothetical,
-}
-
-pub(super) fn functions(name: &str) -> impl Iterator<Item = Signature> + use<> {
-    FUNCTIONS.matching(name).filter_map(|mut fields| {
-        fields.next()?;
-        Some(Signature {
-            args: fields.next()?,
-            result: fields.next()?,
-            variadic: fields.next().filter(|field| !field.is_empty()),
-            kind: match fields.next()? {
-                "s" => FunctionKind::SetReturning,
-                "a" => FunctionKind::Aggregate,
-                "w" => FunctionKind::Window,
-                "o" => FunctionKind::Ordered,
-                "h" => FunctionKind::Hypothetical,
-                _ => FunctionKind::Regular,
-            },
-            default_count: fields.next()?.parse().ok()?,
-            named_args: fields.next()?,
-            direct_args: fields.next()?.parse().ok()?,
-            output_columns: fields.next().unwrap_or_default(),
-        })
-    })
-}
-
-pub(super) fn operators(name: &str) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
-    OPERATORS.matching(name).filter_map(|mut fields| {
-        fields.next()?;
-        Some((fields.next()?, fields.next()?))
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,36 +65,78 @@ pub(super) enum Coercion {
     Explicit,
 }
 
-pub(super) fn cast(source: &str, target: &str) -> Option<(Coercion, bool)> {
-    CASTS.matching(source).find_map(|mut fields| {
-        fields.next()?;
-        (fields.next()? == target).then_some(())?;
-        let context = match fields.next()? {
-            "i" => Coercion::Implicit,
-            "a" => Coercion::Assignment,
-            "e" => Coercion::Explicit,
-            _ => return None,
-        };
-        Some((context, fields.next()? == "b"))
-    })
-}
-
 pub(super) struct Range {
     pub range: &'static str,
     pub subtype: &'static str,
     pub multirange: &'static str,
 }
 
-pub(super) fn range(name: &str) -> Option<Range> {
-    RANGES.lines().find_map(|line| {
-        let mut fields = line.split('\t');
-        let range = fields.next()?;
-        let subtype = fields.next()?;
-        let multirange = fields.next()?;
-        (range == name || multirange == name).then_some(Range {
-            range,
-            subtype,
-            multirange,
-        })
-    })
+include!("catalog/builtins.rs");
+
+fn overloads<T>(groups: &'static [(&str, &[T])], name: &str) -> &'static [T] {
+    groups
+        .binary_search_by_key(&name, |row| row.0)
+        .map_or(&[], |index| groups[index].1)
+}
+
+pub(super) fn functions(name: &str) -> std::slice::Iter<'static, Signature> {
+    overloads(FUNCTIONS, name).iter()
+}
+
+pub(super) fn operators(name: &str) -> impl Iterator<Item = Operator> + use<> {
+    overloads(OPERATORS, name).iter().copied()
+}
+
+pub(super) fn cast(source: &str, target: &str) -> Option<(Coercion, bool)> {
+    let index = CASTS
+        .binary_search_by_key(&(source, target), |row| row.0)
+        .ok()?;
+    Some(CASTS[index].1)
+}
+
+pub(super) fn range(name: &str) -> Option<&'static Range> {
+    RANGES
+        .iter()
+        .find(|row| row.range == name || row.multirange == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_keys_are_strictly_sorted() {
+        assert!(FUNCTIONS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(OPERATORS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(CASTS.is_sorted_by(|a, b| a.0 < b.0));
+    }
+
+    #[test]
+    fn generated_signatures_are_consistent() {
+        for &(name, signatures) in FUNCTIONS {
+            assert!(!signatures.is_empty());
+            for signature in signatures {
+                let args = signature.args;
+                let details = signature.details;
+                assert!(details.default_count <= args.len(), "{name}");
+                assert!(details.direct_args <= args.len(), "{name}");
+                assert!(
+                    details.named_args.is_empty() || details.named_args.len() == args.len(),
+                    "{name}"
+                );
+                assert!(
+                    args.iter()
+                        .all(|arg| matches!(arg, Builtin(ty) if pg_type(ty).is_some())),
+                    "{name}"
+                );
+                assert!(pg_type(signature.result).is_some(), "{name}");
+                for &(_, ty) in details.output_columns {
+                    assert!(pg_type(ty).is_some(), "{name} returns unknown {ty}");
+                }
+                if let Some(ty) = details.variadic {
+                    assert!(!args.is_empty() && pg_type(ty).is_some(), "{name}");
+                }
+            }
+        }
+    }
 }

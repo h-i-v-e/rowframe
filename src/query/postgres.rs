@@ -412,10 +412,8 @@ impl ExpressionContext<'_, '_> {
             return Ok(Resolved::EnumComparison(argument.clone()));
         }
         let candidates = catalog::operators(name)
-            .filter_map(|(args, result)| {
-                let candidate = Candidate::operator(args, result);
-                (candidate.args.len() == inputs.len()).then_some(candidate)
-            })
+            .filter(|(args, _)| args.len() == inputs.len())
+            .map(|(args, result)| Candidate::operator(args, result))
             .collect();
         overload::resolve(self.analyzer, name, inputs, candidates, Overload::Operator)
     }

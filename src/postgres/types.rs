@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    sync::OnceLock,
 };
 
 use sqlparser::ast::{
@@ -59,19 +58,28 @@ enum TypeModifiers<'a> {
     Number(u64),
 }
 
-pub(crate) fn builtin_type_row(name: &str) -> Option<&'static str> {
-    static ROWS: OnceLock<Vec<&'static str>> = OnceLock::new();
-    let rows = ROWS.get_or_init(|| {
-        include_str!("../query/postgres/catalog/types.tsv")
-            .lines()
-            .collect()
-    });
-    let index = rows
-        .binary_search_by_key(&name, |row| {
-            row.split_once('\t').expect("type catalog row").0
-        })
-        .ok()?;
-    Some(rows[index])
+// Migration-only builds use the name, query analysis also uses the type metadata.
+#[cfg_attr(
+    not(all(
+        feature = "query-analysis",
+        any(feature = "postgres", feature = "postgres-offline")
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct PgType {
+    pub name: &'static str,
+    pub category: u8,
+    pub preferred: bool,
+    pub pseudo: bool,
+    pub array: Option<&'static str>,
+    pub element: Option<&'static str>,
+}
+
+include!("types/builtins.rs");
+
+pub(crate) fn pg_type(name: &str) -> Option<&'static PgType> {
+    let index = TYPES.binary_search_by_key(&name, |row| row.name).ok()?;
+    Some(&TYPES[index])
 }
 
 impl<'a> TypeReference<'a> {
@@ -137,7 +145,7 @@ impl<'a> TypeReference<'a> {
     }
 
     pub(crate) fn is_builtin(&self) -> bool {
-        builtin_type_row(&self.name).is_some()
+        pg_type(&self.name).is_some()
     }
 
     #[cfg(all(
@@ -653,4 +661,10 @@ pub(super) fn canonical_name(schema: &str, name: &str) -> String {
     }
 
     format!("{}.{}", component(schema), component(name))
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_types_are_strictly_sorted() {
+    assert!(TYPES.is_sorted_by(|a, b| a.name < b.name));
 }
