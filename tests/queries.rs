@@ -199,6 +199,22 @@ fn postgres_generated_queries_borrow_rows_and_detach_pooled_results() {
             );
         }
 
+        // A width mismatch should be reported before decoding the NULL id.
+        for (sql, actual) in [
+            ("SELECT NULL::bigint, 'short'", 2),
+            ("SELECT NULL::bigint, 'wide', NULL::text, 4, 5", 5),
+        ] {
+            let raw = direct.query(sql, &[]).await.unwrap();
+            assert!(matches!(
+                AccountFields::from_row(raw.rows().next().unwrap()),
+                Err(Error::ColumnCount { expected: 3, actual: n }) if n == actual
+            ));
+            assert!(matches!(
+                Account::from_row(raw.rows().next().unwrap()),
+                Err(Error::ColumnCount { expected: 3, actual: n }) if n == actual
+            ));
+        }
+
         // A deployed table can differ from the DDL used to generate the method.
         let _ = direct
             .query("ALTER TABLE account DROP CONSTRAINT account_pkey", &[])

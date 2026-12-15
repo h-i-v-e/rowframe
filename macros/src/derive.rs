@@ -140,20 +140,14 @@ impl<'a> Decoder<'a> {
         impl #runtime::rowframe::FromRow for #implementor {
             type Output<#row> = #output;
 
+            #[inline]
             fn from_row<#row>(
                 row: #runtime::rowframe::Row<#row>,
             ) -> ::core::result::Result<Self::Output<#row>, #runtime::rowframe::Error> {
+                row.require_field_count(#count)?;
                 let mut #fields = row.fields();
                 let value = #value;
-                if #fields.next().transpose()?.is_some() {
-                    let actual = #fields.try_fold(#count + 1usize, |count, field| {
-                        field.map(|_| count + 1)
-                    })?;
-                    return ::core::result::Result::Err(#runtime::rowframe::Error::ColumnCount {
-                        expected: #count,
-                        actual,
-                    });
-                }
+                #fields.next().transpose()?;
                 ::core::result::Result::Ok(value)
             }
         }

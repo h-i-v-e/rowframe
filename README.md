@@ -527,3 +527,9 @@ Set `ROWFRAME_QUERY_POSTGIS_IMAGE` to use a different local or remote image
 with PostGIS 3.6, Raster, and Topology available. The script installs the
 extensions in a separate database and exercises a public-schema installation
 in the legacy geography test.
+
+## PostgreSQL benchmarks
+
+[Compare Rowframe, SQLx and tokio-postgres](benchmarks/postgres/README.md)
+using the same SQL, data and checksums. The benchmark has its own Cargo workspace
+so the comparison clients stay out of library builds.
