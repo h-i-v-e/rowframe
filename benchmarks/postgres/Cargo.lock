@@ -892,28 +892,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "rowframe-pg-bench"
+name = "rowframe_pg_bench"
 version = "0.0.0"
 dependencies = [
  "futures-util",
  "libc",
- "rowframe-query",
+ "rowframe_query",
  "sqlx",
  "tokio",
  "tokio-postgres",
 ]
 
 [[package]]
-name = "rowframe-query"
+name = "rowframe_query"
 version = "0.1.0"
 dependencies = [
  "rowframe",
- "rowframe-query-macros",
+ "rowframe_query_macros",
  "tokio",
 ]
 
 [[package]]
-name = "rowframe-query-macros"
+name = "rowframe_query_macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro-crate",

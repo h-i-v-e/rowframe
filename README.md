@@ -1,14 +1,38 @@
-# rowframe-query
+# rowframe_query
 
 Generate Rust row types and async PostgreSQL methods from SQL checked against
 a `schema_conform` schema. Queries proven to return at most one row have an
 optional result. Many-row queries return a `rowframe::TypedResponse` and decode
 rows as you iterate. By default, text and byte fields borrow the response.
 
+## Getting started
+
+```toml
+[dependencies]
+rowframe_query = "0.1"
+```
+
+Import [`query_row`] to check SQL and generate methods. Use
+[`FromRow`](derive@FromRow) for a struct whose layout you already know, or
+[`PgEnum`] to map PostgreSQL labels to Rust variants. Pass a mutable
+[`QueryExecutor`] to a generated method. The runtime is re-exported as
+[`rowframe`], including its PostgreSQL connections.
+
+| SQL result | Default Rust interface |
+| --- | --- |
+| Several rows possible | [`TypedResponse`] with fallible, lazy `rows()` |
+| At most one row with borrowed fields | `Option<SingleRow<…>>` with [`SingleRow::project`] |
+| At most one owned row | `Option<Record>` |
+| Command without `RETURNING` | [`ExecuteResult`] with the affected-row count |
+| Explicit `-> batches` | [`TypedPostgresRowBatches`] that borrows the connection |
+
 ## Declare queries
 
-Put the PostgreSQL DDL in `db/schema.sql`, relative to the declaring crate's
-`Cargo.toml`. For example:
+By default the macro reads `db/schema.sql` relative to the declaring crate's
+`Cargo.toml`. The examples below use `examples/db/schema.sql` in the
+source distribution. To follow along in your own crate, create that file
+relative to your manifest or omit `schema = ...` and use the default path.
+The first query needs only this table.
 
 ```sql
 CREATE TABLE account (
@@ -17,38 +41,43 @@ CREATE TABLE account (
 );
 ```
 
-Use `#[query_row]` on a unit or empty braced struct:
+Apply `#[query_row]` to a unit or empty braced struct.
 
-```ignore
+```rust
 use rowframe_query::query_row;
 
 #[query_row(
+    schema = "examples/db/schema.sql",
     queries(
         all = "SELECT id, email FROM account ORDER BY id",
-        by_id(id: i64) = file("db/queries/account_by_id.sql"),
+        by_id(id: i64) = file("examples/db/queries/account_by_id.sql"),
     ),
 )]
 #[derive(Debug)]
 pub struct Account;
 ```
 
-The file `db/queries/account_by_id.sql` can contain:
+Save this query in `examples/db/queries/account_by_id.sql`.
 
 ```sql
 SELECT id, email FROM account WHERE id = $1
 ```
 
 Use `concat!` to assemble a statement from string literals and `file(...)`
-fragments. For example, if `db/queries/account_projection.sql` contains
+fragments. For example, if `examples/db/queries/account_projection.sql` contains
 `SELECT id, email FROM account`, write:
 
-```ignore
-#[query_row(queries(
-    by_id(id: i64) = concat!(
-        file("db/queries/account_projection.sql"),
-        " WHERE id = $1",
+```rust
+# use rowframe_query::query_row;
+#[query_row(
+    schema = "examples/db/schema.sql",
+    queries(
+        by_id(id: i64) = concat!(
+            file("examples/db/queries/account_projection.sql"),
+            " WHERE id = $1",
+        ),
     ),
-))]
+)]
 pub struct Account;
 ```
 
@@ -60,8 +89,10 @@ use the assembled SQL.
 Declare shared SQL constants in `fragments(...)` and use their names in
 several queries:
 
-```ignore
+```rust
+# use rowframe_query::query_row;
 #[query_row(
+    schema = "examples/db/schema.sql",
     fragments(ACCOUNT_SELECT = "SELECT id, email FROM account"),
     queries(
         by_id(id: i64) = concat!(ACCOUNT_SELECT, " WHERE id = $1"),
@@ -116,7 +147,7 @@ types. It infers borrowing geometry and geography fields. Use `types(...)`
 to choose a different codec, such as an application type implementing
 `rowframe::FromSql` and `rowframe::postgres::ToSql`.
 
-This example generates `Account<'row>` with `id: i64` and
+The first declaration generates `Account<'row>` with `id: i64` and
 `email: Option<&'row str>`. The re-exported `#[derive(rowframe_query::FromRow)]`
 also works on manually declared structs decoded by field order.
 
@@ -126,8 +157,9 @@ also works on manually declared structs decoded by field order.
 return `ExecuteResult`. Commands can share a declaration with row queries.
 The row queries determine the fields on the generated struct.
 
-```ignore
+```no_run
 #[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
     queries(
         by_id(id: i64) = "SELECT id, email FROM account WHERE id = $1",
         set_email(id: i64, email: &str) = "UPDATE account SET email = $2 WHERE id = $1",
@@ -135,11 +167,16 @@ The row queries determine the fields on the generated struct.
 )]
 pub struct Account;
 
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let mut tx = conn.begin().await?;
 let updated = Account::set_email(&mut tx, 42, "ada@example.test")
     .await?
     .rows_affected();
 tx.commit().await?;
+# Ok(())
+# }
 ```
 
 For a many-row result, `row_count()` walks the raw rows when called.
@@ -192,8 +229,19 @@ owns the type. The Rust type implements `FromSql` for reads and `ToSql` for
 bindings. With the `serde` feature, a custom projected field also implements
 `serde::Serialize` unless the projection skips it.
 
-```ignore
+```rust
+# #[derive(rowframe_query::PgEnum)]
+# #[rowframe(name = "app.booking_state", rename_all = "snake_case")]
+# pub enum BookingState { PendingReview, #[rowframe(rename = "ready")] Confirmed }
+# #[cfg(feature = "serde")]
+# impl serde::Serialize for BookingState {
+#     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+#         s.serialize_str(self.as_sql_label())
+#     }
+# }
+# pub struct BookingFilter { pub state: BookingState }
 #[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
     types("app.booking_state" => BookingState),
     queries(
         by_state(filter: &BookingFilter) =
@@ -213,7 +261,7 @@ schema allows NULL. Decoding a NULL value in a required field returns
 
 `PgEnum` derives `FromSql` and PostgreSQL `ToSql` for enums with unit variants.
 
-```ignore
+```rust
 #[derive(rowframe_query::PgEnum)]
 #[rowframe(name = "app.booking_state", rename_all = "snake_case")]
 enum BookingState {
@@ -221,6 +269,9 @@ enum BookingState {
     #[rowframe(rename = "ready")]
     Confirmed,
 }
+assert_eq!(BookingState::PendingReview.as_sql_label(), "pending_review");
+assert!(matches!(BookingState::from_sql_label("ready"), Some(BookingState::Confirmed)));
+assert!(BookingState::from_sql_label("unknown").is_none());
 ```
 
 Use `name = "text"` for enums stored as text. Register a native enum in
@@ -245,13 +296,14 @@ Pass a single struct argument to a query that uses `:field` placeholders.
 Each name matches a Rust field and can appear more than once. Fields can be
 declared in any order and the same struct can supply different queries.
 
-```ignore
+```no_run
 pub struct AccountFilter<'a> {
     pub id: i64,
     pub email: &'a str,
 }
 
 #[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
     queries(by_email(filter: &AccountFilter<'_>) = "
         SELECT id, email FROM account
         WHERE id = :id AND email = :email
@@ -259,9 +311,13 @@ pub struct AccountFilter<'a> {
 )]
 pub struct Account;
 
-// In an async function:
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let filter = AccountFilter { id: 42, email: "ada@example.test" };
 let result = Account::by_email(&mut conn, &filter).await?;
+# Ok(())
+# }
 ```
 
 The macro infers PostgreSQL bind types from the SQL and schema at compile
@@ -291,7 +347,18 @@ is unique.
 A literal `LIMIT 1` or `FETCH FIRST 1 ROW ONLY` also proves the bound. Queries
 without a proven bound, such as `Account::all`, return a typed response.
 
-```ignore
+```no_run
+# #[rowframe_query::query_row(
+#     schema = "examples/db/schema.sql",
+#     queries(
+#         all = "SELECT id, email FROM account ORDER BY id",
+#         by_id(id: i64) = "SELECT id, email FROM account WHERE id = $1",
+#     ),
+# )]
+# struct Account;
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 if let Some(row) = Account::by_id(&mut conn, 42).await? {
     let account = row.project()?;
     println!("{} {:?}", account.id, account.email);
@@ -302,6 +369,8 @@ for account in accounts.rows() {
     let account = account?;
     println!("{} {:?}", account.id, account.email);
 }
+# Ok(())
+# }
 ```
 
 The optional response holds the buffer for a borrowed row. A struct with only
@@ -309,15 +378,20 @@ owned fields returns `Result<Option<Self>, rowframe::Error>` directly. Use the
 `owned` flag on `#[query_row]` to generate `String` and `Vec<u8>` fields for
 text and bytes, so the result can outlive the response buffer.
 
-```ignore
+```no_run
 #[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
     owned,
-    queries(by_id(id: i64) = file("db/queries/account_by_id.sql")),
+    queries(by_id(id: i64) = file("examples/db/queries/account_by_id.sql")),
 )]
 pub struct OwnedAccount;
 
-// In an async function:
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let account: Option<OwnedAccount> = OwnedAccount::by_id(&mut conn, 42).await?;
+# Ok(())
+# }
 ```
 
 Zero rows return `None`. If execution yields a second row, the optional
@@ -328,8 +402,9 @@ method returns `rowframe::Error::TooManyRows`.
 Use `scalar` for queries that each project one column. The macro infers the
 Rust value and its nullability from each query independently.
 
-```ignore
+```no_run
 #[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
     scalar,
     queries(
         all_ids = "SELECT id FROM account ORDER BY id",
@@ -339,10 +414,15 @@ Rust value and its nullability from each query independently.
 )]
 pub struct AccountIds;
 
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let response = AccountIds::all_ids(&mut conn).await?;
 let ids = response.rows().collect::<Result<Vec<i64>, _>>()?;
 let found: Option<i64> = AccountIds::by_id(&mut conn, 42).await?;
 let latest: Option<i64> = AccountIds::latest_id(&mut conn).await?;
+# Ok(())
+# }
 ```
 
 A proven upper bound of one row selects the optional result. Other queries
@@ -360,7 +440,7 @@ text and bytes as it does for row queries.
 ```compile_fail
 #[rowframe_query::query_row(
     scalar,
-    schema = "tests/fixtures/schema.sql",
+    schema = "examples/db/schema.sql",
     queries(invalid = "SELECT id, email FROM account"),
 )]
 struct InvalidScalar;
@@ -368,12 +448,27 @@ struct InvalidScalar;
 
 ## JSON and Serde
 
-Enable the `serde` feature on `rowframe-query` and pass the query response
+Enable the `serde` feature on `rowframe_query` and pass the query response
 to `serde_json::to_writer`.
 
-```ignore
+```no_run
+# #[rowframe_query::query_row(
+#     schema = "examples/db/schema.sql",
+#     queries(
+#         all = "SELECT id, email FROM account ORDER BY id",
+#         by_id(id: i64) = "SELECT id, email FROM account WHERE id = $1",
+#     ),
+# )]
+# struct Account;
+# #[cfg(feature = "serde")]
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
+# let mut writer = Vec::new();
 let accounts = Account::all(&mut conn).await?;
 serde_json::to_writer(&mut writer, &accounts)?;
+# Ok(())
+# }
 ```
 
 A many-row response writes a JSON array in row order, including `[]` for an
@@ -391,8 +486,9 @@ serialization errors.
 Set `omit_null`, `rename`, and `skip` on the struct to configure every query that
 returns that projection.
 
-```ignore
+```rust
 #[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
     omit_null = only(display_name, email),
     rename = all(camelCase, _type => "type"),
     queries(
@@ -426,21 +522,29 @@ Use `-> batches` on a row or scalar query to fetch a bounded number of rows
 at a time. Pass the batch size as the last argument. PostgreSQL accepts sizes
 from 1 through `i32::MAX`.
 
-```ignore
+```no_run
 use std::num::NonZeroU32;
 
-#[rowframe_query::query_row(queries(
-    scan(first: i64) -> batches =
-        "SELECT id, email FROM account WHERE id >= $1 ORDER BY id",
-))]
+#[rowframe_query::query_row(
+    schema = "examples/db/schema.sql",
+    queries(
+        scan(first: i64) -> batches =
+            "SELECT id, email FROM account WHERE id >= $1 ORDER BY id",
+    ),
+)]
 pub struct Account;
 
+# async fn example(
+#     mut conn: rowframe_query::rowframe::postgres::PooledPostgresConnection<tokio::net::TcpStream>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let mut reader = Account::scan(&mut conn, 42, NonZeroU32::new(128).unwrap()).await?;
 while let Some(batch) = reader.next_batch().await? {
     for row in batch.rows() {
         println!("{:?}", row?.email);
     }
 }
+# Ok(())
+# }
 ```
 
 The method fetches the first batch. Each subsequent fetch reuses the receive
@@ -452,7 +556,7 @@ row count, and the buffer can grow to fit the largest batch in bytes.
 
 ```compile_fail
 #[rowframe_query::query_row(
-    schema = "tests/fixtures/schema.sql",
+    schema = "examples/db/schema.sql",
     queries(invalid -> batches = "DELETE FROM account"),
 )]
 struct InvalidBatch;
@@ -487,7 +591,7 @@ the application changes its search path.
 
 ### Custom executors
 
-Implementations of `QueryExecutor` must now provide a borrowed `Buffer<'conn>`
+Implementations of [`QueryExecutor`] provide a borrowed `Buffer<'conn>`
 and a retained `Response<'conn>`. Implement `query_buffer` to return the
 former and `retain` to transfer it into the latter. Direct connections can
 use the same type for both. The executor also provides `Stream`, `start_batches`,
@@ -495,16 +599,28 @@ use the same type for both. The executor also provides `Stream`, `start_batches`
 `ToSql` parameters to these methods. Applications using the supplied
 connections or transactions already have these implementations.
 
-## Local dependencies
+## Derive a decoder without SQL files
 
-This workspace uses the sibling `rowframe` and `schema_conform` directories.
-`schema_conform` carries compile-time query analysis and `rowframe` carries
-runtime connections, result storage, and field decoding. Add it to a consuming
-crate with a path dependency.
+For dynamic SQL, [`FromRow`](derive@FromRow) reads fields in declaration order and
+checks the row width. The lifetime allows text to borrow the result.
 
-```toml
-[dependencies]
-rowframe-query = { path = "/Volumes/2TB/rowframe-query" }
+```rust
+use rowframe_query::{Error, FromRow, RowSource};
+
+#[derive(FromRow)]
+struct Account<'row> {
+    id: i64,
+    email: Option<&'row str>,
+}
+
+fn print_accounts(source: impl RowSource) -> Result<(), Error> {
+    let accounts = source.into_typed::<Account<'static>>();
+    for account in accounts.rows() {
+        let account = account?;
+        println!("{} {:?}", account.id, account.email);
+    }
+    Ok(())
+}
 ```
 
 ## Tests
@@ -530,6 +646,11 @@ in the legacy geography test.
 
 ## PostgreSQL benchmarks
 
-[Compare Rowframe, SQLx and tokio-postgres](benchmarks/postgres/README.md)
-using the same SQL, data and checksums. The benchmark has its own Cargo workspace
+In the source repository, `benchmarks/postgres/README.md` explains how to
+compare Rowframe, SQLx and tokio-postgres with the same SQL, data and checksums. The benchmark has its own Cargo workspace
 so the comparison clients stay out of library builds.
+
+## License
+
+This crate is licensed under [Zero-Clause BSD (0BSD)](https://opensource.org/license/0bsd).
+The full text is in `LICENSE`.

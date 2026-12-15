@@ -580,18 +580,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "rowframe-query"
+name = "rowframe_query"
 version = "0.1.0"
 dependencies = [
  "rowframe",
- "rowframe-query-macros",
+ "rowframe_query_macros",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "rowframe-query-macros"
+name = "rowframe_query_macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro-crate",

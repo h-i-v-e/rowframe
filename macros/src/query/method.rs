@@ -91,6 +91,7 @@ pub(super) fn method(
     let executor = Ident::new("__RowframeQueryExecutor", Span::mixed_site());
     let (resolve, bindings) = bind(&execution.bindings, runtime, &connection);
     let execute = quote!(#runtime::QueryExecutor);
+    let docs = method_docs(mode, result.as_ref());
     let (output, body) = if let Some(shape) = result {
         let definition = &shape.definition;
         let pg = quote!(#runtime::rowframe::postgres);
@@ -129,6 +130,7 @@ pub(super) fn method(
     };
 
     quote! {
+        #[doc = #docs]
         pub async fn #name<#lifetime, #executor: #execute>(
             #connection: &#lifetime mut #executor,
             #(#args,)*
@@ -136,6 +138,36 @@ pub(super) fn method(
         ) -> ::core::result::Result<#output, #runtime::Error> {
             #resolve
             #body
+        }
+    }
+}
+
+// Avoid embedding SQL literals or local source paths in downstream public docs.
+fn method_docs(mode: ResultMode, result: Option<&MethodResult>) -> &'static str {
+    let Some(shape) = result else {
+        return "Execute the command and return its metadata. Use `rows_affected()` for the count.";
+    };
+    match mode {
+        ResultMode::Many => "Buffer the result. Call `rows()` to decode each item on demand.",
+        ResultMode::Batches => {
+            "Fetch rows in batches. Pass the row limit last. Read `next_batch()` through `None` \
+             or call `close().await` before stopping early."
+        }
+        ResultMode::Optional if shape.borrows => {
+            "Return `None` for no rows or a handle for one row. Use `project()` to borrow the \
+             result. Additional rows produce `Error::TooManyRows`."
+        }
+        ResultMode::Optional => {
+            "Decode at most one result. No rows yield `None`. Additional rows produce \
+             `Error::TooManyRows`."
+        }
+        ResultMode::One if shape.borrows => {
+            "Retain exactly one row. Use `project()` to borrow the result. An empty or multi-row \
+             response produces `Error::NoRows` or `Error::TooManyRows`."
+        }
+        ResultMode::One => {
+            "Decode exactly one result. An empty or multi-row response produces `Error::NoRows` \
+             or `Error::TooManyRows`."
         }
     }
 }

@@ -146,7 +146,19 @@ pub(crate) fn expand(
         } else {
             ty
         };
-        quote!(#vis #field: #ty)
+        let docs = if column.required {
+            "Required result column. A SQL NULL produces `Error::NullField` when decoded."
+        } else if column.nullable {
+            "Nullable result column. A SQL NULL decodes as `None`."
+        } else if column.ty.borrows() {
+            "Result column borrowed from the response buffer."
+        } else {
+            "Non-null result column decoded from the query projection."
+        };
+        quote! {
+            #[doc = #docs]
+            #vis #field: #ty
+        }
     });
     let decoder = Decoder::new(columns.len(), runtime);
     let decoded_fields = columns.iter().enumerate().map(|(index, column)| {

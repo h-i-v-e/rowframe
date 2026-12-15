@@ -445,7 +445,7 @@ impl fmt::Display for TypeError {
             }
             Self::Feature(feature) => write!(
                 f,
-                "enable the rowframe-query `{feature}` feature or add a codec with `types(...)`"
+                "enable the rowframe_query `{feature}` feature or add a codec with `types(...)`"
             ),
             Self::SpatialTextArray => f.write_str(
                 "this PostGIS array requires text wire format; project the individual elements or cast the array to a supported type",

@@ -1,4 +1,5 @@
 #[cfg(feature = "serde")]
+/// Pass a borrowed byte field to the serializer through its byte-specific API.
 pub struct SerializeBytes<'a>(pub &'a [u8]);
 
 #[cfg(feature = "serde")]

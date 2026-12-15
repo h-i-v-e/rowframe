@@ -8,9 +8,11 @@ mod named_binding;
 mod serialization;
 
 pub use executor::QueryExecutor;
+/// The runtime used by generated code. Import its PostgreSQL connection and codec types here.
 pub use rowframe;
 pub use rowframe::postgres::{ExecuteResult, TypedPostgresRowBatches};
 pub use rowframe::{Error, FromRow, FromSql, Response, Row, RowSource, SingleRow, TypedResponse};
+#[doc(inline)]
 pub use rowframe_query_macros::{FromRow, PgEnum, query_row};
 
 #[doc(hidden)]

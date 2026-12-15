@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 image=${POSTGRES_IMAGE:-postgres:17}
-results=$(mktemp -d "${TMPDIR:-/tmp}/rowframe-pg-bench.XXXXXXXX")
+results=$(mktemp -d "${TMPDIR:-/tmp}/rowframe_pg_bench.XXXXXXXX")
 echo "CSV output in $results"
 unset PGOPTIONS
 export ROWFRAME_BENCH_PASSWORD

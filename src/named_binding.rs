@@ -9,6 +9,7 @@ pub trait NamedParameter<Kind>: ToSql + Sync {}
 macro_rules! named_parameters {
     ($($kind:ident => $($value:ty),+;)*) => {
         $(
+            #[doc = concat!("Type witness for a named `", stringify!($kind), "` parameter.")]
             pub struct $kind;
             $(impl NamedParameter<$kind> for $value {})+
         )*
@@ -30,6 +31,7 @@ impl<const N: usize> NamedParameter<Bytes> for [u8; N] {}
 impl<Kind, T: NamedParameter<Kind>> NamedParameter<Kind> for &T {}
 impl<Kind, T: NamedParameter<Kind>> NamedParameter<Kind> for Option<T> {}
 
+/// Check that a named field can supply the inferred SQL type and borrow its encoder.
 pub fn bind_named<Kind, T: NamedParameter<Kind>>(value: &T) -> &(dyn ToSql + Sync) {
     value
 }
@@ -59,6 +61,7 @@ mod array_parameters {
     impl<T: ToSql + Sync> CodecParameter<PgArray<Option<T>>> for &Option<&PgArray<T>> {}
 }
 
+/// Borrow a mapped codec after checking the field type, references and optionality.
 pub fn bind_codec<Mapped, T: CodecParameter<Mapped>>(value: &T) -> &(dyn ToSql + Sync) {
     value
 }
@@ -73,6 +76,7 @@ impl ToSql for TypedParameter<'_> {
 }
 
 #[cfg(feature = "postgres-array")]
+/// Bind a user-defined array with both the array and element OIDs from the active database.
 pub struct ArrayParameter<'a>(pub &'a (dyn ToSql + Sync), pub PostgresTypeOids);
 
 #[cfg(feature = "postgres-array")]
@@ -86,11 +90,13 @@ impl ToSql for ArrayParameter<'_> {
 }
 
 #[cfg(feature = "postgres-postgis")]
+/// Type checks for named spatial parameters emitted by the query macro.
 pub mod spatial {
     use rowframe::postgres::postgis;
 
     use super::ToSql;
 
+    /// A Rust spatial value that can encode the expected PostGIS type.
     pub trait SpatialParameter<Kind>: ToSql + Sync {}
 
     impl<Kind, T: SpatialParameter<Kind>> SpatialParameter<Kind> for &T {}
@@ -99,6 +105,7 @@ pub mod spatial {
     macro_rules! spatial_parameters {
         ($($kind:ident => $($value:ty),+;)*) => {
             $(
+                #[doc = concat!("Type witness for a PostGIS `", stringify!($kind), "` parameter.")]
                 pub struct $kind;
                 $(impl SpatialParameter<$kind> for $value {})+
             )*
@@ -130,6 +137,7 @@ pub mod spatial {
     }
 
     #[cfg(feature = "postgres-array")]
+    /// Expected parameter type for an array of spatial values of the same kind.
     pub struct Array<Kind>(std::marker::PhantomData<Kind>);
 
     #[cfg(feature = "postgres-array")]
@@ -138,6 +146,7 @@ pub mod spatial {
     {
     }
 
+    /// Borrow a spatial field after checking the SQL parameter kind.
     pub fn bind<Kind, T: SpatialParameter<Kind>>(value: &T) -> &(dyn ToSql + Sync) {
         value
     }

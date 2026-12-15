@@ -19,12 +19,12 @@ fn default_schema_and_file_query_changes_are_rechecked() {
         root.join("Cargo.toml"),
         format!(
             r#"[package]
-name = "query-consumer"
+name = "query_consumer"
 version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-rf = {{ package = "rowframe-query", path = {:?} }}
+rf = {{ package = "rowframe_query", path = {:?} }}
 serde_json = {{ version = "1", optional = true }}
 
 [features]
@@ -56,7 +56,7 @@ chrono-codec = ["rf/chrono"]
     let diagnostic = String::from_utf8_lossy(&serde_disabled.stderr);
     assert!(
         !serde_disabled.status.success() && diagnostic.contains("Serialize"),
-        "expected serialization to require the rowframe-query serde feature: {diagnostic}"
+        "expected serialization to require the rowframe_query serde feature: {diagnostic}"
     );
 
     let serde_enabled = check(root, &["--features", "json-output"]);
@@ -607,7 +607,7 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("rowframe-query-{}-{nonce}", process::id()));
+        let path = std::env::temp_dir().join(format!("rowframe_query-{}-{nonce}", process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }

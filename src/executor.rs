@@ -14,21 +14,69 @@ type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
 ///
 /// A query first borrows the connection buffer. Owned single results decode
 /// immediately. Only results that need to outlive the call retain the buffer.
+///
+/// # Write one function for a connection or transaction
+///
+/// Use this bound when a caller should decide whether a query participates
+/// in a transaction. Owned single results can leave the function directly.
+/// A borrowing projection must keep its response alive.
+///
+/// ```no_run
+/// use rowframe_query::{Error, QueryExecutor, query_row};
+///
+/// #[query_row(
+///     schema = "examples/db/schema.sql",
+///     scalar,
+///     queries(exists_for(id: i64) -> one =
+///         "SELECT EXISTS (SELECT 1 FROM account WHERE id = $1) AS present"),
+/// )]
+/// struct Accounts;
+///
+/// async fn exists(db: &mut impl QueryExecutor, id: i64) -> Result<bool, Error> {
+///     Accounts::exists_for(db, id).await
+/// }
+/// ```
+///
+/// # Buffer ownership
+///
+/// A direct connection lends its receive vector. A pooled connection can
+/// transfer the vector to the retained response. This releases the connection
+/// while an iterator or a [`SingleRow`](crate::SingleRow) still holds the data.
+/// A batch reader always holds an exclusive borrow until the portal is closed
+/// or the reader is dropped.
+///
+/// Applications normally use the supplied implementations. Custom executors
+/// must implement the transport methods as well as the associated
+/// response type. They must preserve parameter order, per-column formats
+/// and the result bytes for the full lifetime of each retained response.
 pub trait QueryExecutor: Send {
     /// Result storage for lazy or borrowing projections.
+    ///
+    /// Each row borrows this storage. A pooled implementation can own the
+    /// underlying bytes even when the connection itself is short-lived.
     type Response<'conn>: RowSource
     where
         Self: 'conn;
 
-    #[doc(hidden)]
+    /// Storage returned directly by [`query_buffer`](Self::query_buffer).
+    /// Generated code can decode an owned single result here and release
+    /// the borrow without detaching the receive buffer.
     type Buffer<'conn>: RowSource
     where
         Self: 'conn;
 
-    #[doc(hidden)]
+    /// Async transport used when a portal fetches subsequent batches.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
 
-    #[doc(hidden)]
+    /// Execute a buffered query with the supplied positional parameters.
+    ///
+    /// Return rows in server order using the requested wire formats.
+    /// The generated method can decode immediately or pass this buffer to
+    /// [`retain`](Self::retain) for a lazy or borrowing projection.
+    ///
+    /// # Errors
+    ///
+    /// Propagate encoding, transport, server and response framing errors.
     fn query_buffer<'conn>(
         &'conn mut self,
         sql: &'static str,
@@ -36,7 +84,15 @@ pub trait QueryExecutor: Send {
         formats: PostgresFormats<'static>,
     ) -> impl Future<Output = Result<Self::Buffer<'conn>, Error>> + Send;
 
-    #[doc(hidden)]
+    /// Turn the active buffer into storage for a retained result.
+    ///
+    /// Direct connections return the original borrow. Pooled connections
+    /// transfer the allocation so that another query can start immediately.
+    ///
+    /// # Errors
+    ///
+    /// A pooled connection can fail to reserve space for bytes already
+    /// read beyond the end of this response.
     fn retain<'conn>(buffer: Self::Buffer<'conn>) -> Result<Self::Response<'conn>, Error>
     where
         Self: 'conn;
@@ -56,21 +112,41 @@ pub trait QueryExecutor: Send {
         }
     }
 
-    #[doc(hidden)]
+    /// Run a command without a row projection and return its command tag
+    /// and affected-row count. Parameters are bound in array order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if binding or execution fails, or the response
+    /// does not match a command result.
     fn execute_command<const N: usize>(
         &mut self,
         sql: &'static str,
         params: [&(dyn ToSql + Sync); N],
     ) -> impl Future<Output = Result<ExecuteResult, Error>> + Send;
 
-    #[doc(hidden)]
+    /// Resolve the scalar OID and any associated array OID for a custom
+    /// type on the current database session. A transaction can see type
+    /// definitions that will disappear if it rolls back.
+    ///
+    /// # Errors
+    ///
+    /// Propagate lookup failures, including a missing type or namespace.
     fn type_oids(
         &mut self,
         schema: &'static str,
         name: &'static str,
     ) -> impl Future<Output = Result<PostgresTypeOids, Error>> + Send;
 
-    #[doc(hidden)]
+    /// Open a portal and fetch its first batch. The reader holds the
+    /// connection until it is dropped. Consume every batch or explicitly
+    /// close the reader before releasing a suspended portal.
+    ///
+    /// # Errors
+    ///
+    /// The row limit must fit a positive PostgreSQL `int4`. Initial
+    /// binding and execution errors are returned here. Later fetch or
+    /// decode failures surface while reading the result.
     fn start_batches<'conn>(
         &'conn mut self,
         sql: &'static str,
