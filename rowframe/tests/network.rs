@@ -613,6 +613,34 @@ async fn check_async<S: AsyncRead + AsyncWrite + Unpin + Send>(
             .unwrap()
     );
     snapshot.rollback().await.unwrap();
+
+    // The same framing must work with direct receive buffers and TLS.
+    let mut queue = rowframe::postgres::PostgresPipeline::new();
+    queue.query("SELECT $1::int", &[&42_i32]).unwrap();
+    queue.query("SELECT $1::int", &[&84_i32]).unwrap();
+    let replies = connection.pipeline(&mut queue).await.unwrap();
+    assert_eq!(replies.len(), 2);
+    for (reply, expected) in replies.zip([42_i32, 84]) {
+        let row = reply.unwrap().rows().next().unwrap();
+        assert_eq!(row.fields().decode_next::<i32>().unwrap(), expected);
+    }
+    let mut stmt = connection.prepare("SELECT 42 / $1::int").await.unwrap();
+    let mut replies = stmt
+        .pipeline(&mut queue, [[&2_i32], [&0], [&7]])
+        .await
+        .unwrap();
+    for expected in [Some(21), None, Some(6)] {
+        let reply = replies.next().unwrap();
+        if let Some(expected) = expected {
+            let row = reply.unwrap().rows().next().unwrap();
+            assert_eq!(row.fields().decode_next::<i32>().unwrap(), expected);
+        } else {
+            assert_eq!(
+                reply.unwrap_err().as_postgres().unwrap().sqlstate(),
+                Some("22012")
+            );
+        }
+    }
 }
 
 #[cfg(feature = "postgres-async")]
@@ -1329,4 +1357,106 @@ fn postgres_async_tls_deadpool_recycling() {
             assert_ne!(Object::id(&pool.get().await.unwrap()), replacement_id);
         }
     });
+}
+
+#[cfg(feature = "postgres-async")]
+#[test]
+#[ignore = "requires a TCP PostgreSQL server and the ROWFRAME_PG_* test settings"]
+fn postgres_pipeline_drains_errors_preserves_order_and_updates_session_state() {
+    use rowframe::postgres::{
+        BufferPool, PooledPostgresConnection, PostgresPipeline, PostgresTransactionStatus,
+    };
+    let pg = LivePostgres::from_env();
+    runtime()
+        .block_on(async {
+            let mut db = PooledPostgresConnection::connect_tcp(
+                pg.address.as_str(),
+                pg.credentials(),
+                BufferPool::new(1, 8192),
+            )
+            .await?;
+            let mut pipeline = PostgresPipeline::new();
+            let saved = db.query_cached("SELECT 12", &[]).await?.take_buffer()?;
+            pipeline.query("SELECT $1::text", &[&"before"])?;
+            pipeline.query("SELECT 1/0", &[])?;
+            pipeline.query("SELECT $1::text", &[&"after"])?;
+            {
+                let mut results = db.pipeline(&mut pipeline).await?;
+                assert_eq!(results.len(), 3);
+                for value in ["before", "after"] {
+                    let reply = results.next().unwrap()?;
+                    let read: &str = reply.rows().next().unwrap().fields().decode_next()?;
+                    assert_eq!(read, value);
+                    if value == "before" {
+                        let error = results.next().unwrap().unwrap_err();
+                        assert_eq!(error.as_postgres().unwrap().sqlstate(), Some("22012"));
+                    }
+                }
+            }
+            assert_eq!(saved.rows().count(), 1);
+            pipeline.query("BEGIN", &[])?;
+            pipeline.query("SELECT 1/0", &[])?;
+            pipeline.query("SELECT 1", &[])?;
+            {
+                let mut results = db.pipeline(&mut pipeline).await?;
+                assert_eq!(results.next().unwrap()?.rows_affected(), 0);
+                for state in ["22012", "25P02"] {
+                    let error = results.next().unwrap().unwrap_err();
+                    assert_eq!(error.as_postgres().unwrap().sqlstate(), Some(state));
+                }
+            }
+            assert_eq!(
+                db.transaction_status(),
+                Some(PostgresTransactionStatus::FailedTransaction)
+            );
+            pipeline.query("ROLLBACK", &[])?;
+            pipeline.query("DISCARD ALL", &[])?;
+            pipeline.query("SELECT generate_series(1, 2000)", &[])?;
+            drop(db.pipeline(&mut pipeline).await?);
+            assert_eq!(
+                db.transaction_status(),
+                Some(PostgresTransactionStatus::Idle)
+            );
+            assert_eq!(db.query_cached("SELECT 12", &[]).await?.rows().count(), 1);
+            let mut stmt = db
+                .prepare_typed_raw(
+                    "SELECT $1::int, $1::text",
+                    &[ParamType::Integer],
+                    PostgresFormats::PerColumn(&[Binary, Text]),
+                )
+                .await?;
+            let values = [17_i32, 23, 42];
+            assert!(matches!(
+                stmt.pipeline(&mut pipeline, [[&1_i32, &2]]).await,
+                Err(Error::ParameterCount { .. })
+            ));
+            pipeline.query("SELECT 1", &[])?;
+            assert!(matches!(
+                stmt.pipeline(&mut pipeline, [[&1_i32]]).await,
+                Err(Error::InvalidInput(_))
+            ));
+            assert_eq!(pipeline.len(), 1);
+            pipeline.clear();
+            for warm in [false, true] {
+                let counter = warm.then(AllocationCounter::start);
+                let results = stmt
+                    .pipeline(&mut pipeline, values.iter().map(|id| [id]))
+                    .await?;
+                assert_eq!(results.len(), 3);
+                for (reply, expected) in results.zip(values) {
+                    let row = reply?.rows().next().unwrap();
+                    let mut fields = row.fields();
+                    assert_eq!(fields.decode_next::<i32>()?, expected);
+                    assert_eq!(
+                        fields.decode_next::<&str>()?.parse::<i32>().unwrap(),
+                        expected
+                    );
+                }
+                if let Some(counter) = counter {
+                    counter.assert_zero("warm prepared pipeline allocated");
+                }
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
 }

@@ -87,3 +87,10 @@ cargo test --workspace --locked --all-features "${tests[@]}" -- \
 
 cargo run --locked -p rowframe --features postgres-tcp --example borrowed_rows
 cargo run --locked -p rowframe_query --example checked_query
+
+# Exercise both examples against the disposable server's shared Unix socket.
+if [[ $(uname -s) == Linux ]]; then
+    unset ROWFRAME_PG_TCP
+    cargo run --locked -p rowframe --features postgres-tcp --example borrowed_rows
+    cargo run --locked -p rowframe_query --example checked_query
+fi

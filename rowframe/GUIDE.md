@@ -188,7 +188,62 @@ Enable the features for the transport you use.
 | `postgres-tls` | `PostgresConnection::connect_tls` with rustls |
 | `postgres-async-tls` | `AsyncPostgresConnection::connect_tls` with Tokio and rustls |
 
-Async connections and prepared statements take parameters as `&[&(dyn postgres::ToSql + Sync)]` and return the same borrowed result types. Await one exchange per connection. If a query or prepare future is dropped after its exchange starts, the connection closes and the next exchange requires a reconnect. Use independent connections for concurrent queries.
+Async queries borrow their connection exclusively. Dropping a future after
+its exchange starts closes the connection. To execute SQL in parallel on the
+server, use independent connections.
+
+For a local server, `connect_unix` takes the full socket filename, for example
+`/var/run/postgresql/.s.PGSQL.5432`. The URL configuration accepts a directory
+instead, as in `postgres:///app?host=%2Fvar%2Frun%2Fpostgresql&port=5432&user=reader`.
+Choose the path explicitly. A TCP host and a Unix socket can identify different
+clusters and use different authentication rules.
+
+### Pipeline independent statements
+
+With `postgres-async`, use a reusable `PostgresPipeline` for independent work
+on a direct or pooled connection. Each queue entry has a separate result.
+PostgreSQL still executes the statements in order. Overlapping requests removes
+the need to wait for each response before sending the next statement.
+
+```rust
+use rowframe::postgres::PostgresPipeline;
+
+let mut queue = PostgresPipeline::new();
+queue.query("SELECT email FROM account WHERE id = $1", &[&7_i64])?;
+queue.query("SELECT name FROM team WHERE id = $1", &[&3_i64])?;
+for outcome in db.pipeline(&mut queue).await? {
+    for row in outcome?.rows() {
+        let value: &str = row.fields().decode_next()?;
+        println!("{value}");
+    }
+}
+```
+
+The queue encodes inputs as you append them. Reserve one bounded group at a
+time. All replies borrow the same receive buffer and the queue reuses its
+request and result storage. To run the same SQL repeatedly, prepare it once
+and supply an empty queue and an iterator of parameter sets.
+
+```rust
+let mut stmt = db.prepare("SELECT email FROM account WHERE id = $1").await?;
+let ids = [7_i64, 9, 12];
+let replies = stmt.pipeline(&mut queue, ids.iter().map(|id| [id])).await?;
+for (id, reply) in ids.iter().zip(replies) {
+    println!("{id} matched {} rows", reply?.rows_affected());
+}
+```
+
+Each entry ends with its own PostgreSQL Sync. In autocommit, later statements
+can succeed after an earlier error. Inside a transaction, the normal failed
+transaction rules apply. The outer result covers submission and transport
+errors. Check every iterator item to observe individual SQL errors. Dropping
+the iterator skips inspection of already completed work. A connection lost
+during a write can leave the outcome uncertain, so avoid blind retries.
+
+If the inputs form one set and order and multiplicity are unimportant, use
+`WHERE id = ANY($1)` with `PgArrayRef(&ids)` and the `postgres-array` feature.
+That sends one SQL statement and uses one statement snapshot. Use the portal
+API below to bound the amount of a large result held in memory.
 
 ### Read PostgreSQL rows in batches
 

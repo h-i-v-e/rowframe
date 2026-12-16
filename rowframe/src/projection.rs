@@ -302,6 +302,9 @@ impl<'row> Rows<'row> {
 impl<'row, T: FromRow> Iterator for TypedRows<'row, T> {
     type Item = Result<T::Output<'row>, Error>;
 
+    // Keep the generated decoder in the consuming loop. An out-of-line
+    // adapter otherwise materializes a Result for each borrowed row.
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         self.rows.next().map(T::from_row)
     }

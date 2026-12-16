@@ -53,7 +53,7 @@ the response.
 ## Try the example
 
 Run the [checked query example](https://github.com/h-i-v-e/rowframe/blob/main/rowframe_query/examples/checked_query.rs)
-from the repository root. With `ROWFRAME_PG_TCP` unset, it checks a query
+from the repository root. With both connection variables unset, it checks a query
 from a separate SQL file and prints an example of the generated row type.
 
 ```sh
@@ -63,7 +63,25 @@ cargo run -p rowframe_query --example checked_query
 To exercise the same query on local PostgreSQL, set `ROWFRAME_PG_TCP` to
 a loopback address such as `127.0.0.1:5432`, set `ROWFRAME_PG_USER` and
 `ROWFRAME_PG_DATABASE`, and supply `ROWFRAME_PG_PASSWORD` if needed.
-The example uses plain TCP and creates a temporary table in that session.
+On Unix, leave `ROWFRAME_PG_TCP` unset and set `ROWFRAME_PG_SOCKET` to the
+full socket filename to use a local Unix socket. The example creates a
+temporary table in that session.
+
+## Look up a set of IDs
+
+With the `postgres-array` feature, a generated method can borrow the caller’s
+slice and bind it as one binary array. This example uses the schema above.
+
+```rust
+#[rowframe_query::query_row(queries(
+    by_ids(ids: &[i64]) = "SELECT id, email FROM account WHERE id = ANY($1) ORDER BY id",
+))]
+pub struct Accounts;
+```
+
+Call `Accounts::by_ids(db, &[7, 9, 12]).await?` and iterate the returned
+`rows()`. Repeated IDs match a given account once. Missing IDs yield no row.
+For separate results per request, use a prepared statement pipeline.
 
 ## Other query shapes
 

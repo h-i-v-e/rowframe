@@ -2,7 +2,7 @@
 mod allocations;
 mod clients;
 
-use clients::{Rowframe, Sqlx, Tokio};
+use clients::{Endpoint, Rowframe, Sqlx, Tokio};
 use std::{env, hint::black_box, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -92,6 +92,15 @@ async fn sample<D: Driver>(db: &mut D, case: Case, round: usize) -> Result<u64> 
     Ok(checksum)
 }
 
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+    [1, 0, 2],
+    [0, 2, 1],
+];
+
 async fn compare() -> Result<()> {
     let port = env::var("ROWFRAME_BENCH_PORT")?.parse()?;
     let password = env::var("ROWFRAME_BENCH_PASSWORD")?;
@@ -99,17 +108,17 @@ async fn compare() -> Result<()> {
         .unwrap_or_else(|_| "12".into())
         .parse::<usize>()?;
     assert!(rounds > 0);
-    let mut rf = Rowframe::connect(port, &password).await?;
-    let mut sx = Sqlx::connect(port, &password).await?;
-    let mut tp = Tokio::connect(port, &password).await?;
-    const ORDERS: [[usize; 3]; 6] = [
-        [0, 1, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-        [1, 0, 2],
-        [0, 2, 1],
-    ];
+    let endpoint = Endpoint {
+        port,
+        password,
+        socket_dir: env::var_os("ROWFRAME_BENCH_SOCKET_DIR").map(Into::into),
+    };
+    if env::args().nth(1).as_deref() == Some("experiments") {
+        return clients::experiments::run(&endpoint, rounds).await;
+    }
+    let mut rf = Rowframe::connect(&endpoint).await?;
+    let mut sx = Sqlx::connect(&endpoint).await?;
+    let mut tp = Tokio::connect(&endpoint).await?;
     println!(
         "case,round,driver,operations,wall_ns,cpu_ns,allocations,bytes,checksum,p95_ns,peak_bytes"
     );

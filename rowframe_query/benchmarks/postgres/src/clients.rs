@@ -1,17 +1,20 @@
-use std::pin::pin;
+pub mod experiments;
+
+use std::{path::PathBuf, pin::pin};
 
 use futures_util::TryStreamExt;
 use rowframe_query::{
     TypedResponse, query_row,
     rowframe::postgres::{
-        BufferPool, PooledPostgresConnection, PooledResponse, PostgresCredentials,
+        BufferPool, PooledPostgresConnection, PooledResponse, PostgresConnectionConfig,
+        PostgresConnectionOptions, PostgresHost, PostgresStream, PostgresTransport,
     },
 };
 use sqlx::{
     Connection, PgConnection, Row,
     postgres::{PgConnectOptions, PgRow, PgSslMode},
 };
-use tokio::net::TcpStream;
+
 use tokio_postgres::{Client, NoTls, Statement, config::SslMode};
 
 use crate::{Case, Driver, Result};
@@ -27,6 +30,8 @@ const USER: &str = "rowframe_bench";
 #[query_row(schema = "sql/schema.sql", queries(
     lookup(id: i64) = file("sql/lookup.sql"),
     scan(id: i64) = file("sql/scan.sql"),
+    pages(id: i64) -> batches = file("sql/scan.sql"),
+    by_ids(ids: &[i64]) = file("sql/by_ids.sql"),
     update(id: i64) = file("sql/update.sql"),
 ))]
 struct Sample;
@@ -72,24 +77,28 @@ fn tokio_row(row: &tokio_postgres::Row) -> Result<i64> {
 
 type Samples = TypedResponse<PooledResponse<'static>, Sample<'static>>;
 
+pub struct Endpoint {
+    pub port: u16,
+    pub password: String,
+    pub socket_dir: Option<PathBuf>,
+}
+
 pub struct Rowframe {
-    db: PooledPostgresConnection<TcpStream>,
+    db: PooledPostgresConnection<PostgresStream>,
     saved: Samples,
 }
 
 impl Rowframe {
-    pub async fn connect(port: u16, password: &str) -> Result<Self> {
-        let credentials = PostgresCredentials {
-            user: USER,
-            database: USER,
-            password: Some(password.as_bytes()),
-        };
-        let mut db = PooledPostgresConnection::connect_tcp(
-            (HOST, port),
-            credentials,
-            BufferPool::new(1, 128 * 1024),
-        )
-        .await?;
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let mut options: PostgresConnectionOptions =
+            "postgresql://rowframe_bench@127.0.0.1/rowframe_bench".parse()?;
+        options.port = endpoint.port;
+        options.password = Some(endpoint.password.as_bytes().to_vec());
+        if let Some(dir) = &endpoint.socket_dir {
+            options.host = PostgresHost::Unix(dir.to_path_buf());
+        }
+        let config = PostgresConnectionConfig::new(options, PostgresTransport::Plaintext)?;
+        let mut db = config.connect(BufferPool::new(1, 128 * 1024)).await?;
         db.batch_execute(SETUP).await?;
         let saved = Sample::scan(&mut db, 1).await?;
         Ok(Self { db, saved })
@@ -128,14 +137,17 @@ pub struct Sqlx {
 }
 
 impl Sqlx {
-    pub async fn connect(port: u16, password: &str) -> Result<Self> {
-        let options = PgConnectOptions::new()
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let mut options = PgConnectOptions::new()
             .host(HOST)
-            .port(port)
+            .port(endpoint.port)
             .username(USER)
-            .password(password)
+            .password(&endpoint.password)
             .database(USER)
             .ssl_mode(PgSslMode::Disable);
+        if let Some(dir) = &endpoint.socket_dir {
+            options = options.socket(dir);
+        }
         let mut db = PgConnection::connect_with(&options).await?;
         sqlx::raw_sql(SETUP).execute(&mut db).await?;
         let saved = sqlx::query(SCAN).bind(1_i64).fetch_all(&mut db).await?;
@@ -185,12 +197,20 @@ pub struct Tokio {
 }
 
 impl Tokio {
-    pub async fn connect(port: u16, password: &str) -> Result<Self> {
-        let (db, connection) = tokio_postgres::Config::new()
-            .host(HOST)
-            .port(port)
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let mut config = tokio_postgres::Config::new();
+        if let Some(dir) = &endpoint.socket_dir {
+            #[cfg(unix)]
+            config.host_path(dir);
+            #[cfg(not(unix))]
+            return Err("Unix sockets require a Unix host".into());
+        } else {
+            config.host(HOST);
+        }
+        let (db, connection) = config
+            .port(endpoint.port)
             .user(USER)
-            .password(password)
+            .password(&endpoint.password)
             .dbname(USER)
             .ssl_mode(SslMode::Disable)
             .connect(NoTls)

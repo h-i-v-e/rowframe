@@ -103,36 +103,39 @@ impl<T> From<Vec<T>> for PgArray<T> {
     }
 }
 
-impl<T: ToSql> PgArray<T> {
-    fn write_binary(
-        &self,
-        element_type: ParamType,
+/// A borrowed, one-dimensional PostgreSQL array parameter.
+///
+/// Pass `PgArrayRef(&ids)` to a query such as `WHERE id = ANY($1)`. Elements
+/// are encoded directly into parameter storage without allocating a vector
+/// of values or dimensions. An empty slice encodes an empty array.
+/// For array results or nonstandard bounds use [`PgArray`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PgArrayRef<'a, T>(pub &'a [T]);
+
+impl<T: ToSql> ToSql for PgArrayRef<'_, T> {
+    fn encode<'a>(&'a self, out: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
+        self.encode_for(ParamType::Infer, out)
+    }
+
+    fn encode_for<'a>(
+        &'a self,
+        ty: ParamType,
         out: &mut ParameterBuffer<'_>,
-    ) -> Result<(), Error> {
-        element_count(&self.dimensions).ok_or(INVALID_SHAPE)?;
+    ) -> Result<EncodedParameter<'a>, Error> {
+        let dimension = PgArrayDimension {
+            len: self.0.len(),
+            lower_bound: 1,
+        };
+        let dimensions = if self.0.is_empty() {
+            &[][..]
+        } else {
+            std::slice::from_ref(&dimension)
+        };
+        encode_array(dimensions, self.0, ty, out)
+    }
 
-        let count = self.dimensions.len();
-        let mut header = [0; 12 + 8 * MAX_DIMENSIONS];
-        let header = &mut header[..12 + 8 * count];
-        header[..4].copy_from_slice(&(count as i32).to_be_bytes());
-        header[8..12].copy_from_slice(&types::oid(element_type).to_be_bytes());
-        let (dimensions, _) = header[12..].as_chunks_mut::<8>();
-        for (dim, words) in self.dimensions.iter().zip(dimensions) {
-            // The dimension lengths have already been checked by element_count.
-            words[..4].copy_from_slice(&(dim.len as i32).to_be_bytes());
-            words[4..].copy_from_slice(&dim.lower_bound.to_be_bytes());
-        }
-        out.write(header)?;
-        let flags = out.position() - header.len() + 4;
-
-        let mut has_nulls = false;
-        for element in &self.elements {
-            has_nulls |= out.write_element(element, element_type)?;
-        }
-        if has_nulls {
-            out.overwrite(flags, &1_i32.to_be_bytes());
-        }
-        Ok(())
+    fn sql_type() -> ParamType {
+        PgArray::<T>::sql_type()
     }
 }
 
@@ -146,33 +149,74 @@ impl<T: ToSql> ToSql for PgArray<T> {
         ty: ParamType,
         out: &mut ParameterBuffer<'_>,
     ) -> Result<EncodedParameter<'a>, Error> {
-        let (ty, element_type) = match out.array_types() {
-            Some((array_type, element_type)) if ty == ParamType::Infer || ty == array_type => {
-                (array_type, element_type)
-            }
-            _ => {
-                let ty = if ty == ParamType::Infer {
-                    Self::sql_type()
-                } else {
-                    ty
-                };
-                let element_type = types::array_element(ty).ok_or(Error::InvalidInput(
-                    "PostgreSQL array parameter requires a built-in array type or a resolved type pair",
-                ))?;
-                (ty, element_type)
-            }
-        };
-        let start = out.position();
-        if let Err(error) = self.write_binary(element_type, out) {
-            out.truncate(start);
-            return Err(error);
-        }
-        Ok(EncodedParameter::written(ty, PostgresFormat::Binary))
+        encode_array(&self.dimensions, &self.elements, ty, out)
     }
 
     fn sql_type() -> ParamType {
         types::array_type(T::sql_type()).map_or(ParamType::Infer, |(ty, _)| ty)
     }
+}
+
+fn encode_array<'a, T: ToSql>(
+    dimensions: &[PgArrayDimension],
+    elements: &'a [T],
+    ty: ParamType,
+    out: &mut ParameterBuffer<'_>,
+) -> Result<EncodedParameter<'a>, Error> {
+    let (ty, element_type) = match out.array_types() {
+        Some((array_type, element_type)) if ty == ParamType::Infer || ty == array_type => {
+            (array_type, element_type)
+        }
+        _ => {
+            let ty = if ty == ParamType::Infer {
+                PgArray::<T>::sql_type()
+            } else {
+                ty
+            };
+            let element_type = types::array_element(ty).ok_or(Error::InvalidInput(
+                "PostgreSQL array parameter requires a built-in array type or a resolved type pair",
+            ))?;
+            (ty, element_type)
+        }
+    };
+    let start = out.position();
+    if let Err(error) = write_binary(dimensions, elements, element_type, out) {
+        out.truncate(start);
+        return Err(error);
+    }
+    Ok(EncodedParameter::written(ty, PostgresFormat::Binary))
+}
+
+fn write_binary<T: ToSql>(
+    dimensions: &[PgArrayDimension],
+    elements: &[T],
+    element_type: ParamType,
+    out: &mut ParameterBuffer<'_>,
+) -> Result<(), Error> {
+    element_count(dimensions).ok_or(INVALID_SHAPE)?;
+
+    let count = dimensions.len();
+    let mut header = [0; 12 + 8 * MAX_DIMENSIONS];
+    let header = &mut header[..12 + 8 * count];
+    header[..4].copy_from_slice(&(count as i32).to_be_bytes());
+    header[8..12].copy_from_slice(&types::oid(element_type).to_be_bytes());
+    let (words, _) = header[12..].as_chunks_mut::<8>();
+    for (dim, words) in dimensions.iter().zip(words) {
+        // The dimension lengths have already been checked by element_count.
+        words[..4].copy_from_slice(&(dim.len as i32).to_be_bytes());
+        words[4..].copy_from_slice(&dim.lower_bound.to_be_bytes());
+    }
+    out.write(header)?;
+    let flags = out.position() - header.len() + 4;
+
+    let mut has_nulls = false;
+    for element in elements {
+        has_nulls |= out.write_element(element, element_type)?;
+    }
+    if has_nulls {
+        out.overwrite(flags, &1_i32.to_be_bytes());
+    }
+    Ok(())
 }
 
 impl<'row, T: FromSql<'row>> TryFrom<Field<'row>> for PgArray<T> {
@@ -465,6 +509,22 @@ mod tests {
             PgArray::<i32>::try_from(field),
             Err(Error::NullField)
         ));
+    }
+
+    #[test]
+    fn borrowed_slices_match_owned_array_wire_bytes() {
+        for values in [&[][..], &[Some(7_i64), None, Some(-42)][..]] {
+            let mut bytes = Vec::new();
+            let borrowed = PgArrayRef(values);
+            let owned = PgArray::from(values.to_vec());
+            let params =
+                Parameters::new(&[&borrowed as &dyn ToSql, &owned], None, &mut bytes).unwrap();
+            let [a, b] = params.as_slice() else {
+                unreachable!()
+            };
+            assert_eq!(a.ty, types::BigIntArray);
+            assert_eq!(a.bytes(&bytes), b.bytes(&bytes));
+        }
     }
 
     #[test]

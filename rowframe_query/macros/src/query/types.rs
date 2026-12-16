@@ -598,6 +598,14 @@ pub(super) fn positional_codec_hint(ty: &Type, mappings: &Mappings<'_>) -> Optio
     if let Some(mapped) = mappings.hint(ty) {
         return Some(mapped);
     }
+    if let Type::Reference(reference) = ty
+        && let Type::Slice(slice) = &*reference.elem
+        && !is_byte(&slice.elem)
+    {
+        let element = postgres_param_type(&slice.elem)
+            .or_else(|| positional_codec_hint(&slice.elem, mappings))?;
+        return Some(ColumnType::Array(Box::new(element)));
+    }
     let Type::Path(path) = unwrapped_type(ty) else {
         return None;
     };

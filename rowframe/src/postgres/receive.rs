@@ -160,8 +160,29 @@ pub(super) enum TransactionCommand {
 #[derive(Clone, Copy)]
 pub(super) enum ResultMode {
     Rows(Option<usize>),
+    #[cfg(feature = "postgres-async")]
+    Pipeline(Option<usize>),
     Command,
     Discard,
+}
+
+impl ResultMode {
+    fn expected_columns(self) -> Option<usize> {
+        match self {
+            Self::Rows(count) => count,
+            #[cfg(feature = "postgres-async")]
+            Self::Pipeline(count) => count,
+            Self::Command | Self::Discard => None,
+        }
+    }
+
+    fn keeps_rows(self) -> bool {
+        !matches!(self, Self::Command | Self::Discard)
+    }
+
+    fn reads_command(self) -> bool {
+        !matches!(self, Self::Rows(_) | Self::Discard)
+    }
 }
 
 #[derive(Debug)]
@@ -173,7 +194,7 @@ pub(super) struct ExchangeOutput {
 }
 
 impl ExchangeOutput {
-    pub(super) fn command(self) -> Result<ExecuteResult, Error> {
+    pub(super) fn command(&self) -> Result<ExecuteResult, Error> {
         self.command
             .ok_or(Error::Protocol("missing PostgreSQL command completion"))
     }
@@ -296,7 +317,7 @@ impl Exchange {
         if frame.tag == b'D' && matches!(self.phase, Phase::Execute) && self.server_error.is_none()
         {
             let count = data_row_column_count(frame.body)?;
-            if let ResultMode::Rows(Some(expected)) = self.mode
+            if let Some(expected) = self.mode.expected_columns()
                 && expected != count
             {
                 self.result_error.get_or_insert(Error::ColumnCount {
@@ -325,7 +346,7 @@ impl Exchange {
                 // Exclude leading metadata so an empty result has an empty range.
                 // Once a DataRow arrives, the start stays fixed.
                 if matches!(self.phase, Phase::Execute)
-                    && matches!(self.mode, ResultMode::Rows(_))
+                    && self.mode.keeps_rows()
                     && self.rows.start == frame.start
                 {
                     self.rows.start += HEADER_LEN + frame.body.len();
@@ -379,7 +400,7 @@ impl Exchange {
             (Phase::Bind, b'2', []) => {
                 // Keep ParseComplete, BindComplete and CommandComplete out of
                 // every subsequent pass over the borrowed response.
-                if matches!(self.mode, ResultMode::Rows(_)) {
+                if self.mode.keeps_rows() {
                     self.rows.start = frame.start + HEADER_LEN;
                 }
                 Phase::Execute
@@ -392,7 +413,7 @@ impl Exchange {
                 let Some((tag, [])) = c_string(body) else {
                     return Err(Error::Protocol("invalid PostgreSQL CommandComplete"));
                 };
-                if matches!(self.mode, ResultMode::Command) {
+                if self.mode.reads_command() {
                     self.command = Some(read_command_tag(tag)?);
                 }
                 #[cfg(feature = "postgres-async")]
@@ -400,7 +421,7 @@ impl Exchange {
                     self.session_effects.record_command(tag);
                 }
                 if matches!(phase, Phase::Execute) {
-                    if matches!(self.mode, ResultMode::Rows(_)) {
+                    if self.mode.keeps_rows() {
                         self.rows.end = frame.start;
                     }
                     Phase::Ready

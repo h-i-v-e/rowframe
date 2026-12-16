@@ -274,6 +274,19 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         })
     }
 
+    /// Submit all queued statements and return one outcome per statement in order.
+    ///
+    /// Each result borrows this connection. Inspect each item for server errors.
+    /// All responses are drained before success, including those following a SQL
+    /// error. Cancellation or a broken exchange closes the session. Once sending
+    /// starts the queue is consumed, even if the outcome is uncertain.
+    pub async fn pipeline<'a>(
+        &'a mut self,
+        requests: &'a mut super::PostgresPipeline,
+    ) -> Result<super::PipelineResults<'a>, Error> {
+        requests.run(&mut self.database, self.buffer).await
+    }
+
     /// Execute one SQL statement with all result fields in binary format.
     pub async fn query<'query>(
         &'query mut self,
@@ -579,6 +592,37 @@ pub struct AsyncPostgresStatement<'conn, 'schema, S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresStatement<'_, '_, S> {
+    /// Pipeline parameter sets for this prepared statement in iterator order.
+    ///
+    /// Pass an empty reusable queue. All sets are encoded before any are sent.
+    /// A local binding error leaves the statement usable. Server errors appear
+    /// in the returned iterator, and cancellation during I/O closes the session.
+    /// Results use the statement's configured field formats.
+    ///
+    /// ```no_run
+    /// use rowframe::{Error, postgres::{AsyncPostgresConnection, PostgresPipeline}};
+    /// # async fn run(db: &mut AsyncPostgresConnection<'_, tokio::net::TcpStream>) -> Result<(), Error> {
+    /// let mut stmt = db.prepare("SELECT $1::bigint + 1").await?;
+    /// let mut queue = PostgresPipeline::new();
+    /// let ids = [10_i64, 20];
+    /// for reply in stmt.pipeline(&mut queue, ids.iter().map(|id| [id])).await? {
+    ///     let value: i64 = reply?.rows().next().unwrap().fields().decode_next()?;
+    ///     println!("{value}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn pipeline<'a, 'p, P: ToSql + Sync + ?Sized + 'p, const N: usize>(
+        &'a mut self,
+        queue: &'a mut super::PostgresPipeline,
+        params: impl IntoIterator<Item = [&'p P; N]>,
+    ) -> Result<super::PipelineResults<'a>, Error> {
+        let count = queue.bind_many(params, self.parameter_types, self.formats)?;
+        queue
+            .submit(self.database, self.buffer, count, Phase::Bind, self.formats)
+            .await
+    }
+
     /// Execute the statement with a fresh value for each parameter.
     pub async fn query(&mut self, params: &[&(dyn ToSql + Sync)]) -> Result<Response<'_>, Error> {
         let output = self

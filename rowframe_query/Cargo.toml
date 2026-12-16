@@ -1,6 +1,6 @@
 [package]
 name = "rowframe_query"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version.workspace = true
 description = "Schema-checked async queries and derived row decoders for rowframe"
@@ -30,9 +30,9 @@ postgres-postgis-raster = ["postgres-postgis", "rowframe/postgres-postgis-raster
 postgres-postgis-topology = ["postgres-postgis", "rowframe/postgres-postgis-topology", "rowframe_query_macros/postgres-postgis-topology"]
 
 [dependencies]
-rowframe = { version = "0.1.0", path = "../rowframe", default-features = false, features = ["postgres-async"] }
+rowframe = { version = "0.1.1", path = "../rowframe", default-features = false, features = ["postgres-async"] }
 # Generated code calls helpers in this exact version of the runtime.
-rowframe_query_macros = { version = "=0.1.0", path = "macros" }
+rowframe_query_macros = { version = "=0.1.1", path = "macros" }
 serde = { version = "1", optional = true }
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 

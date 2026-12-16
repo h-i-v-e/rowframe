@@ -49,7 +49,11 @@ impl<T: ToSql + Sync> CodecParameter<T> for &Option<&T> {}
 #[cfg(feature = "postgres-array")]
 mod array_parameters {
     use super::{CodecParameter, ToSql};
-    use rowframe::postgres::PgArray;
+    use rowframe::postgres::{PgArray, PgArrayRef};
+
+    impl<T: ToSql + Sync> CodecParameter<PgArray<Option<T>>> for PgArrayRef<'_, T> {}
+    impl<T: ToSql + Sync> CodecParameter<PgArray<Option<T>>> for PgArrayRef<'_, Option<T>> {}
+    impl CodecParameter<PgArray<Option<String>>> for PgArrayRef<'_, &str> {}
 
     // PostgreSQL arrays can contain NULLs regardless of the column's
     // nullability. Nonnullable elements are also valid when binding.

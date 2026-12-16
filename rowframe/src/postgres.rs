@@ -82,6 +82,8 @@ pub mod deadpool;
 #[cfg(feature = "postgres-async")]
 mod listener;
 #[cfg(feature = "postgres-async")]
+mod pipeline;
+#[cfg(feature = "postgres-async")]
 mod pooled;
 #[cfg(feature = "postgres-async")]
 mod statement_cache;
@@ -96,7 +98,7 @@ mod typed_query;
 
 pub use crate::field::{FieldFormat as PostgresFormat, FieldFormats as PostgresFormats};
 #[cfg(feature = "postgres-array")]
-pub use array::{PgArray, PgArrayDimension};
+pub use array::{PgArray, PgArrayDimension, PgArrayRef};
 #[cfg(feature = "postgres-async")]
 pub use asynchronous::{AsyncPostgresConnection, AsyncPostgresStatement};
 #[cfg(feature = "postgres-async")]
@@ -116,6 +118,8 @@ pub use interval::PgInterval;
 #[cfg(feature = "postgres-async")]
 pub use listener::{PostgresListener, PostgresNotification};
 pub use param::{EncodedParameter, Param, ParamType, ParameterBuffer, ToSql};
+#[cfg(feature = "postgres-async")]
+pub use pipeline::{PipelineResponse, PipelineResults, PostgresPipeline};
 #[cfg(feature = "postgres-async")]
 pub use pooled::{PooledPostgresConnection, PooledPostgresStatement, PooledResponseRef};
 pub use receive::{ExecuteResult, PostgresTransactionStatus};

@@ -4,7 +4,7 @@ from io import StringIO
 import unittest
 from unittest.mock import patch
 
-from summarize import CASES, DRIVERS, read_samples
+from summarize import CASES, DRIVERS, EXPERIMENTS, paired_wall, read_experiments, read_samples
 
 
 class SampleChecks(unittest.TestCase):
@@ -43,3 +43,49 @@ class SampleChecks(unittest.TestCase):
         self.rows.append(self.rows[0])
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.check_samples()
+
+
+class ExperimentChecks(unittest.TestCase):
+    def setUp(self):
+        self.rows = [
+            f"{case},{driver},1,{n},80000,44000,1200,{500 if case == 'FirstRow' else 0},123"
+            for case, (n, drivers) in EXPERIMENTS.items()
+            for driver in sorted(drivers)
+        ]
+
+    def read(self):
+        header = "case,driver,round,items,wall_ns,cpu_ns,p95_ns,first_ns,checksum\n"
+        with patch("builtins.open", return_value=StringIO(header + "\n".join(self.rows))):
+            return read_experiments("experiments.csv", 1)
+
+    def test_per_id_and_per_scan_units(self):
+        samples = self.read()
+        self.assertEqual(samples["Groups", "prepared"][1], (125, 68.75, 1200, 0))
+        self.assertEqual(samples["FirstRow", "rowframe"][1], (2000, 1100, 1200, 500))
+
+    def test_bad_first_row_timestamp(self):
+        self.rows[-1] = self.rows[-1].replace(",500,", ",5000,")
+        with self.assertRaisesRegex(ValueError, "invalid timings"):
+            self.read()
+
+    def test_mismatched_checksum(self):
+        self.rows[1] = self.rows[1].replace(",123", ",456")
+        with self.assertRaisesRegex(ValueError, "mismatched experiment"):
+            self.read()
+
+    def test_missing_driver(self):
+        self.rows.pop()
+        with self.assertRaisesRegex(ValueError, "missing experiment"):
+            self.read()
+
+    def test_duplicate_driver(self):
+        self.rows.append(self.rows[0])
+        with self.assertRaisesRegex(ValueError, "duplicate experiment"):
+            self.read()
+
+    def test_deltas_use_round_numbers_regardless_of_csv_order(self):
+        samples = {
+            ("Lookup", "rowframe"): {1: (81,), 2: (10,)},
+            ("Lookup", "sqlx"): {2: (14,), 1: (80,)},
+        }
+        self.assertEqual(paired_wall(samples, "Lookup", "sqlx"), [1, -4])

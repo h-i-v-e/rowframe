@@ -448,8 +448,16 @@ fn describe_positional(
             )
         })?;
         options.parameter_types.insert(slot, source.clone());
+        let value = if matches!(rust, RustType::Array(_))
+            && let syn::Type::Reference(reference) = &param.ty
+            && matches!(&*reference.elem, syn::Type::Slice(_))
+        {
+            quote!(#runtime::rowframe::postgres::PgArrayRef(#argument))
+        } else {
+            quote!(#argument)
+        };
         bindings.push(
-            Binding::codec(quote!(#argument), &rust, postgres_type, runtime)
+            Binding::codec(value, &rust, postgres_type, runtime)
                 .map_err(|error| Error::new_spanned(&param.ty, error))?,
         );
     }

@@ -218,7 +218,7 @@ included in such a catalog to expose the result types of PostGIS functions
 outside the offline analyzer's built-in SQL signatures.
 
 An inferred array projection uses `PgArray<Option<T>>` because each element
-can be SQL NULL. Bind either `PgArray<T>` or `PgArray<Option<T>>`. Array
+can be SQL NULL. Bind `PgArray<T>` or `PgArray<Option<T>>` when you need a specific shape. Array
 dimensions and lower bounds remain available through the Rust value.
 Use `types("json" => &JsonRawValue)` with `rowframe::codec::JsonRawValue` to
 borrow JSON directly from the result.
@@ -515,6 +515,47 @@ pub struct Account;
 Selectors refer to the generated Rust fields, including raw identifiers such
 as `r#type`. The macro rejects unknown or repeated selectors and duplicate
 serialized keys at compile time. These options configure serialization only.
+
+## Batch input IDs with a slice
+
+Enable `postgres-array` and declare a positional slice parameter to bind the
+whole collection as one PostgreSQL array. The macro checks the element type
+and encodes the borrowed slice using `PgArrayRef`. You can pass a subslice
+without allocating a new vector or building a variable-length SQL string.
+
+```rust
+# #[cfg(feature = "postgres-array")]
+# mod example {
+use rowframe_query::{Error, QueryExecutor, query_row};
+
+#[query_row(
+    schema = "examples/db/schema.sql",
+    queries(
+        by_ids(ids: &[i64]) =
+            "SELECT id, email FROM account WHERE id = ANY($1) ORDER BY id",
+    )
+)]
+struct Account;
+
+async fn lookup(db: &mut impl QueryExecutor, ids: &[i64]) -> Result<(), Error> {
+    for group in ids.chunks(64) {
+        let accounts = Account::by_ids(db, group).await?;
+        for account in accounts.rows() {
+            let account = account?;
+            println!("{} {:?}", account.id, account.email);
+        }
+    }
+    Ok(())
+}
+# }
+```
+
+Choose the group size for your data. Calling the generated method with an empty
+slice binds an empty array. In this query duplicate IDs within a group match
+the same account once, missing IDs yield no row, and `ORDER BY` sorts each
+group independently. Each call uses a separate SQL statement. Use independent
+pipelined lookups when you need one outcome per input. A positional `&[u8]`
+remains a single `bytea` parameter.
 
 ## Reading in batches
 

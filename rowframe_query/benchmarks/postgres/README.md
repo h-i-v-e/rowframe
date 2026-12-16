@@ -2,7 +2,7 @@
 
 Run from the repository root with Rust, Bash, Docker, OpenSSL, Python 3.8+
 and a local PostgreSQL 17 image. The script uses a temporary database in
-memory and a random loopback port. It prints the path to both CSV files
+memory and a random loopback port. It prints the directory holding the CSV files
 and stops its own container on exit.
 
 ```sh
@@ -15,11 +15,27 @@ prints the image ID, server version and Rust version, and never pulls an image.
 The nested Cargo workspace pins the comparison clients and keeps them out of
 the library dependency graph.
 
+### Compare native TCP and Unix sockets
+
+On a Unix host with PostgreSQL server tools installed, use the same binary
+against a fresh local cluster. The runner uses `pg_config --bindir` or the
+directory in `ROWFRAME_PG_BIN`. Run as a regular user. It binds only to
+loopback, puts the Unix socket in a private directory, then stops and removes
+the test cluster. No existing PostgreSQL data directory is used.
+
+```sh
+ROWFRAME_BENCH_ROUNDS=24 rowframe_query/benchmarks/postgres/run.sh --native --check
+```
+
+Results are prefixed with `native-tcp-`, `native-unix-` or `docker-tcp-`. The
+Docker and native runs are separate. Record server versions, platform and
+load for each. Multiple runs on shared machines can change the ranking.
+
 ## What the measurements cover
 
 Each client gets one connection, an identical session-local table with 8,192
-rows, and the same SQL files and key sequence. Queries run sequentially on a
-single-threaded Tokio runtime over unencrypted loopback TCP with each driver's
+rows, and the same SQL files and key sequence. The original six cases run sequentially on a
+single-threaded Tokio runtime over unencrypted loopback TCP or a Unix socket with each driver's
 usual socket settings. Rowframe and SQLx reuse cached statements. The
 tokio-postgres client holds explicit prepared statements. Each case warms up
 for 24 operations per client. The runner rotates all six client orders and
@@ -40,9 +56,42 @@ connection-local cache for one idle result buffer starting at 128 KiB.
 The Consume case compares time to finish processing the result. It cannot
 establish time to first row or peak memory under bounded streaming.
 
+## Additional experiments
+
+`experiments.csv` records the following workloads separately from the six
+serial cases. These use warmed connections, an untimed warmup round and
+rotating client or method order. Use multiples of 12 rounds to balance both
+three-way and four-way comparisons. SQL and temporary data match across
+clients. The setup and connection costs are outside the timed sections.
+
+- **Groups** compares four Rowframe methods for 640 distinct known IDs in
+  groups of 16. Serial uses cached individual lookups. Pipeline sends 16
+  independent extended queries with their own Parse and Sync. Prepared reuses
+  one explicit prepared statement across all sets of 16 bindings. Array sends
+  the 16 IDs together with `WHERE id = ANY($1)`. The harness compares sorted
+  ID and checksum pairs outside the timed section and verifies input order for
+  all methods except Array. Array has different semantics for duplicate or
+  missing keys. Timing is per ID and P95 covers the whole group of 16.
+- **Concurrent** measures aggregate throughput across four connections per
+  driver on a single Tokio runtime thread. Each connection issues 160 serial
+  lookups. Wall time per ID is the reciprocal of throughput. P95 measures the
+  individual request latency including scheduling delays.
+- **FirstRow** records elapsed time to the first projected and checksummed
+  row and the time to drain all 1,024 rows. Each round measures 40 scans.
+  Rowframe buffers the complete reply. The separate `portal-64` trial uses
+  its generated 64-row portal. SQLx and tokio-postgres use streaming APIs.
+  First is the median of the per-round mean first-row latencies. P95 measures
+  completion of a full scan. Each trial verifies row counts and checksums.
+
+The allocation build also reruns Groups and asserts zero allocator calls,
+bytes and peak growth on every warmed round. The `group-alloc-check.csv` file
+contains instrumented group timings for diagnostics. Use the uninstrumented
+CSV for performance comparisons. Concurrency and first-row tests have no
+allocation gate.
+
 ## Interpreting the results
 
-The timing build records intervals between completed operations on one
+For the six original cases, the timing build records intervals between completed operations on one
 connection, including decoding and the checksum. It reports the median of
 round means for wall time and client process CPU time. The wall-time brackets
 show the middle 50% of those means. The P95 column is the median of each
@@ -56,8 +105,15 @@ rounds for balanced client ordering. To regenerate the summary from the
 printed output directory, run the following from the repository root.
 
 ```sh
-python3 rowframe_query/benchmarks/postgres/summarize.py /path/to/time.csv /path/to/alloc.csv --check
+prefix=/path/to/results/native-tcp-
+python3 rowframe_query/benchmarks/postgres/summarize.py \
+    "${prefix}time.csv" "${prefix}alloc.csv" --experiments "${prefix}experiments.csv" --check
 ```
+
+The summary also pairs samples by case and round, then reports the median
+wall-time difference and number of Rowframe wins. A negative difference
+favors Rowframe. Differences of separately calculated medians can disagree
+with this paired estimate.
 
 The separate `allocations` build measures six rounds of 20 operations per case.
 It counts successful calls to Rust's allocator on the runtime thread and
@@ -76,7 +132,26 @@ sample, even if the median stays zero. Shared runners can vary substantially
 in speed, so elapsed time and throughput are reported without pass/fail
 thresholds.
 
-## Local reference run
+## Grouped lookup measurements
+
+On an Apple M4 Pro with Rust 1.97.0 and PostgreSQL 17.11, 24 timing rounds
+gave the following median wall times in µs per ID. Each row compares methods
+on one transport. These measurements are specific to this workload.
+
+| Transport | Serial | Pipeline | Prepared pipeline | Array |
+| --- | ---: | ---: | ---: | ---: |
+| Native TCP | 25.59 | 17.17 | 7.14 | 2.47 |
+| Native Unix socket | 12.74 | 13.11 | 4.56 | 1.73 |
+| Docker Desktop TCP | 187.71 | 34.15 | 20.20 | 12.73 |
+
+On native TCP, the buffered Rowframe scan delivered its first row in
+240.49 µs and finished in 267.37 µs. The 64-row portal delivered its first
+row in 67.12 µs and finished in 659.77 µs. The extra fetches favor workloads
+that need early rows or bounded memory. In the same run SQLx took 51.87 µs
+to the first row and 306.61 µs to finish. The corresponding tokio-postgres
+times were 65.27 µs and 283.02 µs.
+
+## Original 0.1.0 reference run
 
 Apple M4 Pro, macOS 27.2.1 arm64, Rust 1.97.0 release build, PostgreSQL 17.11
 in an arm64 Docker container (image ID `67f41722b7a8`). All 24 timing and six

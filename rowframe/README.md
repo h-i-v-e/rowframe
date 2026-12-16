@@ -48,7 +48,11 @@ export ROWFRAME_PG_DATABASE=postgres
 cargo run -p rowframe --example borrowed_rows
 ```
 
-The example uses plain TCP on loopback only. It reads a nullable value,
+On Unix, unset `ROWFRAME_PG_TCP` and set `ROWFRAME_PG_SOCKET` to the full
+socket filename to use local peer or trust authentication. For example,
+`export ROWFRAME_PG_SOCKET=/var/run/postgresql/.s.PGSQL.5432`.
+
+The example accepts loopback TCP or a Unix socket. It reads a nullable value,
 then runs another query using the same buffer. For a remote database, use
 `connect_tls` with a trusted CA and the server hostname.
 
@@ -57,7 +61,7 @@ then runs another query using the same buffer. For a remote database, use
 | Need | Feature |
 | --- | --- |
 | Blocking TCP | `postgres-tcp` (default) |
-| Tokio connections, transactions, notifications and batches | `postgres-async` |
+| Tokio connections, pipelines, transactions, notifications and batches | `postgres-async` |
 | Connection options from a URL | `postgres-config` |
 | Verified TLS | `postgres-tls` or `postgres-async-tls` |
 | Recycle async result buffers | `postgres-buffer-pool` (default) |

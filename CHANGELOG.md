@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-### Initial release candidate for 0.1.0
+## 0.1.1 — 2026-12-16
+
+- **rowframe** adds ordered pipelines for independent async queries and
+  prepared statements, a borrowed `PgArrayRef` parameter and inlining for the
+  typed row iterator. Both local examples accept a Unix socket filename.
+- **rowframe_query** and **rowframe_query_macros** accept borrowed positional
+  slices as binary array parameters with `postgres-array`. Byte slices retain
+  their `bytea` encoding.
+- The PostgreSQL comparison now reports paired timings, grouped lookups,
+  concurrent throughput and time to the first projected row. It can run on
+  native TCP and Unix sockets as well as Docker.
+
+## 0.1.0
 
 All four crates require Rust 1.89 or newer. The query crate pins the matching
 macro version so generated code and runtime helpers stay in sync.

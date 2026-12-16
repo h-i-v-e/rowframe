@@ -18,6 +18,18 @@ struct Filter {
 )]
 struct Account;
 
+#[cfg(feature = "postgres-array")]
+#[query_row(
+    schema = "tests/fixtures/schema.sql",
+    queries(
+        by_ids(ids: &[i64]) =
+            "SELECT id, email FROM account WHERE id = ANY($1) ORDER BY id",
+        by_emails(emails: &[&str]) =
+            "SELECT id, email FROM account WHERE email = ANY($1) ORDER BY id",
+    )
+)]
+struct AccountGroup;
+
 #[query_row(
     scalar,
     schema = "tests/fixtures/schema.sql",
@@ -74,6 +86,20 @@ async fn exercise(db: &mut impl QueryExecutor) -> Result<(), Error> {
         [],
     )
     .await?;
+
+    #[cfg(feature = "postgres-array")]
+    {
+        let rows = AccountGroup::by_ids(db, &[5, 2, 5, 77]).await?;
+        let ids = rows
+            .rows()
+            .map(|row| row.map(|r| r.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(ids, [2, 5]);
+        drop(rows);
+        assert_eq!(AccountGroup::by_ids(db, &[]).await?.rows().count(), 0);
+        let emails = AccountGroup::by_emails(db, &["6", "missing"]).await?;
+        assert_eq!(emails.rows().next().unwrap()?.email, "6");
+    }
 
     let size = NonZeroU32::new(2).unwrap();
     {

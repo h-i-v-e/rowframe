@@ -31,7 +31,7 @@ jobs:
       - name: Check results and warm allocation budgets
         id: bench
         env:
-          ROWFRAME_BENCH_ROUNDS: "6"
+          ROWFRAME_BENCH_ROUNDS: "12"
         run: |
           docker pull postgres:17
           ./run.sh --check
