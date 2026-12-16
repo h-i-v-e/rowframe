@@ -301,8 +301,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
         self.query_raw(sql, params, PostgresFormat::Binary).await
     }
 
-    /// Execute a query and decode exactly one row with one column into a copyable value.
-    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+    /// Execute a query and decode exactly one row with one column into an owned value.
+    pub async fn query_scalar<T: for<'row> FromSql<'row>>(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -312,7 +312,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PooledPostgresConnection<S> {
 
     /// Decode one column from at most one row. The outer option represents
     /// row presence. Choose an optional value type to decode SQL NULL.
-    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+    pub async fn query_scalar_optional<T: for<'row> FromSql<'row>>(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -691,10 +691,14 @@ impl<'schema> PooledResponseRef<'_, 'schema> {
 
     /// Transfers the receive buffer into a result that can outlive the connection.
     ///
+    /// An empty result leaves the buffer and any unread bytes on the connection.
     /// Row bytes stay in their original allocation. If PostgreSQL bytes were read
     /// past the end of the response, they are saved for the next exchange. If
     /// reserving space for those bytes fails, the connection keeps its buffer.
     pub fn take_buffer(self) -> Result<PooledResponse<'schema>, Error> {
+        if self.range.is_empty() {
+            return Ok(PooledResponse::empty(self.formats));
+        }
         let lease = self.lease.as_ref().expect("query response has a buffer");
         let unread = &lease.buffer[self.unread.clone()];
         self.read_ahead.try_reserve(unread.len())?;
@@ -735,8 +739,8 @@ impl<'schema, S: AsyncRead + AsyncWrite + Unpin> PooledPostgresStatement<'_, 'sc
         Ok(self.connection.response(output.rows, self.formats))
     }
 
-    /// Decode exactly one result row with one column into a copyable value.
-    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+    /// Decode exactly one result row with one column into an owned value.
+    pub async fn query_scalar<T: for<'row> FromSql<'row>>(
         &mut self,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<T, Error> {
@@ -745,7 +749,7 @@ impl<'schema, S: AsyncRead + AsyncWrite + Unpin> PooledPostgresStatement<'_, 'sc
 
     /// Decode one column from at most one row. The outer option represents
     /// row presence. Choose an optional value type to decode SQL NULL.
-    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+    pub async fn query_scalar_optional<T: for<'row> FromSql<'row>>(
         &mut self,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<T>, Error> {
@@ -1094,6 +1098,48 @@ mod tests {
             assert!(!database.database.has_prepared);
             let result = database.query_cached(SQL, &[&14_i64]).await.unwrap();
             assert_eq!(i64::try_from(field(result.rows())).unwrap(), 14);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn empty_lookups_keep_the_receive_buffer_and_unread_bytes() {
+        const SQL: &str = "SELECT 42::bigint WHERE $1";
+        const EMPTY: &[u8] = b"C\0\0\0\rSELECT 0\0";
+        runtime().block_on(async {
+            let (client, mut server) = duplex(1024);
+            let mut database = connection(client, BufferPool::new(0, 256));
+            let storage = database.receive.lease.as_ref().unwrap().buffer.as_ptr();
+            let server = tokio::spawn(async move {
+                expect_request(&mut server, b"PBES").await;
+                let miss = [PARSED, BOUND, NOTICE, EMPTY, READY, &NOTICE[..2]].concat();
+                server.write_all(&miss).await.unwrap();
+                expect_request(&mut server, b"BES").await;
+                send_row(
+                    &mut server,
+                    42,
+                    &[&NOTICE[2..], BOUND, NOTICE].concat(),
+                    &[],
+                )
+                .await;
+            });
+
+            let miss = database
+                .query_optional::<WireNumber>(SQL, &[&false])
+                .await
+                .unwrap();
+            assert!(miss.is_none());
+            assert_eq!(
+                database.receive.lease.as_ref().unwrap().buffer.as_ptr(),
+                storage
+            );
+            assert_eq!(database.receive.read_ahead.capacity(), 0);
+            let hit = database
+                .query_one::<WireNumber>(SQL, &[&true])
+                .await
+                .unwrap();
+            assert!(database.receive.lease.is_none());
+            assert_eq!(i64::from_be_bytes(*hit.project().unwrap()), 42);
             server.await.unwrap();
         });
     }

@@ -8,20 +8,23 @@ expansions reference. A renamed Cargo dependency is supported.
 
 | Macro | Input | Generated API |
 | --- | --- | --- |
-| [`query_row`] | Empty struct and SQL declarations | Async methods and inferred projection fields |
-| [`FromRow`] | Struct with an explicit layout | Positional row decoder |
-| [`PgEnum`] | Unit variants with PostgreSQL labels | Parameter encoder, field decoder and label conversion |
+| `#[query_row]` | Empty struct and SQL declarations | Async methods and inferred projection fields |
+| `#[derive(FromRow)]` | Struct with an explicit layout | Positional row decoder |
+| `#[derive(PgEnum)]` | Unit variants with PostgreSQL labels | Parameter encoder, field decoder and label conversion |
 
 Query checking reads files from the consuming crate and runs offline.
 The field and enum derives need no schema files.
 
-Add the facade to the consuming crate. It selects matching macro features
+Add `rowframe_query` to your application. It selects matching macro features
 when you enable additional codecs.
 
 ```toml
 [dependencies]
 rowframe_query = "0.1"
 ```
+
+See the [query guide](https://docs.rs/rowframe_query/) for complete declarations
+and the [macro reference](https://docs.rs/rowframe_query_macros/) for attribute syntax.
 
 ## License
 

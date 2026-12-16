@@ -7,12 +7,13 @@ and stops its own container on exit.
 
 ```sh
 docker pull postgres:17
-ROWFRAME_BENCH_ROUNDS=24 benchmarks/postgres/run.sh
+ROWFRAME_BENCH_ROUNDS=24 rowframe_query/benchmarks/postgres/run.sh --check
 ```
 
 Set `POSTGRES_IMAGE` to use a different local PostgreSQL 17 image. The runner
-never pulls an image. The nested Cargo workspace pins the comparison clients
-and keeps them out of the library dependency graph.
+prints the image ID, server version and Rust version, and never pulls an image.
+The nested Cargo workspace pins the comparison clients and keeps them out of
+the library dependency graph.
 
 ## What the measurements cover
 
@@ -39,47 +40,73 @@ connection-local cache for one idle result buffer starting at 128 KiB.
 The Consume case compares time to finish processing the result. It cannot
 establish time to first row or peak memory under bounded streaming.
 
-The timing build reports elapsed and client process CPU time per operation.
-The summary gives the median of the round means and the middle 50% of the
-wall times. Each round includes 240 scalar, lookup or update operations,
-36 scans or consumption passes, or 200 decodes per client. Use a multiple
-of six rounds for balanced ordering. To regenerate the summary, run
-`python3 benchmarks/postgres/summarize.py /path/to/time.csv /path/to/alloc.csv`.
+## Interpreting the results
 
-A separate `allocations` build measures six rounds of 20 operations per case.
-It counts requests to Rust's allocator on the runtime thread, including
-reallocations at their new size. Warm-up, connection setup and retained
-buffers are outside these counts. Bytes requested do not measure peak or
-resident memory.
+The timing build records intervals between completed operations on one
+connection, including decoding and the checksum. It reports the median of
+round means for wall time and client process CPU time. The wall-time brackets
+show the middle 50% of those means. The P95 column is the median of each
+round's nearest-rank 95th percentile. Ops/s is the reciprocal of the median
+wall time. This is serial throughput, with one pass over 1,024 rows counting
+as one operation for Scan, Consume and Decode.
+
+A round contains 240 scalar, lookup or update operations, 36 scans or
+consumption passes, or 200 decodes per client. Use a multiple of six timing
+rounds for balanced client ordering. To regenerate the summary from the
+printed output directory, run the following from the repository root.
+
+```sh
+python3 rowframe_query/benchmarks/postgres/summarize.py /path/to/time.csv /path/to/alloc.csv --check
+```
+
+The separate `allocations` build measures six rounds of 20 operations per case.
+It counts successful calls to Rust's allocator on the runtime thread and
+the requested bytes, including reallocations at their new size. Peak is the
+maximum increase in live heap bytes over the start of any measured round.
+It accounts for frees and size changes, including frees of storage from
+earlier rounds. It excludes allocator overhead, preallocated buffers, the
+server and memory on other threads. A zero peak can reflect buffer reuse
+and says nothing about total resident memory.
+
+The [benchmark workflow](../../../.github/workflows/benchmarks.yml) runs
+`--check` and saves the CSVs. The summary rejects missing or duplicate samples
+and mismatched driver checksums or operation counts. With `--check`, it also
+requires balanced rounds and fails on **any** allocation in a warm Rowframe
+sample, even if the median stays zero. Shared runners can vary substantially
+in speed, so elapsed time and throughput are reported without pass/fail
+thresholds.
 
 ## Local reference run
 
-Apple M4 Pro, macOS arm64, Rust 1.97.0 release build, PostgreSQL 17.11
-in an arm64 Docker container, 24 timing rounds. Each cell gives **wall
-time / client CPU time** in microseconds per operation.
+Apple M4 Pro, macOS 27.2.1 arm64, Rust 1.97.0 release build, PostgreSQL 17.11
+in an arm64 Docker container (image ID `67f41722b7a8`). All 24 timing and six
+allocation rounds passed the checksum and allocation checks. This was a shared
+development machine with other build and database activity. Each cell below
+gives **median wall time / client CPU time** in microseconds per operation.
 
 | Case | Rowframe | SQLx 0.9.0 | tokio-postgres 0.7.19 |
 | --- | ---: | ---: | ---: |
-| Scalar | 208.47 / 14.51 | 211.34 / 17.31 | 227.45 / 20.57 |
-| Lookup | 210.92 / 15.33 | 209.82 / 17.69 | 227.04 / 20.67 |
-| Scan | 810.36 / 136.93 | 835.66 / 334.94 | 894.40 / 256.14 |
-| Consume | 856.64 / 159.99 | 922.40 / 418.25 | 857.49 / 265.75 |
-| Decode | 24.72 / 24.73 | 87.19 / 86.97 | 28.04 / 27.94 |
-| Update | 213.68 / 14.59 | 213.01 / 17.37 | 232.11 / 19.96 |
+| Scalar | 220.67 / 16.49 | 216.03 / 18.26 | 235.00 / 22.29 |
+| Lookup | 197.73 / 13.58 | 191.25 / 16.02 | 212.16 / 19.36 |
+| Scan | 848.49 / 125.65 | 972.75 / 320.83 | 934.68 / 247.19 |
+| Consume | 940.52 / 125.03 | 889.47 / 297.96 | 835.30 / 219.46 |
+| Decode | 25.43 / 25.39 | 88.95 / 88.83 | 28.51 / 28.47 |
+| Update | 246.94 / 16.73 | 229.09 / 18.61 | 253.24 / 22.31 |
 
-The clearest change was buffered decoding. With this harness, the previous
-Rowframe revisions (`af921af` and query macros at `4c98b14`) took 52.81 µs
-per pass. The updated decoder took 24.72 µs, with a middle 50% range of
-24.20–25.47 µs. The corresponding ranges were 86.53–88.26 µs for SQLx and
-27.75–28.75 µs for tokio-postgres.
+The clearest difference was decoding a retained 1,024-row result. The middle
+50% of the round means spanned 24.96–25.72 µs for Rowframe, 88.46–90.16 µs
+for SQLx and 28.11–28.91 µs for tokio-postgres. Timings for operations involving
+the network overlapped. Even the two identical Rowframe code paths in Scan
+and Consume recorded noticeably different wall times.
 
-Rowframe recorded zero allocator calls during the measured warm operations.
-For Scan, SQLx averaged about 1,077 calls per operation and tokio-postgres
-about 1,102. All three reused retained rows without allocations in Decode.
+| Scan of 1,024 rows | Serial ops/s | P95 (µs) | Calls/op | Peak extra bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Rowframe | 1,179 | 2,786.40 | 0 | 0 |
+| SQLx | 1,028 | 2,122.04 | 1,079 | 310,552 |
+| tokio-postgres | 1,070 | 2,468.40 | 1,106.8 | 303,776 |
 
-Network timings were much more variable. For example, the middle 50% of
-lookup times spanned 204–217 µs for Rowframe and 202–216 µs for SQLx.
-The small differences between these two on point queries are inconclusive.
-For Scan, the ranges were 635–840, 728–1,003 and 805–962 µs respectively.
-Repeat on the target deployment before drawing conclusions about throughput
-under concurrency, remote latency, TLS or durable writes.
+In this run Rowframe used less client CPU in all six cases, but had the
+highest Scan P95. It made no warm allocator requests across the six cases.
+All three clients performed Decode without allocations. Repeat on the target
+deployment before drawing conclusions about concurrent traffic, remote
+latency, TLS or durable writes.

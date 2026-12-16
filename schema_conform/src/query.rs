@@ -122,6 +122,7 @@ pub struct QueryFunctionSignature {
 
 /// Failures encountered when inferring the result columns of a statement.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum QueryTypeError {
     #[error("{0}")]
     /// The SQL parser rejected the statement.

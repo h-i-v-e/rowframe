@@ -159,15 +159,15 @@ impl Normalizer<'_> {
                 let operand = self.operand(expr)?;
                 self.record_cast(operand, &target)
             }
-            Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } if let Expr::Value(value) = strip_nested(expr)
-                && let Value::Number(number, false) = &value.value =>
-            {
-                number_literal(&format!("-{number}"))
+            Expr::UnaryOp { op, expr } => {
+                if *op == UnaryOperator::Minus
+                    && let Expr::Value(value) = strip_nested(expr)
+                    && let Value::Number(number, false) = &value.value
+                {
+                    return number_literal(&format!("-{number}"));
+                }
+                unary(*op, self.operand(expr)?)
             }
-            Expr::UnaryOp { op, expr } => unary(*op, self.operand(expr)?),
             Expr::BinaryOp { left, op, right } => {
                 let (left, right) = (self.operand(left)?, self.operand(right)?);
                 match op {

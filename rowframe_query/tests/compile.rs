@@ -591,7 +591,9 @@ fn check_serde_option_diagnostics(root: &Path, consumer: &Path) {
 
 fn check(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO"))
-        .args(["check", "--offline", "--quiet", "--target-dir"])
+        // Diagnostics are asserted as plain text, even when CI forces colors.
+        .args(["check", "--offline", "--quiet", "--color=never"])
+        .arg("--target-dir")
         .arg(root.join("target"))
         .args(args)
         .current_dir(root)

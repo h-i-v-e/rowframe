@@ -316,13 +316,20 @@ impl Exchange {
     ) -> Result<Option<CompletedExchange>, Error> {
         match frame.tag {
             // PostgreSQL may send these asynchronously alongside any response.
-            b'N' => return Ok(None),
-            b'A' => {
-                on_notification(frame.body)?;
-                return Ok(None);
-            }
-            b'S' => {
-                read_parameter_status(frame.body)?;
+            b'N' | b'A' | b'S' => {
+                if frame.tag == b'A' {
+                    on_notification(frame.body)?;
+                } else if frame.tag == b'S' {
+                    read_parameter_status(frame.body)?;
+                }
+                // Exclude leading metadata so an empty result has an empty range.
+                // Once a DataRow arrives, the start stays fixed.
+                if matches!(self.phase, Phase::Execute)
+                    && matches!(self.mode, ResultMode::Rows(_))
+                    && self.rows.start == frame.start
+                {
+                    self.rows.start += HEADER_LEN + frame.body.len();
+                }
                 return Ok(None);
             }
             b'E' if self.server_error.is_none() => {
@@ -558,6 +565,9 @@ pub(super) fn read_server_error(mut body: &[u8]) -> Result<Error, Error> {
 }
 
 #[cfg(test)]
+mod robustness;
+
+#[cfg(test)]
 mod tests {
     use std::io;
 
@@ -668,6 +678,8 @@ mod tests {
         let rows = b"D\0\0\0\x06\0\0N\0\0\0\x05\0D\0\0\0\x06\0\0";
         let mut buffer = [
             &b"1\0\0\0\x042\0\0\0\x04"[..],
+            b"N\0\0\0\x05\0A\0\0\0\x0c\0\0\0\x01a\0b\0",
+            b"S\0\0\0\x19client_encoding\0UTF8\0",
             rows,
             b"C\0\0\0\x0dSELECT 2\0Z\0\0\0\x05I",
             b"N\0\0",
@@ -676,14 +688,35 @@ mod tests {
         let length = buffer.len();
         let mut reader = Reader::new(&mut buffer, 0..length);
         let mut exchange = Exchange::new(Phase::ParseQuery, ResultMode::Rows(Some(0)));
+        let mut notifications = 0;
         let output = loop {
             let end = reader.frame_end().unwrap().unwrap();
-            if let Some(done) = exchange.accept(reader.take_frame(end)).unwrap() {
+            let result = exchange.accept_with_notifications(reader.take_frame(end), |body| {
+                assert_eq!(body, b"\0\0\0\x01a\0b\0");
+                notifications += 1;
+                Ok(())
+            });
+            if let Some(done) = result.unwrap() {
                 break done.result.unwrap();
             }
         };
+        assert_eq!(notifications, 1);
         assert_eq!(reader.unread(), length - 3..length);
         assert_eq!(&buffer[output.rows], rows);
+    }
+
+    #[test]
+    fn leading_parameter_status_still_checks_the_client_encoding() {
+        let mut exchange = Exchange::new(Phase::Execute, ResultMode::Rows(None));
+        let status = Frame {
+            start: 0,
+            tag: b'S',
+            body: b"client_encoding\0LATIN1\0",
+        };
+        assert!(matches!(
+            exchange.accept(status),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]

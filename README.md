@@ -54,17 +54,27 @@ SQL `NULL` from a string borrowed from the response.
 
 ## Build and test
 
-Run these commands from the repository root with a Rust toolchain that supports
-the 2024 edition.
+All four crates support Rust 1.89 or newer. The driver includes TCP by
+default. On Unix, disabling its default features gives a blocking socket client
+with no external dependencies.
+
+Run these commands from the repository root. The examples run without a server
+when `ROWFRAME_PG_TCP` is unset.
 
 ```sh
 cargo test --locked --workspace --all-features
 cargo doc --locked --workspace --all-features --no-deps
+cargo run --locked -p rowframe_query --example checked_query
+cargo run --locked -p schema_conform --no-default-features --features sqlite --example reconcile_sqlite
 ```
 
-Each project's README explains how to run its optional database tests.
+To run a query against PostgreSQL, see the [borrowed rows example](rowframe/README.md#run-against-local-postgresql).
+The [contributor guide](CONTRIBUTING.md#database-tests) covers live database tests.
 The [PostgreSQL benchmarks](rowframe_query/benchmarks/postgres/) have a
 separate workspace so the comparison clients stay out of library builds.
+
+See the [changelog](CHANGELOG.md) for release notes, the [release guide](RELEASING.md)
+for publication steps and the [security policy](SECURITY.md) to report a vulnerability.
 
 ## License
 

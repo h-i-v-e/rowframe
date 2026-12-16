@@ -203,11 +203,11 @@ where
     }
 }
 
-pub(crate) fn scalar<T: Copy + for<'row> FromSql<'row>>(rows: Rows<'_>) -> Result<T, Error> {
+pub(crate) fn scalar<T: for<'row> FromSql<'row>>(rows: Rows<'_>) -> Result<T, Error> {
     optional_scalar(rows)?.ok_or(Error::NoRows)
 }
 
-pub(crate) fn optional_scalar<T: Copy + for<'row> FromSql<'row>>(
+pub(crate) fn optional_scalar<T: for<'row> FromSql<'row>>(
     rows: Rows<'_>,
 ) -> Result<Option<T>, Error> {
     optional_row(rows)?
@@ -343,6 +343,28 @@ mod tests {
 
     fn response(bytes: &[u8]) -> Response<'_> {
         Response::new(bytes, FieldFormat::Text.into())
+    }
+
+    #[test]
+    fn owned_scalars_outlive_the_response_buffer() {
+        let (name, bytes) = {
+            let buffer = NAME.to_vec();
+            let result = response(&buffer);
+            (
+                scalar::<String>(result.rows()).unwrap(),
+                optional_scalar::<Vec<u8>>(result.rows()).unwrap(),
+            )
+        };
+        assert_eq!(name, "Ada");
+        assert_eq!(bytes.as_deref(), Some(b"Ada".as_slice()));
+        assert_eq!(
+            optional_scalar::<String>(response(&[]).rows()).unwrap(),
+            None
+        );
+        assert!(matches!(
+            scalar::<String>(response(INVALID_NAME).rows()),
+            Err(Error::DecodeField { .. })
+        ));
     }
 
     #[test]

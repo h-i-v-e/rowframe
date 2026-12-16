@@ -1,4 +1,4 @@
-#![doc = include_str!("../README.md")]
+#![doc = include_str!("guide.md")]
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "mariadb")]
@@ -66,6 +66,7 @@ pub enum SkippedDrop {
 
 /// A schema definition, planning, or database error.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The desired schema is inconsistent or could not be parsed.
     #[error("invalid schema: {0}")]

@@ -2,9 +2,14 @@
 name = "schema_conform"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Declarative SQL schema migrations for PostgreSQL, SQLite, and MariaDB"
 license = "0BSD AND PostgreSQL"
 repository.workspace = true
+keywords = ["migrations", "schema", "postgresql", "sqlite", "mariadb"]
+categories = ["database"]
+# This replay needs migration files from a separate application checkout.
+exclude = ["/tests/postgres_parking_v60.rs", "/tests/fixtures/parking_v60/"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -25,12 +30,16 @@ name = "schema-conform-catalog"
 required-features = ["postgres-catalog-cli"]
 
 [dependencies]
-mysql = { version = "28.0.4", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+mysql = { version = "28.0.4", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls"] }
 postgres = { version = "0.19.14", optional = true }
 rusqlite = { version = "0.43.0", optional = true, features = ["bundled", "hooks"] }
 serde = { version = "1", optional = true, features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = { workspace = true, optional = true }
 sha2 = { version = "0.11", optional = true }
 sqlparser = "0.64"
 tempfile = { version = "3", optional = true }
 thiserror = "2"
+
+[[example]]
+name = "reconcile_sqlite"
+required-features = ["sqlite"]

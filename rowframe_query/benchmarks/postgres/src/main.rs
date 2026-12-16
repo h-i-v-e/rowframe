@@ -17,13 +17,15 @@ enum Case {
     Update,
 }
 
+const MAX_OPERATIONS: usize = 240;
+
 impl Case {
     fn iterations(self) -> usize {
         if cfg!(feature = "allocations") {
             return 20;
         }
         match self {
-            Self::Scalar | Self::Lookup | Self::Update => 240,
+            Self::Scalar | Self::Lookup | Self::Update => MAX_OPERATIONS,
             Self::Scan | Self::Consume => 36,
             Self::Decode => 200,
         }
@@ -57,24 +59,33 @@ fn cpu_ns() -> u64 {
 async fn sample<D: Driver>(db: &mut D, case: Case, round: usize) -> Result<u64> {
     let n = if round == 0 { 24 } else { case.iterations() };
     let mut checksum = 0_u64;
+    let mut latencies = [0; MAX_OPERATIONS];
+    let latencies = &mut latencies[..n];
     let cpu = cpu_ns();
     let start = Instant::now();
+    let mut previous = start;
     #[cfg(feature = "allocations")]
     allocations::reset();
-    for i in 0..n {
+    for (i, elapsed) in latencies.iter_mut().enumerate() {
         let key = 1 + ((i * 127 + round * 997) % 7168) as i64;
         let result = black_box(db.run(case, key).await?);
         checksum = checksum.rotate_left(9) ^ result as u64;
+        let now = Instant::now();
+        *elapsed = now.duration_since(previous).as_nanos();
+        previous = now;
     }
     #[cfg(feature = "allocations")]
-    let (calls, bytes) = allocations::read();
+    let allocations::Stats {
+        calls, bytes, peak, ..
+    } = allocations::read();
     #[cfg(not(feature = "allocations"))]
-    let (calls, bytes) = ("", "");
-    let wall = start.elapsed().as_nanos();
+    let (calls, bytes, peak) = ("", "", "");
+    let wall = previous.duration_since(start).as_nanos();
     let used = cpu_ns() - cpu;
     if round != 0 {
+        let p95 = latencies.select_nth_unstable((n * 95).div_ceil(100) - 1).1;
         println!(
-            "{case:?},{round},{},{n},{wall},{used},{calls},{bytes},{checksum}",
+            "{case:?},{round},{},{n},{wall},{used},{calls},{bytes},{checksum},{p95},{peak}",
             D::NAME
         );
     }
@@ -99,7 +110,9 @@ async fn compare() -> Result<()> {
         [1, 0, 2],
         [0, 2, 1],
     ];
-    println!("case,round,driver,operations,wall_ns,cpu_ns,allocations,bytes,checksum");
+    println!(
+        "case,round,driver,operations,wall_ns,cpu_ns,allocations,bytes,checksum,p95_ns,peak_bytes"
+    );
     for case in [
         Case::Scalar,
         Case::Lookup,

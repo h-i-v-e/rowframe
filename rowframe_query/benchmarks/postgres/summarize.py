@@ -1,39 +1,69 @@
-"""Summarize separate, uninstrumented timing and allocation runs."""
+"""Validate and summarize separate timing and allocation runs."""
 
+import argparse
 import csv
 from collections import defaultdict
 from statistics import median, quantiles
-import sys
+
+CASES = {"Scalar", "Lookup", "Scan", "Consume", "Decode", "Update"}
+DRIVERS = {"rowframe", "sqlx", "tokio-postgres"}
 
 
-def read_samples(path, metrics):
+def read_samples(path, *, allocations=False, check=False):
     samples = defaultdict(list)
+    checksums = {}
+    seen = set()
     with open(path, newline="") as source:
         for row in csv.DictReader(source):
-            key = (row["case"], row["driver"])
-            n = int(row["operations"])
-            samples[key].append(tuple(int(row[name]) / n for name in metrics))
+            case, driver = row["case"], row["driver"]
+            round_id, n = int(row["round"]), int(row["operations"])
+            key = (case, driver, round_id)
+            if key in seen or n <= 0 or round_id <= 0:
+                raise ValueError(f"invalid or duplicate sample {key}")
+            seen.add(key)
+            result = n, int(row["checksum"])
+            if checksums.setdefault((case, round_id), result) != result:
+                raise ValueError(f"driver results differ for {case} round {round_id}")
+            if allocations:
+                calls, size, peak = (int(row[k]) for k in ("allocations", "bytes", "peak_bytes"))
+                if check and driver == "rowframe" and (calls or size or peak):
+                    raise ValueError(f"{case} round {round_id} allocated {size} bytes in {calls} calls")
+                values = calls / n, size / n, peak
+            else:
+                values = int(row["wall_ns"]) / n, int(row["cpu_ns"]) / n, int(row["p95_ns"])
+            samples[case, driver].append(values)
+
+    rounds = max((r for _, _, r in seen), default=0)
+    if not rounds or len(seen) != rounds * len(CASES) * len(DRIVERS) or any(
+        case not in CASES or driver not in DRIVERS for case, driver, _ in seen
+    ):
+        raise ValueError(f"expected all cases and drivers in every round of {path}")
+    if check and (rounds % 6 or (allocations and rounds != 6)):
+        raise ValueError("expected balanced timing rounds and six allocation rounds")
     return samples
 
 
-def summarize(time_path, allocation_path):
-    timings = read_samples(time_path, ("wall_ns", "cpu_ns"))
-    allocations = read_samples(allocation_path, ("allocations", "bytes"))
-    if timings.keys() != allocations.keys() or not timings:
-        raise ValueError("expected the same cases and drivers in both runs")
-    print("Median of round means per operation, wall IQR in brackets")
-    print("Case     Driver            Wall µs      [p25, p75]         CPU µs     Calls      Bytes")
-    for case, driver in sorted(timings):
-        key = (case, driver)
-        wall, cpu = zip(*timings[key])
+def summarize(time_path, allocation_path, check=False):
+    timings = read_samples(time_path, check=check)
+    allocations = read_samples(allocation_path, allocations=True, check=check)
+    print("Medians across rounds. Wall IQR in brackets. Peak is the maximum extra live bytes.")
+    print("Case     Driver            Wall µs      [p25, p75]      P95 µs    CPU µs     Ops/s     Calls      Bytes       Peak")
+    for key in sorted(timings):
+        case, driver = key
+        wall, cpu, p95 = zip(*timings[key])
         low, _, high = quantiles(wall, n=4, method="inclusive") if len(wall) > 1 else wall * 3
-        calls, size = map(median, zip(*allocations[key]))
+        calls, size, peak = zip(*allocations[key])
         print(
             f"{case:8} {driver:15} {median(wall)/1000:9.2f} "
             f"[{low/1000:8.2f}, {high/1000:8.2f}] "
-            f"{median(cpu)/1000:9.2f} {calls:9.2f} {size:10.1f}"
+            f"{median(p95)/1000:9.2f} {median(cpu)/1000:9.2f} {1e9/median(wall):9.0f} "
+            f"{median(calls):9.2f} {median(size):10.1f} {max(peak):10d}"
         )
 
 
 if __name__ == "__main__":
-    summarize(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("time_path")
+    parser.add_argument("allocation_path")
+    parser.add_argument("--check", action="store_true", help="require balanced samples and zero warm Rowframe allocations")
+    summarize(**vars(parser.parse_args()))

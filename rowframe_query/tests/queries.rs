@@ -241,3 +241,15 @@ fn postgres_generated_queries_borrow_rows_and_detach_pooled_results() {
 fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
 }
+
+#[cfg(feature = "postgres-config")]
+#[test]
+fn connection_options_are_available_through_the_query_crate() {
+    use rowframe_query::rowframe::postgres::PostgresConnectionOptions;
+
+    let options: PostgresConnectionOptions = "postgresql://reader@db.example.test:5433/app"
+        .parse()
+        .unwrap();
+    assert_eq!(options.port, 5433);
+    assert_eq!(options.database.as_deref(), Some("app"));
+}

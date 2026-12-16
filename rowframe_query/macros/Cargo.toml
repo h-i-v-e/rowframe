@@ -2,9 +2,12 @@
 name = "rowframe_query_macros"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Compile-time SQL projections and row decoders for rowframe_query"
 license = "0BSD"
 repository.workspace = true
+keywords = ["postgres", "sql", "macros", "derive"]
+categories = ["database", "development-tools"]
 
 [package.metadata.docs.rs]
 all-features = true

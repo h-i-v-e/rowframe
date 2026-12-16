@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use x509_parser::asn1_rs::oid;
@@ -26,9 +27,11 @@ impl PostgresTlsConfig {
     ///
     /// The server must present a trusted certificate valid for the supplied server name.
     /// An empty bundle or an invalid certificate returns an error.
-    pub fn from_pem(mut pem: &[u8]) -> Result<Self, Error> {
+    /// This selects the AWS-LC provider for this client only. To supply a
+    /// different provider, use [`Self::from_rustls`].
+    pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
         let mut roots = RootCertStore::empty();
-        for certificate in rustls_pemfile::certs(&mut pem) {
+        for certificate in CertificateDer::pem_slice_iter(pem) {
             let certificate = certificate
                 .map_err(|_| PostgresError::TlsConfiguration("malformed PostgreSQL CA bundle"))?;
             roots.add(certificate).map_err(PostgresError::Tls)?;
@@ -40,12 +43,11 @@ impl PostgresTlsConfig {
             .into());
         }
 
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(PostgresError::Tls)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(PostgresError::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Ok(Self(Arc::new(config)))
     }
 
@@ -141,5 +143,40 @@ fn rsa_pss_hash(signature: &AlgorithmIdentifier<'_>) -> Option<CertificateHash> 
         oid if oid == &OID_NIST_HASH_SHA384 => Some(Sha384),
         oid if oid == &OID_NIST_HASH_SHA512 => Some(Sha512),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_or_malformed_ca_bundles() {
+        let missing = PostgresTlsConfig::from_pem(b"");
+        assert!(matches!(
+            missing,
+            Err(Error::Postgres(PostgresError::TlsConfiguration(
+                "PostgreSQL CA bundle contains no certificates"
+            )))
+        ));
+
+        let malformed = PostgresTlsConfig::from_pem(b"-----BEGIN CERTIFICATE-----\n");
+        assert!(matches!(
+            malformed,
+            Err(Error::Postgres(PostgresError::TlsConfiguration(
+                "malformed PostgreSQL CA bundle"
+            )))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_der_even_in_well_formed_pem() {
+        let invalid = PostgresTlsConfig::from_pem(
+            b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+        );
+        assert!(matches!(
+            invalid,
+            Err(Error::Postgres(PostgresError::Tls(_)))
+        ));
     }
 }

@@ -2,21 +2,24 @@
 name = "rowframe"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Low-level PostgreSQL queries with borrowed rows and reusable result buffers"
 license = "0BSD"
 repository.workspace = true
+keywords = ["postgres", "postgresql", "database", "async", "zero-copy"]
+categories = ["database", "asynchronous"]
 
 [package.metadata.docs.rs]
 all-features = true
 
 [features]
-default = ["postgres-buffer-pool"]
+default = ["postgres-tcp", "postgres-buffer-pool"]
 # Retained for existing manifests. PostgreSQL is always the backend.
 postgres = []
 postgres-buffer-pool = []
 postgres-tcp = ["dep:postgres-protocol"]
 postgres-async = ["postgres-tcp", "dep:tokio"]
-postgres-tls = ["postgres-tcp", "dep:rustls", "dep:rustls-pemfile", "dep:sha2", "dep:x509-parser"]
+postgres-tls = ["postgres-tcp", "dep:rustls", "dep:sha2", "dep:x509-parser"]
 postgres-async-tls = ["postgres-async", "postgres-tls", "dep:tokio-rustls"]
 postgres-config = ["postgres-async", "dep:percent-encoding", "dep:url"]
 postgres-deadpool = ["postgres-async", "dep:deadpool"]
@@ -37,13 +40,16 @@ deadpool = { version = "0.13", default-features = false, features = ["managed"],
 percent-encoding = { version = "2", optional = true }
 postgres-protocol = { version = "0.6.12", optional = true }
 rust_decimal = { version = "1.42", default-features = false, optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-rustls-pemfile = { version = "2", optional = true }
+rustls = { version = "0.23.15", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 serde = { version = "1", optional = true }
-serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"], optional = true }
+serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"], optional = true }
 sha2 = { version = "0.11", optional = true }
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"], optional = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"], optional = true }
 url = { version = "2", optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 x509-parser = { version = "0.18", optional = true }
+
+[[example]]
+name = "borrowed_rows"
+required-features = ["postgres-tcp"]

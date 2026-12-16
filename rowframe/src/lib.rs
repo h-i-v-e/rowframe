@@ -48,7 +48,7 @@
 //!
 //! | Feature | Enables |
 //! | --- | --- |
-//! | `postgres-tcp` | Blocking TCP. Unix-domain sockets are available on Unix without it. |
+//! | `postgres-tcp` (default) | Blocking TCP and password authentication |
 //! | `postgres-async` | Tokio connections, transactions, listeners and batched reads |
 //! | `postgres-tls`, `postgres-async-tls` | Verified TLS for blocking or async TCP |
 //! | `postgres-config` | Parse connection URLs and select a transport |
@@ -59,8 +59,10 @@
 //! | `postgres-postgis`, `postgres-postgis-raster`, `postgres-postgis-topology` | Spatial codecs |
 //! | `serde` | Serialize typed results and supported codec values |
 //!
-//! Enable `postgres-tcp` or a feature that includes it on platforms without
-//! Unix sockets. The `postgres` feature is retained for existing manifests.
+//! On Unix, `default-features = false` keeps the socket client with peer or
+//! trust authentication and no external dependencies. Other platforms need
+//! `postgres-tcp` or a feature that includes it. The `postgres` feature is
+//! retained for existing manifests.
 //!
 //! # License
 //!
@@ -118,14 +120,17 @@ pub trait Connection {
         params: &[&Self::Parameter<'a>],
     ) -> Result<Response<'_>, Error>;
 
-    /// Execute a query and decode exactly one row with one column into a copyable value.
+    /// Execute a query and decode exactly one row with one column into an owned value.
+    ///
+    /// The result can outlive the response buffer. Use `String` for text or
+    /// `Vec<u8>` for bytes. To borrow field data instead, use [`Self::query`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::NoRows`] or [`Error::TooManyRows`] on a cardinality
     /// mismatch and [`Error::ColumnCount`] for an unexpected row width.
     /// Query and field decoding errors propagate to the caller.
-    fn query_scalar<'a, T: Copy + for<'row> FromSql<'row>>(
+    fn query_scalar<'a, T: for<'row> FromSql<'row>>(
         &mut self,
         sql: &str,
         params: &[&Self::Parameter<'a>],
@@ -143,7 +148,7 @@ pub trait Connection {
     ///
     /// Multiple rows produce [`Error::TooManyRows`]. The single row must
     /// contain exactly one column decodable as `T`.
-    fn query_scalar_optional<'a, T: Copy + for<'row> FromSql<'row>>(
+    fn query_scalar_optional<'a, T: for<'row> FromSql<'row>>(
         &mut self,
         sql: &str,
         params: &[&Self::Parameter<'a>],
@@ -177,8 +182,8 @@ pub trait Statement {
     /// Execute with a fresh value for each parameter.
     fn query<'a>(&mut self, params: &[&Self::Parameter<'a>]) -> Result<Response<'_>, Error>;
 
-    /// Decode exactly one result row with one column into a copyable value.
-    fn query_scalar<'a, T: Copy + for<'row> FromSql<'row>>(
+    /// Decode exactly one result row with one column into an owned value.
+    fn query_scalar<'a, T: for<'row> FromSql<'row>>(
         &mut self,
         params: &[&Self::Parameter<'a>],
     ) -> Result<T, Error> {
@@ -187,7 +192,7 @@ pub trait Statement {
 
     /// Decode one column from at most one row. The outer option represents
     /// row presence. Choose an optional value type to decode SQL NULL.
-    fn query_scalar_optional<'a, T: Copy + for<'row> FromSql<'row>>(
+    fn query_scalar_optional<'a, T: for<'row> FromSql<'row>>(
         &mut self,
         params: &[&Self::Parameter<'a>],
     ) -> Result<Option<T>, Error> {

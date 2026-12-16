@@ -283,8 +283,8 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
         self.query_raw(sql, params, PostgresFormat::Binary).await
     }
 
-    /// Execute a query and decode exactly one row with one column into a copyable value.
-    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+    /// Execute a query and decode exactly one row with one column into an owned value.
+    pub async fn query_scalar<T: for<'row> FromSql<'row>>(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -294,7 +294,7 @@ impl<'buffer, S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresConnection<'buffer
 
     /// Decode one column from at most one row. The outer option represents
     /// row presence. Choose an optional value type to decode SQL NULL.
-    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+    pub async fn query_scalar_optional<T: for<'row> FromSql<'row>>(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
@@ -591,8 +591,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresStatement<'_, '_, S> {
         Ok(Response::new(&self.buffer[output.rows], self.formats))
     }
 
-    /// Decode exactly one result row with one column into a copyable value.
-    pub async fn query_scalar<T: Copy + for<'row> FromSql<'row>>(
+    /// Decode exactly one result row with one column into an owned value.
+    pub async fn query_scalar<T: for<'row> FromSql<'row>>(
         &mut self,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<T, Error> {
@@ -601,7 +601,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncPostgresStatement<'_, '_, S> {
 
     /// Decode one column from at most one row. The outer option represents
     /// row presence. Choose an optional value type to decode SQL NULL.
-    pub async fn query_scalar_optional<T: Copy + for<'row> FromSql<'row>>(
+    pub async fn query_scalar_optional<T: for<'row> FromSql<'row>>(
         &mut self,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<T>, Error> {

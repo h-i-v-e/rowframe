@@ -1,0 +1,49 @@
+name: Database adapters
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sqlite:
+    name: SQLite migrations and query analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked -p schema_conform --no-default-features --features sqlite,query-analysis \
+            --test sqlite_migration --test shared_schema --test query_inference
+
+  mariadb:
+    name: MariaDB ${{ matrix.version }} migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["10.11", "11.8"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: scripts/ci/mariadb.sh
+        env:
+          MARIADB_IMAGE: mariadb:${{ matrix.version }}
+
+  postgis:
+    name: PostGIS geometry, geography, raster, topology and catalogs
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rowframe_query/tests/run-postgis.sh --workspace

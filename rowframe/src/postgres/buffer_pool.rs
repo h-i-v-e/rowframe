@@ -255,6 +255,15 @@ pub struct PooledResponse<'schema> {
 }
 
 impl<'schema> PooledResponse<'schema> {
+    pub(super) fn empty(formats: PostgresFormats<'schema>) -> Self {
+        let lease = BufferLease {
+            #[cfg(feature = "postgres-buffer-pool")]
+            return_to: None,
+            buffer: Vec::new(),
+        };
+        Self::new(lease, 0..0, formats)
+    }
+
     pub(super) fn new(
         lease: BufferLease,
         range: Range<usize>,

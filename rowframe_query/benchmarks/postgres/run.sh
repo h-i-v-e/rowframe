@@ -5,6 +5,9 @@ cd "$(dirname "$0")"
 image=${POSTGRES_IMAGE:-postgres:17}
 results=$(mktemp -d "${TMPDIR:-/tmp}/rowframe_pg_bench.XXXXXXXX")
 echo "CSV output in $results"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    echo "results=$results" >> "$GITHUB_OUTPUT"
+fi
 unset PGOPTIONS
 export ROWFRAME_BENCH_PASSWORD
 ROWFRAME_BENCH_PASSWORD=$(openssl rand -hex 18)
@@ -23,6 +26,7 @@ addr=$(docker port "$id" 5432/tcp)
 [[ "$addr" = 127.0.0.1:* ]]
 export ROWFRAME_BENCH_PORT=${addr##*:}
 rustc --version
+docker image inspect --format '{{.Id}} {{.Architecture}}' "$image"
 cargo run --locked --release > "$results/time.csv"
 ROWFRAME_BENCH_ROUNDS=6 cargo run --locked --release --features allocations > "$results/alloc.csv"
-python3 summarize.py "$results/time.csv" "$results/alloc.csv"
+python3 summarize.py "$results/time.csv" "$results/alloc.csv" "$@"
