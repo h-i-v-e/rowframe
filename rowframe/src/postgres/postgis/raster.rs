@@ -263,7 +263,7 @@ fn encode_wkb<'value>(
 fn write_wkb_hex(bytes: &[u8], out: &mut ParameterBuffer<'_>) -> Result<(), Error> {
     let mut hex = [0; 128];
     for chunk in bytes.chunks(hex.len() / 2) {
-        for (&byte, pair) in chunk.iter().zip(hex.chunks_exact_mut(2)) {
+        for (&byte, pair) in chunk.iter().zip(hex.as_chunks_mut::<2>().0) {
             pair[0] = HEX[usize::from(byte >> 4)];
             pair[1] = HEX[usize::from(byte & 0x0f)];
         }

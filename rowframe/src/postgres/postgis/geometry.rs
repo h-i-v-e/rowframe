@@ -265,9 +265,9 @@ impl Coordinate {
             bytes[5..9].copy_from_slice(&srid.to_le_bytes());
         }
         bytes[1..5].copy_from_slice(&code.to_le_bytes());
-        let slots = bytes[point_header_len(srid)..].chunks_exact_mut(8);
-        for (slot, ordinate) in slots.zip(self.ordinates()) {
-            slot.copy_from_slice(&ordinate.to_le_bytes());
+        let (slots, _) = bytes[point_header_len(srid)..].as_chunks_mut::<8>();
+        for (slot, ordinate) in slots.iter_mut().zip(self.ordinates()) {
+            *slot = ordinate.to_le_bytes();
         }
         bytes
     }
@@ -544,7 +544,7 @@ impl<'row> GeometryRef<'row> {
                 while !bytes.is_empty() {
                     let chunk_len = binary.len().min(bytes.len() / 2);
                     let (hex, remaining) = bytes.split_at(chunk_len * 2);
-                    for (byte, pair) in binary.iter_mut().zip(hex.chunks_exact(2)) {
+                    for (byte, pair) in binary.iter_mut().zip(hex.as_chunks::<2>().0) {
                         *byte = hex_byte(pair);
                     }
                     write(&binary[..chunk_len])?;
@@ -873,7 +873,7 @@ impl<'a> Source<'a> {
             Self::Binary(bytes) => bytes.try_into().ok(),
             Self::Hex(hex) => {
                 let mut bytes = [0; N];
-                for (byte, pair) in bytes.iter_mut().zip(hex.chunks_exact(2)) {
+                for (byte, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
                     *byte = hex_byte(pair);
                 }
                 Some(bytes)
@@ -882,7 +882,7 @@ impl<'a> Source<'a> {
     }
 }
 
-fn hex_byte(pair: &[u8]) -> u8 {
+fn hex_byte(pair: &[u8; 2]) -> u8 {
     fn hex_digit(digit: u8) -> u8 {
         if digit <= b'9' {
             digit - b'0'

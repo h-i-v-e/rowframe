@@ -96,15 +96,15 @@ fn decode_binary(bytes: &[u8]) -> Option<Decimal> {
     let weight = i32::from(i16::from_be_bytes([*c, *d]));
     let sign = u16::from_be_bytes([*e, *f]);
     let display_scale = u16::from_be_bytes([*g, *h]);
-    if digits.len() != count * 2
+    let (groups, remainder) = digits.as_chunks::<2>();
+    if groups.len() != count
+        || !remainder.is_empty()
         || display_scale > MAX_DISPLAY_SCALE
         || !matches!(sign, POSITIVE | NEGATIVE)
     {
         return None;
     }
-    let digits = digits
-        .chunks_exact(2)
-        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+    let digits = groups.iter().copied().map(u16::from_be_bytes);
     if digits.clone().any(|digit| digit >= GROUP_BASE) {
         return None;
     }

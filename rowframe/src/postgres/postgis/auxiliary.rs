@@ -308,12 +308,13 @@ impl<'row> GeometryPath<'row> {
         }
         let len = usize::try_from(path_int(&mut bytes)?).map_err(|_| GEOMETRY_PATH)?;
         let lower_bound = path_int(&mut bytes)?;
-        if lower_bound != 1 || len == 0 || len.checked_mul(8) != Some(bytes.len()) {
+        let (elements, remainder) = bytes.as_chunks::<8>();
+        if lower_bound != 1 || len == 0 || elements.len() != len || !remainder.is_empty() {
             return Err(GEOMETRY_PATH);
         }
         let element_width = INTEGER_WIDTH.to_be_bytes();
-        if bytes
-            .chunks_exact(8)
+        if elements
+            .iter()
             .any(|chunk| !chunk.starts_with(&element_width))
         {
             return Err(GEOMETRY_PATH);
@@ -492,9 +493,10 @@ mod tests {
 
         // PostgreSQL 17/PostGIS 3.6.4 record_send(ST_Dump(...)).
         let wire = "00000002000003ef0000001c0000000100000000000000170000000100000001000000040000000200004006000000190101000020e610000000000000000008400000000000001040";
-        let mut bytes: Vec<_> = wire
-            .as_bytes()
-            .chunks_exact(2)
+        let (pairs, remainder) = wire.as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let mut bytes: Vec<_> = pairs
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
         let dump = decode(&bytes).unwrap();

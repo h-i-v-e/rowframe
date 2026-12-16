@@ -116,7 +116,8 @@ impl<T: ToSql> PgArray<T> {
         let header = &mut header[..12 + 8 * count];
         header[..4].copy_from_slice(&(count as i32).to_be_bytes());
         header[8..12].copy_from_slice(&types::oid(element_type).to_be_bytes());
-        for (dim, words) in self.dimensions.iter().zip(header[12..].chunks_exact_mut(8)) {
+        let (dimensions, _) = header[12..].as_chunks_mut::<8>();
+        for (dim, words) in self.dimensions.iter().zip(dimensions) {
             // The dimension lengths have already been checked by element_count.
             words[..4].copy_from_slice(&(dim.len as i32).to_be_bytes());
             words[4..].copy_from_slice(&dim.lower_bound.to_be_bytes());
