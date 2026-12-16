@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-16
+
+- **schema_conform** reads PostgreSQL 13 and 14 migration catalogs without
+  assuming that foreign key delete column lists or `NULLS NOT DISTINCT`
+  exist. On PostgreSQL 13 it recognizes the server's `date_part` spelling
+  of the integer epoch default. PostgreSQL 15 and later continue to reject
+  unsupported foreign key and index options.
+
 ## 0.1.1 — 2026-12-16
 
 - **rowframe** adds ordered pipelines for independent async queries and

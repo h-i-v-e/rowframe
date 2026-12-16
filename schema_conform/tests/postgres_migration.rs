@@ -774,6 +774,77 @@ fn rejects_a_table_replaced_while_waiting_to_drop_it() {
 
 #[test]
 #[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn migration_catalog_preserves_foreign_keys_indexes_and_epoch_defaults() {
+    TestDatabase::run(|client, schema, _| {
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE {schema}.child (
+                 parent_id INTEGER REFERENCES {schema}.parent (id) ON DELETE SET NULL,
+                 created_at BIGINT DEFAULT (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP))::bigint
+             );
+             CREATE INDEX child_parent_idx ON {schema}.child (parent_id);"
+        );
+        client.batch_execute(&desired).unwrap();
+        assert_eq!(
+            migrate(client, &desired, false).unwrap(),
+            MigrationReport::default()
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
+fn migration_catalog_rejects_unsupported_modern_options() {
+    TestDatabase::run(|client, schema, _| {
+        let version: i32 = client
+            .query_one("SELECT current_setting('server_version_num')::integer", &[])
+            .unwrap()
+            .get(0);
+        if version < 150000 {
+            return;
+        }
+        let desired = format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.parent (tenant INTEGER, id INTEGER, PRIMARY KEY (tenant, id));
+             CREATE TABLE {schema}.child (tenant INTEGER, parent_id INTEGER);"
+        );
+        client.batch_execute(&desired).unwrap();
+        for (sql, name) in [
+            (
+                format!(
+                    "ALTER TABLE {schema}.child ADD CONSTRAINT partial_delete
+                     FOREIGN KEY (tenant, parent_id) REFERENCES {schema}.parent (tenant, id)
+                     ON DELETE SET NULL (parent_id)"
+                ),
+                "partial_delete",
+            ),
+            (
+                format!(
+                    "CREATE UNIQUE INDEX non_distinct ON {schema}.child (parent_id) NULLS NOT DISTINCT"
+                ),
+                "non_distinct",
+            ),
+        ] {
+            client.batch_execute(&sql).unwrap();
+            let error = plan(client, &desired, false).unwrap_err();
+            assert!(
+                matches!(&error, Error::Unsupported(reason) if reason.contains(name)),
+                "{error}"
+            );
+            if name == "partial_delete" {
+                client
+                    .batch_execute(&format!(
+                        "ALTER TABLE {schema}.child DROP CONSTRAINT {name}"
+                    ))
+                    .unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SCHEMA_CONFORM_TEST_DATABASE_URL"]
 fn creates_schema_with_generated_ids_constraints_and_cyclic_foreign_keys() {
     TestDatabase::run(|client, schema, _| {
         let desired = format!(

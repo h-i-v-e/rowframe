@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 case ${1:-} in
-    15|16|17|18) version=$1 ;;
-    *) echo "Usage: $0 {15|16|17|18}" >&2; exit 2 ;;
+    13|14|15|16|17|18) version=$1 ;;
+    *) echo "Usage: $0 {13|14|15|16|17|18}" >&2; exit 2 ;;
 esac
 
 umask 077
@@ -76,6 +76,12 @@ export ROWFRAME_PG_TCP="$address" ROWFRAME_PG_USER=rowframe_query ROWFRAME_PG_DA
 export ROWFRAME_PG_PASSWORD="$POSTGRES_PASSWORD"
 export ROWFRAME_QUERY_TEST_PG_ADDR="$address" ROWFRAME_QUERY_TEST_PG_PASSWORD="$POSTGRES_PASSWORD"
 export SCHEMA_CONFORM_TEST_DATABASE_URL="postgresql://rowframe_query:$POSTGRES_PASSWORD@$address/rowframe_query"
+
+if (( version < 15 )); then
+    cargo test --locked -p schema_conform --no-default-features --features postgres \
+        --test postgres_migration migration_catalog_ -- --ignored --test-threads=1
+    exit 0
+fi
 
 # Serial execution keeps tests that share a schema or inspect pg_stat_activity isolated.
 # PostGIS, MariaDB and the private parking migration replay use separate fixtures.

@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "rowframe"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "deadpool",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "rowframe_query"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rowframe",
  "rowframe_query_macros",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "rowframe_query_macros"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1444,7 +1444,7 @@ checksum = "ece8e78b2f38ec51c51f5d475df0a7187ba5111b2a28bdc761ee05b075d40a71"
 
 [[package]]
 name = "schema_conform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mysql",
  "postgres",

@@ -77,7 +77,13 @@ const COLUMNS: &str = r"
            NOT a.attnotnull AS nullable, a.attidentity::text AS identity,
            a.attgenerated <> '' AS generated,
            a.attcollation <> t.typcollation AS custom_collation,
-           expr.default_expr, COALESCE(owned.serial, false) AS serial,
+           -- Before 14, EXTRACT was parsed and deparsed as date_part.
+           -- Later releases distinguish the two functions by result type.
+           CASE WHEN pg_catalog.current_setting('server_version_num')::integer < 140000
+                     AND expr.default_expr = $sql$(date_part('epoch'::text, CURRENT_TIMESTAMP))::bigint$sql$
+                THEN '(EXTRACT(epoch FROM CURRENT_TIMESTAMP))::bigint'
+                ELSE expr.default_expr
+           END AS default_expr, COALESCE(owned.serial, false) AS serial,
            (COALESCE(owned.custom, false) OR owned.quantity <> CASE
                WHEN owned.serial OR a.attidentity <> '' THEN 1 ELSE 0 END) AS unsupported_sequences
       FROM pg_catalog.pg_attribute AS a
@@ -124,7 +130,9 @@ const CONSTRAINTS: &str = r"
                AND k.conislocal AND k.coninhcount = 0 AND k.conparentid = 0
                AND COALESCE((pg_catalog.to_jsonb(k)->>'conenforced')::boolean, true)
                AND NOT COALESCE((pg_catalog.to_jsonb(k)->>'conperiod')::boolean, false)
-               AND (k.contype <> 'f' OR (k.confmatchtype = 's' AND k.confdelsetcols IS NULL))
+               -- PostgreSQL before 15 only supports actions on the full foreign key.
+               AND (k.contype <> 'f' OR (k.confmatchtype = 's'
+                    AND pg_catalog.to_jsonb(k)->>'confdelsetcols' IS NULL))
                AND (k.contype NOT IN ('c', 'n') OR NOT k.connoinherit)
                AND (k.contype <> 'c' OR NOT EXISTS (
                    SELECT FROM pg_catalog.pg_depend AS d
@@ -158,7 +166,9 @@ const INDEXES: &str = r"
            -- A foreign key's conindid points to its target, which can be a standalone unique index.
            EXISTS (SELECT FROM pg_catalog.pg_constraint AS k
                     WHERE k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')) AS constrained,
-           (am.amname = 'btree' AND i.indnatts = i.indnkeyatts AND NOT i.indnullsnotdistinct
+           (am.amname = 'btree' AND i.indnatts = i.indnkeyatts
+               -- PostgreSQL before 15 always treats nulls as distinct.
+               AND NOT COALESCE((pg_catalog.to_jsonb(i)->>'indnullsnotdistinct')::boolean, false)
                AND i.indisvalid AND i.indisready AND i.indislive
                AND NOT i.indisclustered AND NOT i.indisreplident
                AND c.reloptions IS NULL AND c.reltablespace = 0
