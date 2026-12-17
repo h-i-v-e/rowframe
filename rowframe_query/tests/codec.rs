@@ -214,6 +214,129 @@ mod uuid_bindings {
     }
 }
 
+#[cfg(feature = "json")]
+mod raw_json {
+    use rowframe::codec::{JsonRawValue, JsonValue};
+    use serde_json::value::RawValue;
+
+    use super::{connect, query_row, test_runtime};
+
+    const DOCUMENT: &str = r#"{"x":1, "x":2, "label":"a\u0000b"}"#;
+
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        required(document),
+        queries(
+            named(input: &Documents<'_>) =
+                "SELECT :document::json AS document, :binary_document::jsonb AS binary_document LIMIT 1",
+            positional(document: &RawValue, binary_document: Option<Box<JsonRawValue>>) =
+                "SELECT $1::json AS document, $2 AS binary_document LIMIT 1",
+        ),
+    )]
+    struct Documents;
+
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        owned,
+        required(document, binary_document),
+        queries(
+            round_trip(document: &JsonValue, binary_document: &RawValue) =
+                "SELECT $1::json AS document, $2 AS binary_document LIMIT 1",
+        ),
+    )]
+    struct OwnedDocuments;
+
+    #[test]
+    fn generated_fields_use_raw_values() {
+        let document: &RawValue = serde_json::from_str(DOCUMENT).unwrap();
+        let row = Documents {
+            document,
+            binary_document: Some(RawValue::NULL),
+        };
+        assert_eq!(row.document.get(), DOCUMENT);
+        assert_eq!(row.binary_document.unwrap().get(), "null");
+        #[cfg(feature = "serde")]
+        assert_eq!(
+            serde_json::to_string(&row).unwrap(),
+            format!(r#"{{"document":{DOCUMENT},"binary_document":null}}"#),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
+    fn postgres_raw_json_borrows_or_owns_the_returned_text() {
+        test_runtime().block_on(async {
+            let mut buffer = Vec::<u8>::with_capacity(4096);
+            let start = buffer.as_ptr().addr();
+            let storage = start..start + buffer.capacity();
+            let mut db = connect(&mut buffer).await;
+            let input = Documents {
+                document: serde_json::from_str(DOCUMENT).unwrap(),
+                binary_document: None,
+            };
+            let result = Documents::named(&mut db, &input).await.unwrap().unwrap();
+            let row = result.project().unwrap();
+            assert_eq!(row.document.get(), DOCUMENT);
+            assert!(storage.contains(&row.document.get().as_ptr().addr()));
+            assert!(row.binary_document.is_none());
+
+            let null = serde_json::from_str("null").unwrap();
+            let result = Documents::positional(&mut db, input.document, Some(null))
+                .await
+                .unwrap()
+                .unwrap();
+            let row = result.project().unwrap();
+            assert_eq!(row.document.get(), DOCUMENT);
+            let binary: &RawValue = row.binary_document.unwrap();
+            assert_eq!(binary.get(), "null");
+            assert!(storage.contains(&binary.get().as_ptr().addr()));
+
+            let owned =
+                OwnedDocuments::round_trip(&mut db, &JsonValue::Bool(true), RawValue::FALSE)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            drop(db);
+            let document: Box<RawValue> = owned.document;
+            assert_eq!(document.get(), "true");
+            assert_eq!(owned.binary_document.get(), "false");
+        });
+    }
+
+    #[cfg(feature = "postgres-array")]
+    #[test]
+    #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
+    fn postgres_scalar_json_arrays_borrow_nullable_elements() {
+        use rowframe::postgres::PgArray;
+
+        #[query_row(
+            schema = "tests/fixtures/builtin_codec_schema.sql",
+            scalar,
+            queries(
+                round_trip(values: &PgArray<Option<&RawValue>>) -> one = "SELECT $1::json[] AS docs",
+                slice(values: &[JsonValue]) -> one = "SELECT $1::jsonb[] AS docs",
+            ),
+        )]
+        struct JsonArrays;
+
+        test_runtime().block_on(async {
+            let mut buffer = Vec::new();
+            let mut db = connect(&mut buffer).await;
+            let values = PgArray::from(vec![Some(serde_json::from_str(DOCUMENT).unwrap()), None]);
+            let result = JsonArrays::round_trip(&mut db, &values).await.unwrap();
+            let array: PgArray<Option<&RawValue>> = result.project().unwrap().unwrap();
+            assert_eq!(array.elements()[0].unwrap().get(), DOCUMENT);
+            assert!(array.elements()[1].is_none());
+
+            let result = JsonArrays::slice(&mut db, &[JsonValue::Bool(true)])
+                .await
+                .unwrap();
+            let array: PgArray<Option<&RawValue>> = result.project().unwrap().unwrap();
+            assert_eq!(array.elements()[0].unwrap().get(), "true");
+        });
+    }
+}
+
 #[cfg(all(
     feature = "uuid",
     feature = "chrono",
@@ -222,7 +345,7 @@ mod uuid_bindings {
     feature = "postgres-array",
 ))]
 mod builtins {
-    use rowframe::codec::{DateTime, Decimal, NaiveDate, NaiveTime, Uuid};
+    use rowframe::codec::{DateTime, Decimal, JsonValue, NaiveDate, NaiveTime, Uuid};
     use rowframe::postgres::PgArray;
     use serde_json::json;
 
@@ -230,7 +353,7 @@ mod builtins {
 
     #[query_row(
         schema = "tests/fixtures/builtin_codec_schema.sql",
-        types("uuid" => Uuid),
+        types("uuid" => Uuid, "json" => JsonValue, "jsonb" => JsonValue),
         queries(
             insert(values: &CodecValues) = "INSERT INTO codec_values
                 (id, signed_on, starts_at, local_timestamp, instant, amount,

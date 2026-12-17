@@ -27,6 +27,21 @@ named_parameters! {
     Bytes => Vec<u8>, &[u8];
 }
 
+#[cfg(feature = "json")]
+named_parameters! {
+    Json => rowframe::codec::JsonValue, &rowframe::codec::JsonRawValue, Box<rowframe::codec::JsonRawValue>;
+}
+
+#[cfg(all(feature = "json", feature = "postgres-array"))]
+/// Type witness for PostgreSQL arrays of raw or parsed JSON parameters.
+pub struct JsonArray;
+
+#[cfg(all(feature = "json", feature = "postgres-array"))]
+impl<T: NamedParameter<Json>> NamedParameter<JsonArray> for rowframe::postgres::PgArray<T> {}
+
+#[cfg(all(feature = "json", feature = "postgres-array"))]
+impl<T: NamedParameter<Json>> NamedParameter<JsonArray> for rowframe::postgres::PgArrayRef<'_, T> {}
+
 impl<const N: usize> NamedParameter<Bytes> for [u8; N] {}
 impl<Kind, T: NamedParameter<Kind>> NamedParameter<Kind> for &T {}
 impl<Kind, T: NamedParameter<Kind>> NamedParameter<Kind> for Option<T> {}

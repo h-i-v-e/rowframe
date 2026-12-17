@@ -1,8 +1,8 @@
 # rowframe_query
 
 Write SQL in Rust and check it against a schema file at compile time. The
-`query_row` macro generates a struct and async methods for PostgreSQL. Text
-and byte fields borrow the response by default.
+`query_row` macro generates a struct and async methods for PostgreSQL. Text,
+bytes, and JSON borrow the response by default.
 
 [Query guide and API](https://docs.rs/rowframe_query/) · [Macro syntax](https://docs.rs/rowframe_query_macros/) · [Examples](https://github.com/h-i-v-e/rowframe/tree/main/rowframe_query/examples)
 
@@ -12,7 +12,7 @@ Add the crate to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-rowframe_query = "0.1"
+rowframe_query = "0.2"
 ```
 
 Create `db/schema.sql` in the same directory as that manifest.

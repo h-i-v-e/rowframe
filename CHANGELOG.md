@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-18
+
+- **Breaking change in rowframe_query and rowframe_query_macros**. With
+  `json` enabled, generated PostgreSQL `json` and `jsonb` fields, scalar
+  results, and array elements now borrow `&serde_json::value::RawValue`.
+  Use `.get()` for the JSON text or `owned` for `Box<RawValue>`. Single
+  rows that borrow JSON now use `SingleRow::project()`.
+- To retain parsed fields and equality derives, import
+  `rowframe_query::rowframe::codec::JsonValue` and use
+  `types("json" => JsonValue, "jsonb" => JsonValue)` or override one
+  column with `columns(document => JsonValue)`. Parameters accept borrowed
+  and boxed raw JSON as well as `serde_json::Value`.
+
 ## 0.1.2 — 2026-12-16
 
 - **schema_conform** reads PostgreSQL 13 and 14 migration catalogs without

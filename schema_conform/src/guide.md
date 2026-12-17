@@ -46,7 +46,7 @@ or tables. Constraints and indexes can still be replaced with drops disabled.
 The `postgres`, `sqlite`, and `mariadb` features are enabled by default. Turn off default features to build with only the adapters you use.
 
 ```toml
-schema_conform = { version = "0.1", default-features = false, features = ["sqlite"] }
+schema_conform = { version = "0.2", default-features = false, features = ["sqlite"] }
 ```
 
 Each database feature enables its migration adapter and driver. PostgreSQL DDL parsing is available in every build as a common schema input. Native SQLite and MariaDB input require their corresponding features. Requesting a disabled adapter through `Schema` returns `FeatureDisabled`.

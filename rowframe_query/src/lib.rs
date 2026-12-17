@@ -19,6 +19,10 @@ pub use rowframe_query_macros::{FromRow, PgEnum, query_row};
 pub mod __private {
     #[cfg(feature = "postgres-array")]
     pub use crate::named_binding::ArrayParameter;
+    #[cfg(feature = "json")]
+    pub use crate::named_binding::Json;
+    #[cfg(all(feature = "json", feature = "postgres-array"))]
+    pub use crate::named_binding::JsonArray;
     pub use crate::named_binding::TypedParameter;
     #[cfg(feature = "postgres-postgis")]
     pub use crate::named_binding::spatial;

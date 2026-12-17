@@ -20,7 +20,7 @@ when you enable additional codecs.
 
 ```toml
 [dependencies]
-rowframe_query = "0.1"
+rowframe_query = "0.2"
 ```
 
 See the [query guide](https://docs.rs/rowframe_query/) for complete declarations

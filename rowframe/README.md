@@ -12,7 +12,7 @@ Add the client to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-rowframe = "0.1"
+rowframe = "0.2"
 ```
 
 This function accepts an open connection. The query needs no application tables.

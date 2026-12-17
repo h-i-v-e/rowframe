@@ -197,6 +197,7 @@ impl<'a> Mappings<'a> {
 pub(super) enum RustType<'a> {
     Legacy(LegacyType),
     Native(Native),
+    Json { owned: bool },
     Spatial(Spatial, bool),
     Array(Box<RustType<'a>>),
     Mapped(&'a Type),
@@ -214,16 +215,7 @@ impl<'a> RustType<'a> {
         if let Some(legacy) = LegacyType::from_column(ty, owned) {
             return Ok(Self::Legacy(legacy));
         }
-        if let Some(spatial) = mappings.spatial.get(ty) {
-            if let Some(feature) = spatial.feature() {
-                return Err(TypeError::Feature(feature));
-            }
-            return Ok(Self::Spatial(spatial, owned));
-        }
-        if let ColumnType::Array(element) = ty {
-            return Self::array(element, owned, mappings);
-        }
-        Self::codec(ty, mappings)
+        Self::builtin_codec(ty, owned, mappings)
     }
 
     pub(super) fn codec(
@@ -233,19 +225,29 @@ impl<'a> RustType<'a> {
         if let Some(mapped) = mappings.get(ty) {
             return Ok(Self::Mapped(mapped));
         }
+        if matches!(ty, ColumnType::Uuid) {
+            return Ok(Self::Legacy(LegacyType::Uuid));
+        }
+        Self::builtin_codec(ty, false, mappings)
+    }
+
+    fn builtin_codec(
+        ty: &ColumnType,
+        owned: bool,
+        mappings: &Mappings<'a>,
+    ) -> std::result::Result<Self, TypeError> {
         if let Some(spatial) = mappings.spatial.get(ty) {
             if let Some(feature) = spatial.feature() {
                 return Err(TypeError::Feature(feature));
             }
-            return Ok(Self::Spatial(spatial, false));
+            return Ok(Self::Spatial(spatial, owned));
         }
-        if matches!(ty, ColumnType::Uuid) {
-            return Ok(Self::Legacy(LegacyType::Uuid));
+        match ty {
+            ColumnType::Array(element) => Self::array(element, owned, mappings),
+            ColumnType::Json { .. } if cfg!(feature = "json") => Ok(Self::Json { owned }),
+            ColumnType::Json { .. } => Err(TypeError::Feature("json")),
+            _ => Native::from_column(ty).map(Self::Native),
         }
-        if let ColumnType::Array(element) = ty {
-            return Self::array(element, false, mappings);
-        }
-        Native::from_column(ty).map(Self::Native)
     }
 
     fn array(
@@ -260,14 +262,15 @@ impl<'a> RustType<'a> {
         if builtin(element).is_none() && mappings.get(element).is_none() && spatial.is_none() {
             return Err(TypeError::Unsupported);
         }
-        let element = Self::output(element, owned || spatial.is_none(), mappings)?;
+        let borrowable = spatial.is_some() || matches!(element, ColumnType::Json { .. });
+        let element = Self::output(element, owned || !borrowable, mappings)?;
         Ok(Self::Array(Box::new(element)))
     }
 
     pub(super) fn metadata(&self, source: &ColumnType) -> Option<String> {
         matches!(
             self,
-            Self::Mapped(_) | Self::Array(_) | Self::Native(Native::JsonValue) | Self::Spatial(..)
+            Self::Mapped(_) | Self::Array(_) | Self::Json { .. } | Self::Spatial(..)
         )
         .then(|| postgres_name(source).into_owned())
     }
@@ -276,6 +279,8 @@ impl<'a> RustType<'a> {
         match self {
             Self::Legacy(ty) => ty.name().into(),
             Self::Native(ty) => ty.name().into(),
+            Self::Json { owned: false } => "&JsonRawValue".into(),
+            Self::Json { owned: true } => "Box<JsonRawValue>".into(),
             Self::Spatial(ty, owned) => ty.name(*owned).into(),
             Self::Array(element) => format!("PgArray<Option<{}>>", element.name()),
             Self::Mapped(ty) => ty.to_token_stream().to_string(),
@@ -288,6 +293,7 @@ impl<'a> RustType<'a> {
             Self::Mapped(ty) => mapped_type(ty, &Lifetime::new("'_", Span::mixed_site())).1,
             Self::Array(element) => element.borrows(),
             Self::Native(_) => false,
+            Self::Json { owned } => !owned,
             Self::Spatial(ty, owned) => ty.borrows(*owned),
         }
     }
@@ -296,12 +302,26 @@ impl<'a> RustType<'a> {
         match self {
             Self::Legacy(ty) => ty.tokens(row),
             Self::Native(ty) => ty.tokens(runtime),
+            Self::Json { owned: false } => quote!(&#row #runtime::rowframe::codec::JsonRawValue),
+            Self::Json { owned: true } => {
+                quote!(::std::boxed::Box<#runtime::rowframe::codec::JsonRawValue>)
+            }
             Self::Spatial(ty, owned) => ty.tokens(*owned, row, runtime),
             Self::Mapped(ty) => mapped_type(ty, row).0.into_token_stream(),
             Self::Array(element) => {
                 let element = element.tokens(row, runtime);
                 quote!(#runtime::rowframe::postgres::PgArray<::core::option::Option<#element>>)
             }
+        }
+    }
+
+    pub(super) fn json_parameter(&self, runtime: &TokenStream) -> Option<TokenStream> {
+        match self {
+            Self::Json { .. } => Some(quote!(#runtime::__private::Json)),
+            Self::Array(element) if matches!(**element, Self::Json { .. }) => {
+                Some(quote!(#runtime::__private::JsonArray))
+            }
+            _ => None,
         }
     }
 
@@ -369,7 +389,6 @@ pub(super) enum Native {
     NaiveDateTime,
     DateTime,
     Decimal,
-    JsonValue,
     PgInterval,
 }
 
@@ -391,7 +410,6 @@ impl Native {
                 cfg!(feature = "chrono"),
             ),
             ColumnType::Decimal { .. } => (Self::Decimal, "decimal", cfg!(feature = "decimal")),
-            ColumnType::Json { .. } => (Self::JsonValue, "json", cfg!(feature = "json")),
             ColumnType::PostgresSpecific(name) if name == "interval" => (
                 Self::PgInterval,
                 "postgres-interval",
@@ -413,7 +431,6 @@ impl Native {
             Self::NaiveDateTime => "NaiveDateTime",
             Self::DateTime => "DateTime<Utc>",
             Self::Decimal => "Decimal",
-            Self::JsonValue => "JsonValue",
             Self::PgInterval => "PgInterval",
         }
     }
@@ -617,7 +634,17 @@ pub(super) fn positional_codec_hint(ty: &Type, mappings: &Mappings<'_>) -> Optio
         "NaiveDateTime" => "timestamp without time zone",
         "DateTime" => "timestamp with time zone",
         "Decimal" => "numeric",
-        "JsonValue" | "Value" => "jsonb",
+        "JsonValue" | "Value" | "JsonRawValue" | "RawValue" => "jsonb",
+        "Box" if standard_path(path, "alloc", "boxed") => {
+            let Type::Path(inner) = type_argument(last)? else {
+                return None;
+            };
+            let name = &inner.path.segments.last()?.ident;
+            if name != "RawValue" && name != "JsonRawValue" {
+                return None;
+            }
+            "jsonb"
+        }
         "PgInterval" => "interval",
         "PgArray" => {
             let element = type_argument(last)?;

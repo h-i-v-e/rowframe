@@ -71,7 +71,7 @@ mod rename;
 ///
 /// A borrowed single result uses `SingleRow`. Keep the handle alive while
 /// using `project()?`. An owned single result decodes immediately. Use
-/// `owned` to request owned text and bytes, or `scalar` for methods whose
+/// `owned` to request owned text, bytes, and JSON, or `scalar` for methods whose
 /// queries each select one column. Row presence and SQL NULL are independent.
 /// Scalar declarations cannot use `columns`, `required`, `omit_null`, `rename`
 /// or `skip`.

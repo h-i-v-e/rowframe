@@ -3,13 +3,13 @@
 Generate Rust row types and async PostgreSQL methods from SQL checked against
 a `schema_conform` schema. Queries proven to return at most one row have an
 optional result. Many-row queries return a `rowframe::TypedResponse` and decode
-rows as you iterate. By default, text and byte fields borrow the response.
+rows as you iterate. By default, text, bytes, and JSON borrow the response.
 
 ## Getting started
 
 ```toml
 [dependencies]
-rowframe_query = "0.1"
+rowframe_query = "0.2"
 ```
 
 Import [`query_row`] to check SQL and generate methods. Use
@@ -194,7 +194,7 @@ borrow directly from the response and `Option<T>` handles SQL NULL.
 | `uuid` | `uuid::Uuid` with an explicit `types("uuid" => Uuid)` mapping |
 | `chrono` | `NaiveDate`, `NaiveTime`, `NaiveDateTime`, and `DateTime<Utc>` |
 | `decimal` | `rust_decimal::Decimal` for PostgreSQL `numeric` |
-| `json` | `serde_json::Value` for `json` and `jsonb`, with optional raw JSON mappings |
+| `json` | `&'row serde_json::value::RawValue` for `json` and `jsonb`, or `Box<RawValue>` with `owned` |
 | `postgres-array` | `rowframe::postgres::PgArray<T>` for binary arrays of supported built-in and mapped element types |
 | `postgres-interval` | `rowframe::postgres::PgInterval` for binary `INTERVAL` values with independent months, days, and microseconds |
 | `postgres-postgis` | `GeometryRef`, `GeographyRef`, `Box2d`, `Box3d`, and `GeometryDump` |
@@ -220,8 +220,20 @@ outside the offline analyzer's built-in SQL signatures.
 An inferred array projection uses `PgArray<Option<T>>` because each element
 can be SQL NULL. Bind `PgArray<T>` or `PgArray<Option<T>>` when you need a specific shape. Array
 dimensions and lower bounds remain available through the Rust value.
-Use `types("json" => &JsonRawValue)` with `rowframe::codec::JsonRawValue` to
-borrow JSON directly from the result.
+
+With the `json` feature, call `row.document.get()` to read the JSON text
+returned by PostgreSQL without building a value tree. The same mapping
+applies to scalar results and array elements. A nullable field distinguishes
+SQL NULL (`None`) from JSON `null` (`Some(raw)` with `raw.get() == "null"`).
+PostgreSQL normalizes `jsonb` before returning it. For a single borrowed
+result, keep the `SingleRow` handle alive and call `project()?` to read it.
+
+Import `JsonRawValue` and `JsonValue` from `rowframe_query::rowframe::codec`
+for the re-exported Serde types. Parameters accept `&JsonRawValue`,
+`Box<JsonRawValue>`, and `JsonValue`. To keep parsed `serde_json::Value`
+fields, use `types("json" => JsonValue, "jsonb" => JsonValue)` or
+`columns(document => JsonValue)` for one output column. This also lets the
+row derive `PartialEq` and `Eq`, which `RawValue` does not implement.
 
 Register an application type in `types(...)` to use it for query inputs and
 outputs. Include its PostgreSQL declaration in the schema when the application
@@ -375,8 +387,9 @@ for account in accounts.rows() {
 
 The optional response holds the buffer for a borrowed row. A struct with only
 owned fields returns `Result<Option<Self>, rowframe::Error>` directly. Use the
-`owned` flag on `#[query_row]` to generate `String` and `Vec<u8>` fields for
-text and bytes, so the result can outlive the response buffer.
+`owned` flag on `#[query_row]` to generate `String`, `Vec<u8>`, and
+`Box<JsonRawValue>` fields for text, bytes, and JSON so the result can
+outlive the response buffer.
 
 ```no_run
 #[rowframe_query::query_row(
@@ -435,7 +448,7 @@ The outer `Option` for an optional owned result represents row presence. A
 nullable column adds an inner `Option`, so `Some(None)` represents a row with
 SQL NULL. For a borrowed value, a single-row method retains the response in a
 `SingleRow` and `.project()` yields the value. The `owned` flag selects owned
-text and bytes as it does for row queries.
+text, bytes, and JSON as it does for row queries.
 
 ```compile_fail
 #[rowframe_query::query_row(
@@ -473,9 +486,9 @@ serde_json::to_writer(&mut writer, &accounts)?;
 
 A many-row response writes a JSON array in row order, including `[]` for an
 empty response. It visits the buffered rows once and passes each decoded
-projection to the serializer. Borrowed text and bytes come directly from
-the buffer. Formats accepting unknown-length sequences can serialize
-this response type.
+projection to the serializer. Borrowed text, bytes, and JSON come directly
+from the buffer. `serde_json::to_writer` embeds raw JSON fields as JSON values.
+Formats accepting unknown-length sequences can serialize this response type.
 
 The same call accepts the optional result from `Account::by_id`. A found
 row writes one object and a missing row writes `null`. Generated serializers

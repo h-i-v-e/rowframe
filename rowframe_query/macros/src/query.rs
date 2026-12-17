@@ -321,7 +321,9 @@ impl Binding {
         postgres_type: ParameterType,
         runtime: &TokenStream,
     ) -> std::result::Result<Self, types::TypeError> {
-        let value = if let Some(family) = rust.spatial_parameter(runtime)? {
+        let value = if let Some(marker) = rust.json_parameter(runtime) {
+            quote!(#runtime::__private::bind_named::<#marker, _>(&#value))
+        } else if let Some(family) = rust.spatial_parameter(runtime)? {
             quote!(#runtime::__private::spatial::bind::<#family, _>(&#value))
         } else {
             let ty = rust.tokens(&Lifetime::new("'_", Span::mixed_site()), runtime);

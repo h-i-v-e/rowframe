@@ -13,7 +13,7 @@ database server. In a new Rust application, add these dependencies.
 
 ```toml
 [dependencies]
-schema_conform = { version = "0.1", default-features = false, features = ["sqlite"] }
+schema_conform = { version = "0.2", default-features = false, features = ["sqlite"] }
 rusqlite = "0.43"
 ```
 
