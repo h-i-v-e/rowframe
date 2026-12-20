@@ -1,4 +1,6 @@
-use chrono::{DateTime, Days, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Utc};
+use chrono::{
+    DateTime, Days, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike, Utc,
+};
 
 use crate::postgres::{EncodedParameter, ParamType, ParameterBuffer, ToSql, types};
 use crate::{Error, Field, FieldFormat, FromSql};
@@ -70,7 +72,11 @@ impl FromSql<'_> for NaiveTime {
 
 impl ToSql for NaiveTime {
     fn encode<'a>(&'a self, _: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
-        validate_time(*self)?;
+        if self.nanosecond() >= 1_000_000_000 {
+            return Err(Error::InvalidInput(
+                "PostgreSQL time does not support leap seconds",
+            ));
+        }
         let micros = i64::from(self.num_seconds_from_midnight()) * MICROS_PER_SECOND
             + i64::from(self.nanosecond() / 1_000);
         Ok(EncodedParameter::inline(
@@ -130,7 +136,7 @@ impl FromSql<'_> for DateTime<Utc> {
     }
 }
 
-impl ToSql for DateTime<Utc> {
+impl<Tz: TimeZone> ToSql for DateTime<Tz> {
     fn encode<'a>(&'a self, _: &mut ParameterBuffer<'_>) -> Result<EncodedParameter<'a>, Error> {
         Ok(EncodedParameter::inline(
             Self::sql_type(),
@@ -162,23 +168,9 @@ fn date_days(date: NaiveDate) -> Option<i32> {
     (MIN_DATE..END_DATE).contains(&days).then_some(days)
 }
 
-fn validate_time(time: NaiveTime) -> Result<(), Error> {
-    let nanos = time.nanosecond();
-    if nanos >= 1_000_000_000 {
-        return Err(Error::InvalidInput(
-            "PostgreSQL does not support leap seconds",
-        ));
-    }
-    if !nanos.is_multiple_of(1_000) {
-        return Err(Error::InvalidInput(
-            "PostgreSQL time precision is one microsecond",
-        ));
-    }
-    Ok(())
-}
-
 fn timestamp_micros(value: NaiveDateTime) -> Result<i64, Error> {
-    validate_time(value.time())?;
+    // The wire value is a signed offset. Truncate toward the PostgreSQL epoch
+    // on both sides of 2000, including when Chrono carries a leap second.
     value
         .signed_duration_since(EPOCH)
         .num_microseconds()
@@ -217,7 +209,7 @@ fn parse_time(text: &str) -> Option<NaiveTime> {
         return None;
     }
     let time = NaiveTime::parse_from_str(text, "%H:%M:%S%.f").ok()?;
-    validate_time(time).ok().map(|_| time)
+    (time.nanosecond() < 1_000_000_000).then_some(time)
 }
 
 fn split_timestamp(text: &str) -> Option<(NaiveDate, &str)> {
@@ -308,18 +300,55 @@ mod tests {
     }
 
     #[test]
-    fn rejects_temporal_values_outside_precision_or_range() {
+    fn chrono_parameters_use_whole_microseconds() {
+        fn encoded(value: &impl ToSql) -> i64 {
+            let mut buffer = Vec::new();
+            let parameter = value
+                .encode(&mut ParameterBuffer::new(&mut buffer))
+                .unwrap();
+            i64::from_be_bytes(parameter.bytes(&buffer).unwrap().try_into().unwrap())
+        }
+
+        let time = NaiveTime::from_hms_nano_opt(0, 0, 0, 123_456_789).unwrap();
+        assert_eq!(encoded(&time), 123_456);
+        let offset = DateTime::parse_from_rfc3339("2000-01-01T12:00:00.123456789+12:00").unwrap();
+        assert_eq!(encoded(&offset), 123_456);
+        for (nanos, expected) in [
+            (-1_999, -1),
+            (-1_000, -1),
+            (-999, 0),
+            (0, 0),
+            (999, 0),
+            (1_000, 1),
+            (1_999, 1),
+            (123_456_789, 123_456),
+        ] {
+            let timestamp = EPOCH + TimeDelta::nanoseconds(nanos);
+            assert_eq!(encoded(&timestamp), expected);
+            assert_eq!(encoded(&timestamp.and_utc()), expected);
+        }
+
+        let leap = DateTime::parse_from_rfc3339("2016-12-31T23:59:60.123456789Z").unwrap();
+        let next = DateTime::parse_from_rfc3339("2017-01-01T00:00:00.123456Z").unwrap();
+        assert_eq!(encoded(&leap), encoded(&next));
+    }
+
+    #[test]
+    fn rejects_invalid_temporal_values_and_out_of_range_dates() {
         assert!(NaiveDate::from_sql(binary(&i32::MAX.to_be_bytes())).is_err());
         assert!(NaiveDate::from_sql(text(b"0000-01-01")).is_err());
         assert!(NaiveDateTime::from_sql(binary(&i64::MIN.to_be_bytes())).is_err());
         assert!(NaiveDateTime::from_sql(text(b"infinity")).is_err());
         assert!(NaiveTime::from_sql(binary(&MICROS_PER_DAY.to_be_bytes())).is_err());
         assert!(NaiveTime::from_sql(text(b"24:00:00")).is_err());
+        assert!(NaiveTime::from_sql(text(b"23:59:60")).is_err());
         assert!(NaiveTime::from_sql(text(b"00:00:00.0000001")).is_err());
+        let leap = NaiveTime::from_hms_nano_opt(0, 0, 59, 1_000_000_000).unwrap();
         assert!(
-            validate_time(NaiveTime::from_hms_nano_opt(0, 0, 59, 1_000_000_000).unwrap()).is_err()
+            leap.encode(&mut ParameterBuffer::new(&mut Vec::new()))
+                .is_err()
         );
-        assert!(validate_time(NaiveTime::from_hms_nano_opt(0, 0, 0, 1).unwrap()).is_err());
+        assert!(timestamp_micros(NaiveDateTime::MIN).is_err());
         assert!(date_days(NaiveDate::MIN).is_none());
     }
 }

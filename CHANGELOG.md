@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-21
+
+- **rowframe** accepts Chrono time and timestamp parameters with nanosecond
+  precision, including `Utc::now()`. The encoder truncates to whole microseconds
+  toward midnight for times and toward the PostgreSQL epoch for timestamps.
+  You can bind a `DateTime` in any Chrono time zone. Results remain in UTC.
+
 ## 0.2.0 — 2026-12-18
 
 - **Breaking change in rowframe_query and rowframe_query_macros**. With

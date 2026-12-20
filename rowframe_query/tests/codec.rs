@@ -408,7 +408,23 @@ mod builtins {
             };
 
             {
+                // A normal clock can have more precision than the result. This local
+                // timestamp precedes the PostgreSQL epoch, so it truncates upward.
+                let time = NaiveTime::from_hms_nano_opt(23, 59, 58, 123_456_789).unwrap();
+                let local = signed_on
+                    .and_time(NaiveTime::from_hms_nano_opt(23, 59, 58, 123_455_999).unwrap());
+                let utc = DateTime::parse_from_rfc3339("2000-01-01T04:59:12.654321789Z")
+                    .unwrap()
+                    .to_utc();
+                expected.starts_at = Some(time);
+                expected.local_timestamp = local;
+                expected.instant = utc;
+                expected.instants = PgArray::from(vec![Some(utc), None]);
                 let inserted = CodecValues::insert(&mut db, &expected).await.unwrap();
+                expected.starts_at = Some(starts_at);
+                expected.local_timestamp = local_timestamp;
+                expected.instant = instant;
+                expected.instants = PgArray::from(vec![Some(instant), None]);
                 let row = inserted.as_ref().unwrap();
                 assert_eq!(row.amount.unwrap().scale(), amount.scale());
                 assert_eq!(row, &expected);

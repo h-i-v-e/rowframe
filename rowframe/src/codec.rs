@@ -17,8 +17,11 @@
 //!
 //! The `chrono` feature supports finite PostgreSQL dates and timestamps that fit
 //! Chrono, and times from `00:00:00` through `23:59:59.999999`. Text decoding of
-//! dates and timestamps expects PostgreSQL's ISO DateStyle. Values bound to
-//! PostgreSQL must fit its microsecond precision.
+//! dates and timestamps expects PostgreSQL's ISO DateStyle. You can bind
+//! `DateTime<Tz>` in any Chrono time zone. Results use `DateTime<Utc>`.
+//! Parameters discard fractional microseconds toward midnight for times and
+//! toward 2000-01-01 00:00:00 UTC for timestamps. A leap second in a timestamp
+//! rolls into the next second. A standalone time cannot encode a leap second.
 //!
 //! The `decimal` feature supports finite NUMERIC values representable exactly
 //! by `Decimal`. Redundant trailing zeros are dropped when needed to fit
