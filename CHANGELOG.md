@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-21
+
+- **Breaking change in rowframe_query and rowframe_query_macros**. With the
+  `uuid` feature enabled, checked queries infer `uuid::Uuid` for PostgreSQL
+  UUID fields, scalar results, parameters and array elements. Remove redundant
+  `types("uuid" => Uuid)` declarations. To keep integer UUIDs, use
+  `types("uuid" => u128)` or leave the feature disabled.
+
 ## 0.2.1 — 2026-12-21
 
 - **rowframe** accepts Chrono time and timestamp parameters with nanosecond

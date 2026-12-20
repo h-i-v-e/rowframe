@@ -143,6 +143,29 @@ async fn connect(buffer: &mut Vec<u8>) -> AsyncPostgresConnection<'_, TcpStream>
         .unwrap()
 }
 
+#[test]
+fn uuid_fields_follow_the_feature_and_respect_explicit_mappings() {
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        queries(load = "SELECT id FROM codec_values")
+    )]
+    struct Inferred;
+
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        types("uuid" => u128),
+        queries(load = "SELECT id FROM codec_values"),
+    )]
+    struct Integer;
+
+    #[cfg(feature = "uuid")]
+    let id = rowframe::codec::Uuid::from_u128(42);
+    #[cfg(not(feature = "uuid"))]
+    let id = 42_u128;
+    assert_eq!(Inferred { id }.id, id);
+    assert_eq!(Integer { id: 42_u128 }.id, 42);
+}
+
 #[cfg(feature = "uuid")]
 mod uuid_bindings {
     use rowframe::codec::Uuid;
@@ -157,7 +180,6 @@ mod uuid_bindings {
 
     #[query_row(
         schema = "tests/fixtures/builtin_codec_schema.sql",
-        types("uuid" => Uuid),
         queries(
             load(filter: &Filter) = "SELECT id FROM codec_values
                 WHERE (:id IS NULL OR id = :id) AND :enabled LIMIT 1",
@@ -166,9 +188,23 @@ mod uuid_bindings {
     )]
     struct Record;
 
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        scalar,
+        queries(
+            optional(id: Option<Uuid>) -> one = "SELECT $1::uuid AS id",
+            first -> one = "SELECT id FROM codec_values LIMIT 1",
+        ),
+    )]
+    struct Id;
+
     async fn exercise(db: &mut impl QueryExecutor) {
         let old = Uuid::from_u128(1);
         let new = Uuid::from_u128(2);
+        assert_eq!(Id::first(db).await.unwrap(), old);
+        for id in [None, Some(old)] {
+            assert_eq!(Id::optional(db, id).await.unwrap(), id);
+        }
         assert_eq!(
             Record::replace(db, None, new)
                 .await
@@ -210,6 +246,22 @@ mod uuid_bindings {
             .await
             .unwrap();
             exercise(&mut db).await;
+
+            #[cfg(feature = "postgres-array")]
+            {
+                use rowframe::postgres::PgArray;
+
+                #[query_row(
+                    schema = "tests/fixtures/builtin_codec_schema.sql",
+                    scalar,
+                    queries(echo(ids: &[Option<Uuid>]) -> one = "SELECT $1::uuid[] AS ids"),
+                )]
+                struct Ids;
+
+                let ids = [Some(Uuid::from_u128(42)), None];
+                let result: Option<PgArray<Option<Uuid>>> = Ids::echo(&mut db, &ids).await.unwrap();
+                assert_eq!(result.unwrap().elements(), ids);
+            }
         });
     }
 }
@@ -353,7 +405,7 @@ mod builtins {
 
     #[query_row(
         schema = "tests/fixtures/builtin_codec_schema.sql",
-        types("uuid" => Uuid, "json" => JsonValue, "jsonb" => JsonValue),
+        types("json" => JsonValue, "jsonb" => JsonValue),
         queries(
             insert(values: &CodecValues) = "INSERT INTO codec_values
                 (id, signed_on, starts_at, local_timestamp, instant, amount,

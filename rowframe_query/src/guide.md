@@ -114,7 +114,7 @@ A field becomes `Option<T>` if any query can return NULL for it, including
 when analysis leaves nullability unknown.
 
 The built-in result mappings cover PostgreSQL integers, floats, booleans,
-text and character types, `bytea`, and UUIDs (as `u128`). Query arguments
+text and character types, `bytea`, and UUIDs. Query arguments
 support the primitive codecs understood by `rowframe`, including `Option<T>`.
 Optional features and explicit type mappings extend this list.
 
@@ -191,7 +191,7 @@ borrow directly from the response and `Option<T>` handles SQL NULL.
 
 | Cargo feature | Additional Rust types |
 | --- | --- |
-| `uuid` | `uuid::Uuid` with an explicit `types("uuid" => Uuid)` mapping |
+| `uuid` | `uuid::Uuid` for UUID fields, scalar results, array elements and parameters |
 | `chrono` | `NaiveDate`, `NaiveTime`, `NaiveDateTime`, and `DateTime<Utc>` |
 | `decimal` | `rust_decimal::Decimal` for PostgreSQL `numeric` |
 | `json` | `&'row serde_json::value::RawValue` for `json` and `jsonb`, or `Box<RawValue>` with `owned` |
@@ -204,6 +204,11 @@ borrow directly from the response and `Option<T>` handles SQL NULL.
 With `chrono`, a `timestamptz` parameter accepts `DateTime<Tz>` in any Chrono
 time zone. This includes named fields and array elements. Results use
 `DateTime<Utc>`. The encoder discards fractions of a microsecond.
+
+Without the `uuid` feature, PostgreSQL UUIDs use `u128`. With the feature
+enabled, generated code uses the re-export `rowframe::codec::Uuid`.
+Use `types("uuid" => u128)` to keep the integer representation for a query,
+or `columns(id => u128)` for a single output field.
 
 The spatial features are opt-in. With `serde`, generated queries serialize
 borrowed spatial fields directly from the response buffer. A query with a

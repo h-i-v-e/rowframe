@@ -32,7 +32,7 @@ pub(super) enum LegacyType {
     OwnedText,
     Bytes,
     OwnedBytes,
-    Uuid,
+    U128,
 }
 
 impl LegacyType {
@@ -58,7 +58,6 @@ impl LegacyType {
                     Self::Bytes
                 }
             }
-            ColumnType::Uuid => Self::Uuid,
             _ => return None,
         })
     }
@@ -75,7 +74,7 @@ impl LegacyType {
             Self::OwnedText => "String",
             Self::Bytes => "&[u8]",
             Self::OwnedBytes => "Vec<u8>",
-            Self::Uuid => "u128",
+            Self::U128 => "u128",
         }
     }
 
@@ -225,9 +224,6 @@ impl<'a> RustType<'a> {
         if let Some(mapped) = mappings.get(ty) {
             return Ok(Self::Mapped(mapped));
         }
-        if matches!(ty, ColumnType::Uuid) {
-            return Ok(Self::Legacy(LegacyType::Uuid));
-        }
         Self::builtin_codec(ty, false, mappings)
     }
 
@@ -243,6 +239,8 @@ impl<'a> RustType<'a> {
             return Ok(Self::Spatial(spatial, owned));
         }
         match ty {
+            ColumnType::Uuid if cfg!(feature = "uuid") => Ok(Self::Native(Native::Uuid)),
+            ColumnType::Uuid => Ok(Self::Legacy(LegacyType::U128)),
             ColumnType::Array(element) => Self::array(element, owned, mappings),
             ColumnType::Json { .. } if cfg!(feature = "json") => Ok(Self::Json { owned }),
             ColumnType::Json { .. } => Err(TypeError::Feature("json")),
@@ -388,6 +386,7 @@ fn mapped_type(ty: &Type, row: &Lifetime) -> (Type, bool) {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Native {
+    Uuid,
     NaiveDate,
     NaiveTime,
     NaiveDateTime,
@@ -430,6 +429,7 @@ impl Native {
 
     fn name(self) -> &'static str {
         match self {
+            Self::Uuid => "Uuid",
             Self::NaiveDate => "NaiveDate",
             Self::NaiveTime => "NaiveTime",
             Self::NaiveDateTime => "NaiveDateTime",

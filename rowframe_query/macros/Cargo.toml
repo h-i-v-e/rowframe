@@ -1,6 +1,6 @@
 [package]
 name = "rowframe_query_macros"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version.workspace = true
 description = "Compile-time SQL projections and row decoders for rowframe_query"
@@ -30,7 +30,7 @@ postgres-postgis-topology = ["postgres-postgis"]
 proc-macro-crate = "3"
 proc-macro2 = "1"
 quote = "1"
-schema_conform = { version = "0.2.1", path = "../../schema_conform", default-features = false, features = ["postgres-offline"] }
+schema_conform = { version = "0.3.0", path = "../../schema_conform", default-features = false, features = ["postgres-offline"] }
 sqlparser = "0.64"
 syn = { version = "2", features = ["extra-traits", "full", "visit-mut"] }
 unicode-normalization = "0.1"
