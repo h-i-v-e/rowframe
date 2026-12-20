@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "rowframe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "percent-encoding",
  "postgres-protocol",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "rowframe_query"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rowframe",
  "rowframe_query_macros",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "rowframe_query_macros"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -935,7 +935,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "schema_conform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
