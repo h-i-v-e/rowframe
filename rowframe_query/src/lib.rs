@@ -23,6 +23,10 @@ pub mod __private {
     pub use crate::named_binding::Json;
     #[cfg(all(feature = "json", feature = "postgres-array"))]
     pub use crate::named_binding::JsonArray;
+    #[cfg(feature = "chrono")]
+    pub use crate::named_binding::TimestampTz;
+    #[cfg(all(feature = "chrono", feature = "postgres-array"))]
+    pub use crate::named_binding::TimestampTzArray;
     pub use crate::named_binding::TypedParameter;
     #[cfg(feature = "postgres-postgis")]
     pub use crate::named_binding::spatial;

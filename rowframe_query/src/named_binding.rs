@@ -27,6 +27,32 @@ named_parameters! {
     Bytes => Vec<u8>, &[u8];
 }
 
+#[cfg(feature = "chrono")]
+/// Type witness for a timestamp with a time zone, decoded as UTC.
+pub struct TimestampTz;
+
+#[cfg(feature = "chrono")]
+impl<Tz: rowframe::codec::TimeZone> NamedParameter<TimestampTz> for rowframe::codec::DateTime<Tz> where
+    Tz::Offset: Sync
+{
+}
+
+#[cfg(all(feature = "chrono", feature = "postgres-array"))]
+/// Type witness for an array of timestamps with time zones.
+pub struct TimestampTzArray;
+
+#[cfg(all(feature = "chrono", feature = "postgres-array"))]
+impl<T: NamedParameter<TimestampTz>> NamedParameter<TimestampTzArray>
+    for rowframe::postgres::PgArray<T>
+{
+}
+
+#[cfg(all(feature = "chrono", feature = "postgres-array"))]
+impl<T: NamedParameter<TimestampTz>> NamedParameter<TimestampTzArray>
+    for rowframe::postgres::PgArrayRef<'_, T>
+{
+}
+
 #[cfg(feature = "json")]
 named_parameters! {
     Json => rowframe::codec::JsonValue, &rowframe::codec::JsonRawValue, Box<rowframe::codec::JsonRawValue>;

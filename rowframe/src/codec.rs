@@ -53,7 +53,7 @@
 
 #[cfg(feature = "chrono")]
 #[doc(no_inline)]
-pub use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+pub use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 #[cfg(feature = "decimal")]
 #[doc(no_inline)]
 pub use rust_decimal::Decimal;

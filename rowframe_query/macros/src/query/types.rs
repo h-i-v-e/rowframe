@@ -315,8 +315,12 @@ impl<'a> RustType<'a> {
         }
     }
 
-    pub(super) fn json_parameter(&self, runtime: &TokenStream) -> Option<TokenStream> {
+    pub(super) fn parameter_marker(&self, runtime: &TokenStream) -> Option<TokenStream> {
         match self {
+            Self::Native(Native::DateTime) => Some(quote!(#runtime::__private::TimestampTz)),
+            Self::Array(element) if matches!(**element, Self::Native(Native::DateTime)) => {
+                Some(quote!(#runtime::__private::TimestampTzArray))
+            }
             Self::Json { .. } => Some(quote!(#runtime::__private::Json)),
             Self::Array(element) if matches!(**element, Self::Json { .. }) => {
                 Some(quote!(#runtime::__private::JsonArray))

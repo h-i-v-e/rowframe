@@ -201,6 +201,10 @@ borrow directly from the response and `Option<T>` handles SQL NULL.
 | `postgres-postgis-raster` | `RasterRef` and raster companion types |
 | `postgres-postgis-topology` | Topology domains and composite types |
 
+With `chrono`, a `timestamptz` parameter accepts `DateTime<Tz>` in any Chrono
+time zone. This includes named fields and array elements. Results use
+`DateTime<Utc>`. The encoder discards fractions of a microsecond.
+
 The spatial features are opt-in. With `serde`, generated queries serialize
 borrowed spatial fields directly from the response buffer. A query with a
 text-only spatial result column uses text for that column and binary for

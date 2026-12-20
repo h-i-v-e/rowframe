@@ -345,7 +345,7 @@ mod raw_json {
     feature = "postgres-array",
 ))]
 mod builtins {
-    use rowframe::codec::{DateTime, Decimal, JsonValue, NaiveDate, NaiveTime, Uuid};
+    use rowframe::codec::{DateTime, Decimal, FixedOffset, JsonValue, NaiveDate, NaiveTime, Uuid};
     use rowframe::postgres::PgArray;
     use serde_json::json;
 
@@ -368,6 +368,20 @@ mod builtins {
     )]
     #[derive(Debug, PartialEq, Eq)]
     struct CodecValues;
+
+    struct TimeFilter {
+        at: Option<DateTime<FixedOffset>>,
+    }
+
+    #[query_row(
+        schema = "tests/fixtures/builtin_codec_schema.sql",
+        queries(
+            after(filter: &TimeFilter) = "SELECT instant FROM codec_values WHERE instant >= :at",
+            at(times: &PgArray<DateTime<FixedOffset>>) =
+                "SELECT instant FROM codec_values WHERE instant = ANY($1)",
+        ),
+    )]
+    struct InstantRow;
 
     #[test]
     #[ignore = "requires PostgreSQL at ROWFRAME_QUERY_TEST_PG_ADDR with rowframe_query user/database"]
@@ -448,6 +462,16 @@ mod builtins {
                     }
                 }
             }
+
+            let at = DateTime::parse_from_rfc3339("1999-12-31T23:59:12.654321789-05:00").unwrap();
+            let rows = InstantRow::after(&mut db, &TimeFilter { at: Some(at) })
+                .await
+                .unwrap();
+            assert_eq!(rows.rows().next().unwrap().unwrap().instant, instant);
+            let rows = InstantRow::at(&mut db, &PgArray::from(vec![at]))
+                .await
+                .unwrap();
+            assert_eq!(rows.rows().next().unwrap().unwrap().instant, instant);
 
             expected.starts_at = None;
             expected.amount = None;

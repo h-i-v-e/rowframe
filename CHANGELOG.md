@@ -8,6 +8,8 @@
   precision, including `Utc::now()`. The encoder truncates to whole microseconds
   toward midnight for times and toward the PostgreSQL epoch for timestamps.
   You can bind a `DateTime` in any Chrono time zone. Results remain in UTC.
+- **rowframe_query** accepts the same time zones for `timestamptz` parameters,
+  including named, nullable and array inputs.
 
 ## 0.2.0 — 2026-12-18
 
